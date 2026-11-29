@@ -209,8 +209,8 @@ setup_color() {
             if [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = dumb ]; then
                 return 0
             fi
-            [ -t 1 ] && COLOR_OUT=1
-            [ -t 2 ] && COLOR_ERR=1
+            if [ -t 1 ]; then COLOR_OUT=1; fi
+            if [ -t 2 ]; then COLOR_ERR=1; fi
             ;;
         *)
             usage_error "TUITUBE_INSTALLER_COLOR must be auto, always, or never"
@@ -288,7 +288,7 @@ json_array_from_file() {
     fi
     awk '
         function esc(s) {
-            gsub(/\\/, "\\\\", s)
+            gsub(/\\/, "\\\\\\\\", s)
             gsub(/"/, "\\\"", s)
             gsub(/\t/, "\\t", s)
             gsub(/\r/, "\\r", s)
@@ -1086,7 +1086,7 @@ json_escape() {
     printf '%s' "$1" | awk '
         BEGIN { ORS = "" }
         {
-            gsub(/\\/, "\\\\")
+            gsub(/\\/, "\\\\\\\\")
             gsub(/"/, "\\\"")
             gsub(/\t/, "\\t")
             gsub(/\r/, "\\r")

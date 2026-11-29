@@ -183,7 +183,7 @@ make_tool_bin() {
     _mt_dir=$1
     if [ -d "$_mt_dir" ]; then return 0; fi
     mkdir -p "$_mt_dir"
-    for _mt_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort date chmod tr cat sleep id printf env; do
+    for _mt_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort uniq cmp date chmod tr cat sleep id printf env; do
         _mt_full=$(command -v "$_mt_tool" 2>/dev/null || true)
         [ -n "$_mt_full" ] && ln -sf "$_mt_full" "$_mt_dir/$_mt_tool"
     done
@@ -197,8 +197,9 @@ run_installer() {
 run_installer_no_mpv() {
     _ri_path=$CASE/no-mpv-bin
     mkdir -p "$_ri_path"
-    ln -sf "$(command -v yt-dlp)" "$_ri_path/yt-dlp"
-    for _ri_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort date chmod tr cat sleep id printf env; do
+    _ri_ytdlp=$(command -v yt-dlp 2>/dev/null || true)
+    [ -n "$_ri_ytdlp" ] && ln -sf "$_ri_ytdlp" "$_ri_path/yt-dlp"
+    for _ri_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort uniq cmp date chmod tr cat sleep id printf env; do
         _ri_full=$(command -v "$_ri_tool" 2>/dev/null || true)
         [ -n "$_ri_full" ] && ln -sf "$_ri_full" "$_ri_path/$_ri_tool"
     done
@@ -230,13 +231,13 @@ test_color_modes() {
     check_ok "color help exits zero" env TUITUBE_INSTALLER_COLOR=always sh "$INSTALLER" --help
     check_fails "invalid color mode exits 2" 2 env TUITUBE_INSTALLER_COLOR=bogus sh "$INSTALLER" --help
     env TUITUBE_INSTALLER_COLOR=always TUITUBE_TEST_ROOT="$CASE/root" sh "$INSTALLER" --install-mpv > "$CASE/color-always.out" 2> "$CASE/color-always.err" || true
-    if LC_ALL=C grep -q "$(printf '\033\[31m')" "$CASE/color-always.err"; then
+    if LC_ALL=C grep -Fq "$(printf '\033[31m')" "$CASE/color-always.err"; then
         ok "always mode emits ANSI color"
     else
         not_ok "always mode emits ANSI color"
     fi
     env TUITUBE_TEST_ROOT="$CASE/root" sh "$INSTALLER" --install-mpv > "$CASE/color-auto.out" 2> "$CASE/color-auto.err" || true
-    if LC_ALL=C grep -q "$(printf '\033\[')" "$CASE/color-auto.err"; then
+    if LC_ALL=C grep -Fq "$(printf '\033[')" "$CASE/color-auto.err"; then
         not_ok "auto mode stays plain when redirected"
     else
         ok "auto mode stays plain when redirected"

@@ -18,6 +18,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$script:RequestedInstallDir = $InstallDir
+$script:RequestedBinDir = $BinDir
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch {
@@ -416,8 +418,6 @@ function Resolve-InstallerPaths {
         $script:AppData = Join-Path $script:TestRoot 'AppData\Roaming'
         $script:ConfigDir = Join-Path $script:AppData 'tuitube'
         $script:CacheDir = Join-Path $script:LocalAppData 'tuitube\thumbs'
-        $script:InstallDir = Join-Path $script:LocalAppData 'TuiTube'
-        $script:BinDir = Join-Path $script:InstallDir 'bin'
         $script:PluginDir = Join-Path $script:AppData 'mpv\scripts'
         $script:UserPathFile = Join-Path $script:TestRoot 'user-path.txt'
         $script:TempRoot = Join-Path $script:TestRoot 'tmp'
@@ -434,28 +434,32 @@ function Resolve-InstallerPaths {
         $script:AppData = Normalize-Path $script:AppData
         $script:ConfigDir = Join-Path $script:AppData 'tuitube'
         $script:CacheDir = Join-Path $script:LocalAppData 'tuitube\thumbs'
-        $script:InstallDir = Join-Path $script:LocalAppData 'TuiTube'
-        $script:BinDir = Join-Path $script:InstallDir 'bin'
         $script:PluginDir = Join-Path $script:AppData 'mpv\scripts'
         $script:TempRoot = $env:TEMP
         if ([string]::IsNullOrEmpty($script:TempRoot)) { $script:TempRoot = [IO.Path]::GetTempPath() }
     }
 
-    $installDirExplicit = -not [string]::IsNullOrEmpty($InstallDir)
-    $binDirExplicit = -not [string]::IsNullOrEmpty($BinDir)
+    $defaultInstallDir = Join-Path $script:LocalAppData 'TuiTube'
+    $defaultBinDir = Join-Path $defaultInstallDir 'bin'
+    $installDirExplicit = -not [string]::IsNullOrEmpty($script:RequestedInstallDir)
+    $binDirExplicit = -not [string]::IsNullOrEmpty($script:RequestedBinDir)
     if ($installDirExplicit) {
-        if (-not [IO.Path]::IsPathRooted($InstallDir)) {
+        if (-not [IO.Path]::IsPathRooted($script:RequestedInstallDir)) {
             Usage-Error '-InstallDir must be an absolute path'
         }
-        $script:InstallDir = Normalize-Path $InstallDir
+        $script:InstallDir = Normalize-Path $script:RequestedInstallDir
+    } else {
+        $script:InstallDir = $defaultInstallDir
     }
     if ($binDirExplicit) {
-        if (-not [IO.Path]::IsPathRooted($BinDir)) {
+        if (-not [IO.Path]::IsPathRooted($script:RequestedBinDir)) {
             Usage-Error '-BinDir must be an absolute path'
         }
-        $script:BinDir = Normalize-Path $BinDir
+        $script:BinDir = Normalize-Path $script:RequestedBinDir
     } elseif ($installDirExplicit) {
         $script:BinDir = Join-Path $script:InstallDir 'bin'
+    } else {
+        $script:BinDir = $defaultBinDir
     }
 
     if (Test-IsRootPath $script:InstallDir) { Usage-Error '-InstallDir cannot be a drive root' }
@@ -475,7 +479,10 @@ function Resolve-InstallerPaths {
     if (Test-PathWithin $script:ConfigDir $script:InstallDir) {
         Usage-Error '-InstallDir cannot contain the TuiTube config directory'
     }
-    if (Test-PathWithin $script:CacheDir $script:InstallDir) {
+    if (Test-PathWithin $script:InstallDir $script:CacheDir) {
+        Usage-Error '-InstallDir cannot be inside the TuiTube cache directory'
+    }
+    if ((Test-PathWithin $script:CacheDir $script:InstallDir) -and -not (Test-PathEqual $script:InstallDir $defaultInstallDir)) {
         Usage-Error '-InstallDir cannot contain the TuiTube cache directory'
     }
     $localAppDataRoot = $script:LocalAppData
@@ -824,7 +831,7 @@ function New-TempDir {
 
 function Read-Manifest([string]$Path) {
     try {
-        $obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        $obj = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
     } catch {
         return $null
     }
@@ -833,6 +840,25 @@ function Read-Manifest([string]$Path) {
     if ([string]::IsNullOrEmpty([string]$obj.install_dir)) { return $null }
     if (-not (Test-PathEqual ([string]$obj.install_dir) $script:InstallDir)) { return $null }
     return $obj
+}
+
+function Apply-ManifestBinDir([object]$Manifest) {
+    if ($null -eq $Manifest) { return }
+    if (-not [string]::IsNullOrEmpty($script:RequestedBinDir)) { return }
+    $binDir = [string]$Manifest.bin_dir
+    $shimPath = [string]$Manifest.shim_path
+    if ([string]::IsNullOrEmpty($binDir)) { return }
+    if (-not [IO.Path]::IsPathRooted($binDir)) { return }
+    if ([string]::IsNullOrEmpty($shimPath)) { return }
+    if (-not (Test-PathEqual $shimPath (Join-Path $binDir 'tuitube.cmd'))) { return }
+    $binDir = Normalize-Path $binDir
+    if (Test-IsRootPath $binDir) { return }
+    if (Test-PathEqual $binDir $script:InstallDir) { return }
+    $userProfile = $env:USERPROFILE
+    if (-not [string]::IsNullOrEmpty($userProfile) -and (Test-PathEqual $binDir $userProfile)) { return }
+    if ($script:TestRoot -and -not (Test-PathWithin $binDir $script:TestRoot)) { return }
+    $script:BinDir = $binDir
+    $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
 }
 
 function ConvertTo-JsonArrayString([object[]]$Items) {
@@ -880,8 +906,10 @@ function Prepare-ManifestState {
         if (-not $script:OldManifestOk) {
             $hasExe = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.exe') -PathType Leaf
             $hasAny = $false
-            if (@(Get-ChildItem -LiteralPath $script:InstallDir -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $script:InstallDir -Force -ErrorAction SilentlyContinue)) {
+                if (Test-PathEqual $child.FullName $script:CacheDir) { continue }
                 $hasAny = $true
+                break
             }
             if ($hasExe -or $hasAny) {
                 if (-not $script:Force) {
@@ -1218,6 +1246,10 @@ function Preserve-InstallFiles {
             Write-Check "Preserving existing install-dir $name across the upgrade"
         }
     }
+    if ((Test-PathWithin $script:CacheDir $script:InstallDir) -and (Test-Path -LiteralPath $script:CacheDir -PathType Container)) {
+        Copy-Item -LiteralPath $script:CacheDir -Destination (Join-Path $script:StagedApp 'thumbs') -Recurse -Force
+        Write-Check 'Preserving existing thumbnail cache across the upgrade'
+    }
 }
 
 function Prepare-Plugin {
@@ -1543,6 +1575,7 @@ function Write-Manifest {
     $managedDllNames = @()
     if (Test-Path -LiteralPath $script:InstallDir -PathType Container) {
         foreach ($item in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -File -Force)) {
+            if (Test-PathWithin $item.FullName $script:CacheDir) { continue }
             $relative = $item.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
             if ($relative -eq '.tuitube-install.json') { continue }
             if ($script:PreservedFiles -contains $relative) { continue }
@@ -1631,6 +1664,7 @@ function Invoke-Uninstall {
     }
     $script:OldManifest = $manifest
     $script:OldManifestOk = $true
+    Apply-ManifestBinDir $manifest
     Write-Check "Uninstalling TuiTube $($manifest.version)"
 
     $ytdlp = [string]$manifest.ytdlp_path
@@ -1666,6 +1700,7 @@ function Invoke-Uninstall {
         } else {
             foreach ($item in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -Force -ErrorAction SilentlyContinue)) {
                 if ($item.PSIsContainer) { continue }
+                if (Test-PathWithin $item.FullName $script:CacheDir) { continue }
                 $relative = $item.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
                 if ($relative -eq '.tuitube-install.json') { continue }
                 if (-not ($managedFiles -contains $relative)) {
@@ -1684,7 +1719,19 @@ function Invoke-Uninstall {
             Move-Item -LiteralPath $script:InstallDir -Destination $preserved
             Write-Install "Preserved install directory with unmanaged files: $preserved"
         } else {
+            $savedCache = $null
+            if ((Test-PathWithin $script:CacheDir $script:InstallDir) -and (Test-Path -LiteralPath $script:CacheDir -PathType Container)) {
+                $savedCache = Join-Path (Split-Path -Parent $script:InstallDir) ('.tuitube-thumbs.preserved.' + $PID)
+                Move-Item -LiteralPath $script:CacheDir -Destination $savedCache
+            }
             Remove-Item -LiteralPath $script:InstallDir -Recurse -Force
+            if ($savedCache -and (Test-Path -LiteralPath $savedCache -PathType Container)) {
+                $cacheParent = Split-Path -Parent $script:CacheDir
+                if (-not (Test-Path -LiteralPath $cacheParent)) {
+                    New-Item -ItemType Directory -Path $cacheParent -Force | Out-Null
+                }
+                Move-Item -LiteralPath $savedCache -Destination $script:CacheDir
+            }
             Write-Install "Removed managed install directory: $($script:InstallDir)"
         }
     } else {
@@ -1921,6 +1968,7 @@ function Invoke-Main {
                     if ($null -eq $m) {
                         Fail 9 'Refusing destructive uninstall with a corrupt manifest' 'Remove only paths you recognize; user data must be preserved.'
                     }
+                    Apply-ManifestBinDir $m
                     Write-Check "Would uninstall using manifest: $manifestPath"
                     Write-Install "Would remove managed app files and PATH shim: $($script:ShimPath)"
                     Write-Check 'Dry run complete; no files or PATH entries were changed'

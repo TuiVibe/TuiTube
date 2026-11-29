@@ -9,6 +9,9 @@ $script:RepoRoot = Split-Path -Parent (Split-Path -Parent $script:TestDir)
 $script:Installer = Join-Path $script:RepoRoot 'install.ps1'
 $script:Pass = 0
 $script:Fail = 0
+$script:Case = $null
+$script:LastOut = $null
+$script:LastErr = $null
 
 function Write-Ok([string]$Label) {
     $script:Pass++
@@ -49,6 +52,12 @@ function Assert-Exit([string]$Label, [int]$Expected, [scriptblock]$Action) {
         Write-Ok $Label
     } else {
         Write-NotOk "$Label (expected exit $Expected, got $code)"
+        if ($script:LastOut -and (Test-Path -LiteralPath $script:LastOut)) {
+            [IO.File]::ReadAllLines($script:LastOut) | Select-Object -First 80 | ForEach-Object { [Console]::Error.WriteLine("  out: $_") }
+        }
+        if ($script:LastErr -and (Test-Path -LiteralPath $script:LastErr)) {
+            [IO.File]::ReadAllLines($script:LastErr) | Select-Object -First 80 | ForEach-Object { [Console]::Error.WriteLine("  err: $_") }
+        }
     }
 }
 
@@ -129,8 +138,18 @@ function Invoke-Installer([string[]]$Arguments) {
     if (-not (Get-Command $hostExe -ErrorAction SilentlyContinue)) {
         $hostExe = (Get-Process -Id $PID).Path
     }
-    & $hostExe -NoProfile -ExecutionPolicy Bypass -File $script:Installer @Arguments
-    return $LASTEXITCODE
+    $outFile = if ($script:Case) { Join-Path $script:Case 'out.txt' } else { [IO.Path]::GetTempFileName() }
+    $errFile = if ($script:Case) { Join-Path $script:Case 'err.txt' } else { [IO.Path]::GetTempFileName() }
+    $script:LastOut = $outFile
+    $script:LastErr = $errFile
+    $oldEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $hostExe -NoProfile -ExecutionPolicy Bypass -File $script:Installer @Arguments 1>$outFile 2>$errFile
+        return [int]$LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
 }
 
 function Setup-Case([string]$Name) {
@@ -162,7 +181,7 @@ function Setup-Case([string]$Name) {
 function Get-Manifest([string]$CaseDir) {
     $path = Join-Path $CaseDir 'root\AppData\Local\TuiTube\.tuitube-install.json'
     if (-not (Test-Path -LiteralPath $path)) { return $null }
-    return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    return [IO.File]::ReadAllText($path) | ConvertFrom-Json
 }
 
 function Test-Help {
@@ -251,12 +270,53 @@ function Test-UninstallPreservesData {
 
 function Test-ManifestSpecialPaths {
     $case = Setup-Case 'special'
-    $special = Join-Path $case 'root\AppData\Local\Tui Tube "quoted" ü'
+    $special = Join-Path $case ("root\AppData\Local\Tui Tube (spaced) 'single' " + [char]0x00FC)
     Assert-Exit 'special path install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallDir',$special) }
+    Assert-True 'special path exe installed' (Test-Path -LiteralPath (Join-Path $special 'tuitube.exe'))
     $manifestPath = Join-Path $special '.tuitube-install.json'
-    Assert-True 'special path manifest exists' (Test-Path -LiteralPath $manifestPath)
-    $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    Assert-Equal 'special path preserved in manifest' $special ([string]$m.install_dir)
+    $exists = Test-Path -LiteralPath $manifestPath
+    Assert-True 'special path manifest exists' $exists
+    if ($exists) {
+        $m = [IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert-Equal 'special path preserved in manifest' $special ([string]$m.install_dir)
+    } else {
+        if ($script:LastOut -and (Test-Path -LiteralPath $script:LastOut)) {
+            [IO.File]::ReadAllLines($script:LastOut) | Select-Object -First 40 | ForEach-Object { [Console]::Error.WriteLine("  out: $_") }
+        }
+        if ($script:LastErr -and (Test-Path -LiteralPath $script:LastErr)) {
+            [IO.File]::ReadAllLines($script:LastErr) | Select-Object -First 40 | ForEach-Object { [Console]::Error.WriteLine("  err: $_") }
+        }
+        $localDir = Join-Path $case 'root\AppData\Local'
+        if (Test-Path -LiteralPath $localDir) {
+            Get-ChildItem -LiteralPath $localDir -Force | ForEach-Object { [Console]::Error.WriteLine("  dir: $($_.Name)") }
+        }
+    }
+}
+
+function Test-CustomBinDirAndUninstall {
+    $case = Setup-Case 'custom-bin'
+    $customInstall = Join-Path $case 'root\AppData\Local\Custom TuiTube'
+    $customBin = Join-Path $case 'root\AppData\Local\Custom TuiTube Tools\bin'
+    Assert-Exit 'custom paths install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallDir',$customInstall,'-BinDir',$customBin) }
+    Assert-True 'custom install exe installed' (Test-Path -LiteralPath (Join-Path $customInstall 'tuitube.exe'))
+    Assert-True 'custom bin shim installed' (Test-Path -LiteralPath (Join-Path $customBin 'tuitube.cmd'))
+    $shimContent = '"' + (Join-Path $customInstall 'tuitube.exe') + '" %*'
+    Assert-Equal 'custom bin shim targets install dir' $shimContent ([IO.File]::ReadAllText((Join-Path $customBin 'tuitube.cmd')))
+    $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    Assert-True 'custom bin added to PATH' ($pathRaw -like "*$customBin*")
+    $manifestPath = Join-Path $customInstall '.tuitube-install.json'
+    $manifestExists = Test-Path -LiteralPath $manifestPath
+    Assert-True 'custom paths manifest exists' $manifestExists
+    if ($manifestExists) {
+        $m = [IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert-Equal 'custom manifest install dir' $customInstall ([string]$m.install_dir)
+        Assert-Equal 'custom manifest bin dir' $customBin ([string]$m.bin_dir)
+    }
+    Assert-Exit 'custom paths uninstall exits zero' 0 { Invoke-Installer @('-Uninstall','-InstallDir',$customInstall) }
+    Assert-True 'custom install directory removed' (-not (Test-Path -LiteralPath $customInstall))
+    Assert-True 'custom bin shim removed' (-not (Test-Path -LiteralPath (Join-Path $customBin 'tuitube.cmd')))
+    $pathAfter = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    Assert-True 'custom bin removed from PATH' (-not ($pathAfter -like "*$customBin*"))
 }
 
 function Test-NoYtdlpSlim {
@@ -346,9 +406,7 @@ function Test-PostSwapSmokeRollback {
         $pathBefore = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     }
     $fail = Join-Path $case 'fail-installed-smoke.cmd'
-    $marker = Join-Path $case 'staged-smoke-ran.marker'
-    $failBody = '@echo off' + "`r`n" + 'if not exist "' + $marker + '" (' + "`r`n" + '  type nul > "' + $marker + '"' + "`r`n" + '  exit /b 0' + "`r`n" + ')' + "`r`n" + 'exit /b 42' + "`r`n"
-    [IO.File]::WriteAllText($fail, $failBody)
+    [IO.File]::WriteAllText($fail, "@exit /b 42`r`n")
     $env:TUITUBE_TEST_SMOKE_COMMAND = $fail
     $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = '1'
     New-Release 'v0.2.0-test' (Join-Path $case 'release')
@@ -497,6 +555,7 @@ try {
     Test-SmokeRollback
     Test-UninstallPreservesData
     Test-ManifestSpecialPaths
+    Test-CustomBinDirAndUninstall
     Test-UninstallDryRunNoWrite
     Test-CorruptManifestRefusesUninstall
     Test-NoYtdlpSlim
