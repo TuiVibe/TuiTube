@@ -1,0 +1,1968 @@
+# TuiTube one-line installer for Windows (PowerShell 5.1+).
+# Windows/MSYS2 users run this script from PowerShell; Linux/WSL users run install.sh.
+[CmdletBinding()]
+param(
+    [string]$Version = '',
+    [string]$InstallDir = '',
+    [string]$BinDir = '',
+    [switch]$WithYtdlp,
+    [switch]$NoYtdlp,
+    [switch]$InstallMpv,
+    [switch]$InstallPlugin,
+    [switch]$Uninstall,
+    [switch]$DryRun,
+    [switch]$Yes,
+    [switch]$Force,
+    [switch]$Help
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+} catch {
+}
+
+$script:Prog = 'install.ps1'
+$script:DefaultFallbackTag = 'v0.1.0-beta.11'
+$script:DefaultReleasesApiUrl = 'https://api.github.com/repos/TuiVibe/TuiTube/releases?per_page=20'
+$script:DefaultReleasesAtomUrl = 'https://github.com/TuiVibe/TuiTube/releases.atom'
+$script:DefaultReleasesBaseUrl = 'https://github.com/TuiVibe/TuiTube/releases/download'
+$script:DefaultYtdlpReleasesBaseUrl = 'https://github.com/yt-dlp/yt-dlp/releases/download'
+$script:BundledArchive = 'tuitube-windows-x64-bundled.zip'
+$script:SlimArchive = 'tuitube-windows-x64.zip'
+$script:ArchiveName = $script:BundledArchive
+$script:ArchiveTop = 'tuitube-windows-x64-bundled'
+$script:ArchiveIsBundled = $true
+
+$script:TestRoot = $null
+$script:LocalAppData = $null
+$script:AppData = $null
+$script:ConfigDir = $null
+$script:CacheDir = $null
+$script:InstallDir = $null
+$script:BinDir = $null
+$script:ShimPath = $null
+$script:PluginDir = $null
+$script:YtdlpTarget = $null
+$script:UserPathFile = $null
+$script:TempRoot = $null
+
+$script:ResolvedVersion = $null
+$script:ReleaseBase = $null
+$script:ArchiveUrl = $null
+$script:SumsUrl = $null
+$script:TempDir = $null
+$script:StagingDir = $null
+$script:StagedApp = $null
+$script:BackupDir = $null
+$script:ManifestPath = $null
+$script:OldManifest = $null
+$script:OldManifestOk = $false
+
+$script:MutationStarted = $false
+$script:InstallSuccess = $false
+$script:RollbackDone = $false
+$script:Cleaned = $false
+$script:AppBackedUp = $false
+$script:AppSwapped = $false
+$script:NewInstall = $false
+$script:ShimChanged = $false
+$script:ShimExisted = $false
+$script:ShimBackupPath = $null
+$script:PathChanged = $false
+$script:PathOldRaw = $null
+$script:PathEntryAdded = $false
+$script:YtdlpNewInstalled = $false
+$script:YtdlpReplaced = $false
+$script:YtdlpReplacedBackup = $null
+$script:YtdlpManaged = $false
+$script:YtdlpPath = ''
+$script:PluginManaged = $false
+$script:PluginPaths = @()
+$script:ManagedRuntimeDlls = @()
+$script:PluginPlan = @()
+$script:PluginNewFiles = @()
+$script:PluginBackups = @()
+$script:PluginForceBackups = @()
+$script:PreservedFiles = @()
+$script:PreservedDirs = @()
+$script:MpvInstalledByInstaller = $false
+$script:ExitCode = 0
+$script:ColorOut = $false
+$script:ColorErr = $false
+
+function Show-Usage {
+    @'
+TuiTube installer for Windows 10/11 (x86_64, PowerShell 5.1+)
+
+Usage:
+  install.ps1 [options]
+
+Options:
+  -Version <tag>       Install a specific release tag (for example v0.1.0-beta.11)
+  -InstallDir <dir>    Override the application directory (absolute path)
+  -BinDir <dir>        Override the PATH shim directory (absolute path)
+  -WithYtdlp           Compatibility no-op; bundled yt-dlp is used by default
+  -NoYtdlp             Use the slim archive and do not install yt-dlp (requires mpv)
+  -InstallMpv          Install mpv with winget/scoop when a slim archive needs it
+  -InstallPlugin       Copy tuitube.dll and runtime DLLs into %APPDATA%\mpv\scripts
+  -Uninstall           Remove installer-managed files and the PATH entry
+  -DryRun              Print planned actions without changing files or PATH
+  -Yes                 Confirm non-interactive package-manager installation
+  -Force               Replace a manual/portable install or conflicting plugin files
+  -Help                Show this help and exit
+
+Defaults:
+  app:    %LOCALAPPDATA%\TuiTube
+  shim:   %LOCALAPPDATA%\TuiTube\bin\tuitube.cmd
+  plugin: %APPDATA%\mpv\scripts
+  yt-dlp: beside tuitube.exe in the app directory (bundled archive)
+
+Update:
+  Re-run the same command. Uninstall with -Uninstall.
+
+Environment overrides:
+  TUITUBE_RELEASE_BASE_URL, TUITUBE_RELEASES_API_URL,
+  TUITUBE_RELEASES_ATOM_URL, TUITUBE_FALLBACK_TAG,
+  TUITUBE_YTDLP_BASE_URL, TUITUBE_YTDLP_SUMS_URL,
+  TUITUBE_YTDLP_VERSION, TUITUBE_INSTALLER_COLOR.
+
+  TUITUBE_INSTALLER_COLOR=auto|always|never controls ANSI stage colors;
+  auto disables them when output is redirected, TERM=dumb, or NO_COLOR is set.
+
+The installer verifies SHA256SUMS.txt before extracting or running anything.
+'@ | ForEach-Object { [Console]::Out.WriteLine($_) }
+}
+
+function Initialize-Color {
+    $mode = $env:TUITUBE_INSTALLER_COLOR
+    if ([string]::IsNullOrEmpty($mode)) { $mode = 'auto' }
+    switch ($mode.ToLowerInvariant()) {
+        'always' {
+            $script:ColorOut = $true
+            $script:ColorErr = $true
+            return
+        }
+        'never' {
+            return
+        }
+        'auto' {
+            if (-not [string]::IsNullOrEmpty($env:NO_COLOR)) { return }
+            if ($env:TERM -eq 'dumb') { return }
+            try { $script:ColorOut = -not [Console]::IsOutputRedirected } catch { }
+            try { $script:ColorErr = -not [Console]::IsErrorRedirected } catch { }
+            return
+        }
+        default {
+            Usage-Error 'TUITUBE_INSTALLER_COLOR must be auto, always, or never'
+        }
+    }
+}
+
+function Write-Log([string]$Message) {
+    [Console]::Out.WriteLine($Message)
+}
+
+function Write-Styled([int]$Stream, [string]$Color, [string]$Prefix, [string]$Message) {
+    $useColor = $false
+    if ($Stream -eq 1) { $useColor = $script:ColorOut } else { $useColor = $script:ColorErr }
+    if ($useColor) {
+        $esc = [char]27
+        $text = "$esc[${Color}m${Prefix}$esc[0m ${Message}"
+    } else {
+        $text = "$Prefix $Message"
+    }
+    if ($Stream -eq 1) {
+        [Console]::Out.WriteLine($text)
+    } else {
+        [Console]::Error.WriteLine($text)
+    }
+}
+
+function Write-Check([string]$Message) {
+    Write-Styled 1 '36' '[check]' $Message
+}
+
+function Write-Download([string]$Message) {
+    Write-Styled 1 '34' '[download]' $Message
+}
+
+function Write-Verify([string]$Message) {
+    Write-Styled 1 '32' '[verify]' $Message
+}
+
+function Write-Install([string]$Message) {
+    Write-Styled 1 '32' '[install]' $Message
+}
+
+function Write-Rollback([string]$Message) {
+    Write-Styled 1 '35' '[rollback]' $Message
+}
+
+function Write-Warn([string]$Message) {
+    Write-Styled 2 '33' '[warn]' $Message
+}
+
+function Write-Err([string]$Message) {
+    Write-Styled 2 '31' '[error]' $Message
+}
+
+function Fail([int]$Code, [string]$Stage, [string]$Recovery) {
+    Write-Err "Failed stage: $Stage"
+    Write-Err "Recovery: $Recovery"
+    $ex = New-Object System.Exception($Stage)
+    $ex.Data['ExitCode'] = $Code
+    $ex.Data['Reported'] = $true
+    throw $ex
+}
+
+function Usage-Error([string]$Message) {
+    Write-Err $Message
+    Write-Err "Run '$script:Prog -Help' for usage."
+    $ex = New-Object System.Exception($Message)
+    $ex.Data['ExitCode'] = 2
+    $ex.Data['Reported'] = $true
+    throw $ex
+}
+
+function Test-Tag([string]$Tag) {
+    if ([string]::IsNullOrEmpty($Tag)) { return $false }
+    if ($Tag.Contains('..')) { return $false }
+    if ($Tag -notmatch '^v?[0-9A-Za-z._-]+$') { return $false }
+    $rest = $Tag
+    if ($rest.StartsWith('v')) { $rest = $rest.Substring(1) }
+    return ($rest.Length -gt 0)
+}
+
+function Test-Source([string]$Source) {
+    if ([string]::IsNullOrEmpty($Source)) { return $false }
+    if ($Source -match '^https?://') { return $true }
+    if ($Source -match '^file://') { return $true }
+    return [IO.Path]::IsPathRooted($Source)
+}
+
+function Normalize-Path([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) {
+        $full = $full.TrimEnd([char[]]@('\', '/'))
+    }
+    return $full
+}
+
+function Test-PathEqual([string]$A, [string]$B) {
+    if ([string]::IsNullOrEmpty($A) -or [string]::IsNullOrEmpty($B)) { return $false }
+    return [StringComparer]::OrdinalIgnoreCase.Equals((Normalize-Path $A), (Normalize-Path $B))
+}
+
+function Test-PathWithin([string]$Child, [string]$Parent) {
+    if ([string]::IsNullOrEmpty($Child) -or [string]::IsNullOrEmpty($Parent)) { return $false }
+    $c = Normalize-Path $Child
+    $p = Normalize-Path $Parent
+    if ([StringComparer]::OrdinalIgnoreCase.Equals($c, $p)) { return $true }
+    $root = [IO.Path]::GetPathRoot($p)
+    if ([StringComparer]::OrdinalIgnoreCase.Equals($p, $root)) { return $true }
+    $prefix = $p.TrimEnd([char[]]@('\', '/')) + '\'
+    return $c.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-IsRootPath([string]$Path) {
+    $full = Normalize-Path $Path
+    $root = [IO.Path]::GetPathRoot($full)
+    return [StringComparer]::OrdinalIgnoreCase.Equals($full.TrimEnd([char[]]@('\', '/')), $root.TrimEnd([char[]]@('\', '/')))
+}
+
+function Get-NearestExistingParent([string]$Path) {
+    $parent = Split-Path -Parent $Path
+    if ([string]::IsNullOrEmpty($parent)) { return $Path }
+    while (-not (Test-Path -LiteralPath $parent)) {
+        $next = Split-Path -Parent $parent
+        if ([string]::IsNullOrEmpty($next) -or (Test-PathEqual $next $parent)) { break }
+        $parent = $next
+    }
+    return $parent
+}
+
+function Test-WritableTarget([string]$Path, [string]$Label) {
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if ($item.PSIsContainer) {
+            return
+        }
+        Fail 4 "$Label exists but is not a directory: $Path" "Move it aside or choose another directory."
+    }
+    $parent = Get-NearestExistingParent $Path
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        Fail 4 "$Label parent is unavailable: $parent" "Create the parent directory or choose another path."
+    }
+}
+
+function Get-UserPathRaw {
+    if ($script:TestRoot) {
+        if (Test-Path -LiteralPath $script:UserPathFile -PathType Leaf) {
+            return [IO.File]::ReadAllText($script:UserPathFile)
+        }
+        return ''
+    }
+    $value = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($null -eq $value) { return '' }
+    return $value
+}
+
+function Set-UserPathRaw([string]$Value) {
+    if ($script:TestRoot) {
+        $parent = Split-Path -Parent $script:UserPathFile
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        [IO.File]::WriteAllText($script:UserPathFile, $Value, (New-Object System.Text.UTF8Encoding($false)))
+        return
+    }
+    [Environment]::SetEnvironmentVariable('Path', $Value, 'User')
+}
+
+function Unquote-PathEntry([string]$Entry) {
+    $value = $Entry.Trim()
+    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
+        $value = $value.Substring(1, $value.Length - 2)
+    }
+    return $value
+}
+
+function Test-PathEntryPresent([string]$Raw, [string]$Entry) {
+    if ([string]::IsNullOrEmpty($Raw)) { return $false }
+    foreach ($part in ($Raw -split ';')) {
+        if (Test-PathEqual (Unquote-PathEntry $part) $Entry) { return $true }
+    }
+    return $false
+}
+
+function Add-UserPathEntry([string]$Entry) {
+    $raw = Get-UserPathRaw
+    if (Test-PathEntryPresent $raw $Entry) { return $false }
+    $new = ''
+    if ([string]::IsNullOrEmpty($raw)) {
+        $new = $Entry
+    } elseif ($raw.EndsWith(';')) {
+        $new = $raw + $Entry
+    } else {
+        $new = $raw + ';' + $Entry
+    }
+    Set-UserPathRaw $new
+    return $true
+}
+
+function Remove-UserPathEntry([string]$Entry) {
+    $raw = Get-UserPathRaw
+    if ([string]::IsNullOrEmpty($raw)) { return $false }
+    $parts = $raw -split ';'
+    $kept = @()
+    $removed = $false
+    foreach ($part in $parts) {
+        if (Test-PathEqual (Unquote-PathEntry $part) $Entry) {
+            $removed = $true
+        } else {
+            $kept += $part
+        }
+    }
+    if (-not $removed) { return $false }
+    Set-UserPathRaw ($kept -join ';')
+    return $true
+}
+
+function Send-EnvironmentChange {
+    if ($script:TestRoot) { return }
+    try {
+        $source = @'
+using System;
+using System.Runtime.InteropServices;
+namespace TuiTubeInstaller {
+    public static class Native {
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+    }
+}
+'@
+        try {
+            Add-Type -TypeDefinition $source -ErrorAction Stop
+        } catch {
+            if (-not ([System.Management.Automation.PSTypeName]'TuiTubeInstaller.Native').Type) {
+                throw
+            }
+        }
+        $result = [UIntPtr]::Zero
+        [void][TuiTubeInstaller.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    } catch {
+        Write-Warn "PATH changed, but broadcasting WM_SETTINGCHANGE failed; open a new shell to pick it up."
+    }
+}
+
+function Resolve-InstallerPaths {
+    $script:TestRoot = $env:TUITUBE_TEST_ROOT
+    if (-not [string]::IsNullOrEmpty($script:TestRoot)) {
+        if (-not [IO.Path]::IsPathRooted($script:TestRoot)) {
+            Usage-Error 'TUITUBE_TEST_ROOT must be an absolute path'
+        }
+        $script:TestRoot = Normalize-Path $script:TestRoot
+        if (Test-IsRootPath $script:TestRoot) {
+            Usage-Error 'TUITUBE_TEST_ROOT cannot be a drive root'
+        }
+        if (-not (Test-Path -LiteralPath $script:TestRoot -PathType Container)) {
+            Usage-Error 'TUITUBE_TEST_ROOT must already exist'
+        }
+        $script:LocalAppData = Join-Path $script:TestRoot 'AppData\Local'
+        $script:AppData = Join-Path $script:TestRoot 'AppData\Roaming'
+        $script:ConfigDir = Join-Path $script:AppData 'tuitube'
+        $script:CacheDir = Join-Path $script:LocalAppData 'tuitube\thumbs'
+        $script:InstallDir = Join-Path $script:LocalAppData 'TuiTube'
+        $script:BinDir = Join-Path $script:InstallDir 'bin'
+        $script:PluginDir = Join-Path $script:AppData 'mpv\scripts'
+        $script:UserPathFile = Join-Path $script:TestRoot 'user-path.txt'
+        $script:TempRoot = Join-Path $script:TestRoot 'tmp'
+    } else {
+        $script:LocalAppData = $env:LOCALAPPDATA
+        $script:AppData = $env:APPDATA
+        if ([string]::IsNullOrEmpty($script:LocalAppData)) {
+            Fail 4 'LOCALAPPDATA is unavailable' 'Set LOCALAPPDATA and re-run the installer.'
+        }
+        if ([string]::IsNullOrEmpty($script:AppData)) {
+            Fail 4 'APPDATA is unavailable' 'Set APPDATA and re-run the installer.'
+        }
+        $script:LocalAppData = Normalize-Path $script:LocalAppData
+        $script:AppData = Normalize-Path $script:AppData
+        $script:ConfigDir = Join-Path $script:AppData 'tuitube'
+        $script:CacheDir = Join-Path $script:LocalAppData 'tuitube\thumbs'
+        $script:InstallDir = Join-Path $script:LocalAppData 'TuiTube'
+        $script:BinDir = Join-Path $script:InstallDir 'bin'
+        $script:PluginDir = Join-Path $script:AppData 'mpv\scripts'
+        $script:TempRoot = $env:TEMP
+        if ([string]::IsNullOrEmpty($script:TempRoot)) { $script:TempRoot = [IO.Path]::GetTempPath() }
+    }
+
+    $installDirExplicit = -not [string]::IsNullOrEmpty($InstallDir)
+    $binDirExplicit = -not [string]::IsNullOrEmpty($BinDir)
+    if ($installDirExplicit) {
+        if (-not [IO.Path]::IsPathRooted($InstallDir)) {
+            Usage-Error '-InstallDir must be an absolute path'
+        }
+        $script:InstallDir = Normalize-Path $InstallDir
+    }
+    if ($binDirExplicit) {
+        if (-not [IO.Path]::IsPathRooted($BinDir)) {
+            Usage-Error '-BinDir must be an absolute path'
+        }
+        $script:BinDir = Normalize-Path $BinDir
+    } elseif ($installDirExplicit) {
+        $script:BinDir = Join-Path $script:InstallDir 'bin'
+    }
+
+    if (Test-IsRootPath $script:InstallDir) { Usage-Error '-InstallDir cannot be a drive root' }
+    if (Test-IsRootPath $script:BinDir) { Usage-Error '-BinDir cannot be a drive root' }
+    if (Test-PathEqual $script:BinDir $script:InstallDir) {
+        Usage-Error '-BinDir cannot equal -InstallDir'
+    }
+    $userProfile = $env:USERPROFILE
+    if (-not [string]::IsNullOrEmpty($userProfile)) {
+        if (Test-PathEqual $script:InstallDir $userProfile) {
+            Usage-Error '-InstallDir cannot be the user profile directory'
+        }
+        if (Test-PathEqual $script:BinDir $userProfile) {
+            Usage-Error '-BinDir cannot be the user profile directory'
+        }
+    }
+    if (Test-PathWithin $script:ConfigDir $script:InstallDir) {
+        Usage-Error '-InstallDir cannot contain the TuiTube config directory'
+    }
+    if (Test-PathWithin $script:CacheDir $script:InstallDir) {
+        Usage-Error '-InstallDir cannot contain the TuiTube cache directory'
+    }
+    $localAppDataRoot = $script:LocalAppData
+    if (-not [string]::IsNullOrEmpty($localAppDataRoot) -and (Test-PathEqual $script:InstallDir $localAppDataRoot)) {
+        Usage-Error '-InstallDir cannot be the LOCALAPPDATA directory'
+    }
+    $appDataRoot = $script:AppData
+    if (-not [string]::IsNullOrEmpty($appDataRoot) -and (Test-PathEqual $script:InstallDir $appDataRoot)) {
+        Usage-Error '-InstallDir cannot be the APPDATA directory'
+    }
+    if ($script:TestRoot) {
+        foreach ($p in @($script:InstallDir, $script:BinDir, $script:ConfigDir, $script:PluginDir)) {
+            if (-not (Test-PathWithin $p $script:TestRoot)) {
+                Usage-Error "Installer path escapes TUITUBE_TEST_ROOT: $p"
+            }
+        }
+    }
+
+    $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
+    $script:YtdlpTarget = Join-Path $script:InstallDir 'yt-dlp.exe'
+}
+
+function Assert-WindowsPlatform {
+    if (-not [string]::IsNullOrEmpty($env:TUITUBE_TEST_ROOT)) {
+        return
+    }
+    $onWindows = $false
+    try {
+        $onWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [System.Runtime.InteropServices.OSPlatform]::Windows)
+    } catch {
+        $onWindows = $true
+    }
+    if (-not $onWindows) {
+        Fail 3 'Unsupported operating system' 'Run install.ps1 from Windows PowerShell on Windows 10/11 x64.'
+    }
+    if (-not [Environment]::Is64BitOperatingSystem) {
+        Fail 3 '32-bit Windows is unsupported' 'Use a 64-bit Windows 10/11 installation.'
+    }
+    $arch = $env:PROCESSOR_ARCHITECTURE
+    if ($arch -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
+        Fail 3 'Windows ARM64 is unsupported' 'Use the x86_64 Windows release on an x64 PC.'
+    }
+    if ($arch -ne 'AMD64') {
+        Fail 3 "Unsupported Windows architecture: $arch" 'Use a 64-bit x64 Windows 10/11 installation.'
+    }
+}
+
+function Initialize-Arguments {
+    if ($script:Help) {
+        Show-Usage
+        $ex = New-Object System.Exception('help')
+        $ex.Data['ExitCode'] = 0
+        $ex.Data['Skip'] = $true
+        throw $ex
+    }
+    if (-not [string]::IsNullOrEmpty($script:Version) -and -not (Test-Tag $script:Version)) {
+        Usage-Error "Invalid release tag: $script:Version"
+    }
+    if ($script:WithYtdlp -and $script:NoYtdlp) {
+        Usage-Error '-WithYtdlp and -NoYtdlp cannot be combined'
+    }
+    if ($script:InstallMpv -and -not $script:Yes) {
+        Usage-Error '-InstallMpv requires -Yes because the installer never prompts on stdin'
+    }
+    if ($script:Uninstall) {
+        if ($script:InstallPlugin) { Usage-Error '-Uninstall cannot be combined with -InstallPlugin' }
+        if ($script:InstallMpv) { Usage-Error '-Uninstall cannot be combined with -InstallMpv' }
+        if ($script:NoYtdlp) { Usage-Error '-Uninstall cannot be combined with -NoYtdlp' }
+    }
+}
+
+function Get-CommandPath([string]$Name) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($null -eq $cmd) { return $null }
+    if ($cmd.CommandType -eq 'Application') { return $cmd.Source }
+    return $cmd.Name
+}
+
+function Test-CommandAvailable([string]$Name) {
+    return ($null -ne (Get-Command $Name -ErrorAction SilentlyContinue))
+}
+
+function Download-Once([string]$Url, [string]$Destination, [switch]$ApiHeaders) {
+    if ($Url -match '^file://') {
+        $path = ([Uri]$Url).LocalPath
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Copy-Item -LiteralPath $path -Destination $Destination -Force
+            return 0
+        }
+        return 2
+    }
+    if ([IO.Path]::IsPathRooted($Url)) {
+        if (Test-Path -LiteralPath $Url -PathType Leaf) {
+            Copy-Item -LiteralPath $Url -Destination $Destination -Force
+            return 0
+        }
+        return 2
+    }
+    if ($Url -notmatch '^https?://') { return 2 }
+    $headers = @{}
+    if ($ApiHeaders) {
+        $headers['User-Agent'] = 'TuiTube-Installer'
+        $headers['Accept'] = 'application/vnd.github+json'
+    }
+    try {
+        if ($ApiHeaders) {
+            Invoke-RestMethod -Uri $Url -Headers $headers -TimeoutSec 60 |
+                ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $Destination -Encoding UTF8
+        } else {
+            Invoke-WebRequest -Uri $Url -Headers $headers -TimeoutSec 300 -UseBasicParsing -OutFile $Destination
+        }
+        return 0
+    } catch {
+        $response = $null
+        try { $response = $_.Exception.Response } catch { }
+        if ($null -ne $response -and $null -ne $response.StatusCode) {
+            $code = [int]$response.StatusCode
+            if ($code -eq 404 -or $code -eq 410) { return 2 }
+        }
+        return 1
+    }
+}
+
+function Download-Retry([string]$Url, [string]$Destination, [int]$Attempts = 3, [switch]$ApiHeaders) {
+    for ($i = 1; $i -le $Attempts; $i++) {
+        $rc = Download-Once -Url $Url -Destination $Destination -ApiHeaders:$ApiHeaders
+        if ($rc -eq 0) { return 0 }
+        if ($rc -eq 2) { return 2 }
+        if ($i -lt $Attempts) {
+            switch ($i) {
+                1 { Start-Sleep -Seconds 2 }
+                2 { Start-Sleep -Seconds 4 }
+                default { Start-Sleep -Seconds 8 }
+            }
+        }
+    }
+    return 1
+}
+
+function Download-Required([string]$Url, [string]$Destination, [string]$Label) {
+    Write-Download "${Label}: $Url"
+    $rc = Download-Retry -Url $Url -Destination $Destination -Attempts 3
+    switch ($rc) {
+        0 { return }
+        2 { Fail 5 "$Label was not found" 'Check the tag or URL, then re-run.' }
+        default { Fail 5 "$Label download failed" 'Check your network/proxy and re-run, or pass -Version <tag>.' }
+    }
+}
+
+function Resolve-ReleaseFromApi([object]$Releases, [string]$Archive) {
+    $best = $null
+    $bestDate = $null
+    foreach ($release in @($Releases)) {
+        if ($null -eq $release) { continue }
+        if ($release.draft -eq $true) { continue }
+        $names = @()
+        foreach ($asset in @($release.assets)) {
+            if ($null -ne $asset -and $null -ne $asset.name) { $names += [string]$asset.name }
+        }
+        if (-not ($names -contains $Archive)) { continue }
+        if (-not ($names -contains 'SHA256SUMS.txt')) { continue }
+        $tag = [string]$release.tag_name
+        if (-not (Test-Tag $tag)) { continue }
+        $date = [string]$release.published_at
+        if ([string]::IsNullOrEmpty($date)) { $date = [string]$release.created_at }
+        if ($null -eq $best -or $date -gt $bestDate) {
+            $best = $tag
+            $bestDate = $date
+        }
+    }
+    return $best
+}
+
+function Resolve-ReleaseFromAtom([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $text = [IO.File]::ReadAllText($Path)
+    foreach ($match in [regex]::Matches($text, 'releases/tag/([^"''<>\s]+)')) {
+        $tag = [System.Net.WebUtility]::HtmlDecode($match.Groups[1].Value)
+        if (Test-Tag $tag) { return $tag }
+    }
+    return $null
+}
+
+function Resolve-Release {
+    $apiUrl = $env:TUITUBE_RELEASES_API_URL
+    if ([string]::IsNullOrEmpty($apiUrl)) { $apiUrl = $script:DefaultReleasesApiUrl }
+    $atomUrl = $env:TUITUBE_RELEASES_ATOM_URL
+    if ([string]::IsNullOrEmpty($atomUrl)) { $atomUrl = $script:DefaultReleasesAtomUrl }
+    $fallback = $env:TUITUBE_FALLBACK_TAG
+    if ($null -eq $fallback) { $fallback = $script:DefaultFallbackTag }
+    if (-not (Test-Source $apiUrl)) { Usage-Error 'TUITUBE_RELEASES_API_URL must be an HTTP(S), file://, or absolute path' }
+    if (-not (Test-Source $atomUrl)) { Usage-Error 'TUITUBE_RELEASES_ATOM_URL must be an HTTP(S), file://, or absolute path' }
+
+    if (-not [string]::IsNullOrEmpty($script:Version)) {
+        $script:ResolvedVersion = $script:Version
+        return
+    }
+
+    Write-Check 'Resolving the newest release with a Windows archive'
+    $jsonPath = Join-Path $script:TempDir 'releases.json'
+    $rc = Download-Retry -Url $apiUrl -Destination $jsonPath -Attempts 1 -ApiHeaders
+    if ($rc -eq 0) {
+        try {
+            $releases = Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json
+            $script:ResolvedVersion = Resolve-ReleaseFromApi $releases $script:ArchiveName
+        } catch {
+            $script:ResolvedVersion = $null
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($script:ResolvedVersion)) {
+        Write-Warn 'Release API unavailable or unusable; trying the Atom feed'
+        $atomPath = Join-Path $script:TempDir 'releases.atom'
+        $rc = Download-Retry -Url $atomUrl -Destination $atomPath -Attempts 1
+        if ($rc -eq 0) {
+            $script:ResolvedVersion = Resolve-ReleaseFromAtom $atomPath
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($script:ResolvedVersion) -and -not [string]::IsNullOrEmpty($fallback)) {
+        if (Test-Tag $fallback) {
+            $script:ResolvedVersion = $fallback
+            Write-Warn "Using embedded fallback tag $fallback"
+        }
+    }
+    if ([string]::IsNullOrEmpty($script:ResolvedVersion)) {
+        Fail 5 'Could not resolve a TuiTube release' 'Re-run with -Version <tag> after checking your network.'
+    }
+}
+
+function Select-Archive {
+    if ($script:NoYtdlp) {
+        if (-not (Test-CommandAvailable 'mpv') -and -not $script:InstallMpv) {
+            Fail 4 'The slim Windows archive requires mpv on PATH' 'Install mpv or omit -NoYtdlp to use the bundled archive.'
+        }
+        $script:ArchiveName = $script:SlimArchive
+        $script:ArchiveTop = 'tuitube-windows-x64'
+        $script:ArchiveIsBundled = $false
+        $script:ResolvedVersion = $null
+        $script:ArchiveUrl = $null
+        $script:SumsUrl = $null
+    } else {
+        $script:ArchiveName = $script:BundledArchive
+        $script:ArchiveTop = 'tuitube-windows-x64-bundled'
+        $script:ArchiveIsBundled = $true
+    }
+}
+
+function Set-ReleaseUrls {
+    $base = $env:TUITUBE_RELEASE_BASE_URL
+    if (-not [string]::IsNullOrEmpty($base)) {
+        if (-not (Test-Source $base)) { Usage-Error 'TUITUBE_RELEASE_BASE_URL must be an HTTP(S), file://, or absolute path' }
+        $script:ReleaseBase = $base.TrimEnd('/', '\')
+    } else {
+        $script:ReleaseBase = "$($script:DefaultReleasesBaseUrl)/$($script:ResolvedVersion)"
+    }
+    $script:ArchiveUrl = "$($script:ReleaseBase)/$($script:ArchiveName)"
+    $script:SumsUrl = "$($script:ReleaseBase)/SHA256SUMS.txt"
+}
+
+function Get-ExpectedChecksum([string]$SumsPath, [string]$Target) {
+    $count = 0
+    $digest = $null
+    foreach ($line in [IO.File]::ReadAllLines($SumsPath)) {
+        $clean = $line.TrimEnd("`r")
+        $m = [regex]::Match($clean, '^([0-9A-Fa-f]+)[ \t]+(.+)$')
+        if (-not $m.Success) { continue }
+        $name = $m.Groups[2].Value.TrimStart()
+        if ($name.StartsWith('*')) { $name = $name.Substring(1) }
+        if ($name -ceq $Target) {
+            $count++
+            if ($m.Groups[1].Value.Length -eq 64) {
+                $digest = $m.Groups[1].Value.ToLowerInvariant()
+            } else {
+                return $null
+            }
+        }
+    }
+    if ($count -ne 1) { return $null }
+    return $digest
+}
+
+function Verify-Checksum([string]$FilePath, [string]$SumsPath, [string]$Name, [string]$Label) {
+    $expected = Get-ExpectedChecksum $SumsPath $Name
+    if ([string]::IsNullOrEmpty($expected)) {
+        Fail 6 "No unique valid checksum for $Name" 'Verify SHA256SUMS.txt was published for this release; do not bypass verification.'
+    }
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Fail 6 "$Label checksum mismatch" 'Delete the partial download and re-run; report the release if this persists.'
+    }
+    Write-Verify "$Label checksum OK ($actual)"
+}
+
+function Get-YtdlpUrls {
+    $base = $env:TUITUBE_YTDLP_BASE_URL
+    $sums = $env:TUITUBE_YTDLP_SUMS_URL
+    $version = $env:TUITUBE_YTDLP_VERSION
+    if (-not [string]::IsNullOrEmpty($version) -and -not (Test-Tag $version)) {
+        Usage-Error 'TUITUBE_YTDLP_VERSION is not a valid tag'
+    }
+    if (-not [string]::IsNullOrEmpty($base)) {
+        if (-not (Test-Source $base)) { Usage-Error 'TUITUBE_YTDLP_BASE_URL must be an HTTP(S), file://, or absolute path' }
+        $base = $base.TrimEnd('/', '\')
+    } else {
+        if ([string]::IsNullOrEmpty($version)) {
+            $latestPath = Join-Path $script:TempDir 'ytdlp-release.json'
+            $rc = Download-Retry -Url 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest' -Destination $latestPath -Attempts 1 -ApiHeaders
+            if ($rc -eq 0) {
+                try {
+                    $latest = Get-Content -LiteralPath $latestPath -Raw | ConvertFrom-Json
+                    $version = [string]$latest.tag_name
+                    if (-not (Test-Tag $version)) { $version = $null }
+                } catch {
+                    $version = $null
+                }
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($version)) {
+            $base = "$($script:DefaultYtdlpReleasesBaseUrl)/$version"
+        } else {
+            $base = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download'
+        }
+    }
+    if (-not [string]::IsNullOrEmpty($sums)) {
+        if (-not (Test-Source $sums)) { Usage-Error 'TUITUBE_YTDLP_SUMS_URL must be an HTTP(S), file://, or absolute path' }
+    } else {
+        $sums = "$base/SHA2-256SUMS"
+    }
+    return @{ Base = $base; Sums = $sums }
+}
+
+function New-TempDir {
+    if (-not (Test-Path -LiteralPath $script:TempRoot)) {
+        New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
+    }
+    $path = Join-Path $script:TempRoot ("tuitube." + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $path | Out-Null
+    $script:TempDir = $path
+    $script:PluginSourceDir = Join-Path $path 'plugin-source'
+    $script:PluginNewFiles = @()
+    $script:PluginBackups = @()
+    $script:PluginForceBackups = @()
+}
+
+function Read-Manifest([string]$Path) {
+    try {
+        $obj = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    if ($null -eq $obj) { return $null }
+    if ($obj.schema_version -ne 1) { return $null }
+    if ([string]::IsNullOrEmpty([string]$obj.install_dir)) { return $null }
+    if (-not (Test-PathEqual ([string]$obj.install_dir) $script:InstallDir)) { return $null }
+    return $obj
+}
+
+function ConvertTo-JsonArrayString([object[]]$Items) {
+    $escaped = @()
+    foreach ($item in @($Items)) {
+        if ($null -eq $item) { continue }
+        $escaped += ('"' + (ConvertTo-Json ([string]$item) -Compress) + '"')
+    }
+    return '[' + ($escaped -join ',') + ']'
+}
+
+function Get-ManifestArray([object]$Manifest, [string]$Name) {
+    $result = @()
+    if ($null -eq $Manifest) { return $result }
+    $value = $Manifest.$Name
+    foreach ($item in @($value)) {
+        if ($null -ne $item) { $result += [string]$item }
+    }
+    return $result
+}
+
+function Prepare-ManifestState {
+    $script:ManifestPath = Join-Path $script:InstallDir '.tuitube-install.json'
+    $script:OldManifest = $null
+    $script:OldManifestOk = $false
+    if (Test-Path -LiteralPath $script:ManifestPath -PathType Leaf) {
+        $script:OldManifest = Read-Manifest $script:ManifestPath
+        if ($null -ne $script:OldManifest) {
+            $script:OldManifestOk = $true
+        } elseif (-not $script:Force) {
+            Fail 4 "Existing install manifest is invalid: $($script:ManifestPath)" 'Re-run with -Force to back up the directory and reinstall.'
+        } else {
+            Write-Warn 'Existing install manifest is invalid; -Force will back it up with the app'
+        }
+    }
+
+    if (Test-Path -LiteralPath $script:InstallDir) {
+        if (-not (Get-Item -LiteralPath $script:InstallDir -Force).PSIsContainer) {
+            Fail 4 "Install path exists but is not a directory: $($script:InstallDir)" 'Move it aside or choose another -InstallDir.'
+        }
+        $portable = Join-Path $script:InstallDir 'tuitube_portable_mode.txt'
+        if (Test-Path -LiteralPath $portable -PathType Leaf) {
+            Fail 4 "Portable TuiTube install detected: $($script:InstallDir)" 'Update that portable install manually, or remove tuitube_portable_mode.txt and re-run.'
+        }
+        if (-not $script:OldManifestOk) {
+            $hasExe = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.exe') -PathType Leaf
+            $hasAny = $false
+            if (@(Get-ChildItem -LiteralPath $script:InstallDir -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+                $hasAny = $true
+            }
+            if ($hasExe -or $hasAny) {
+                if (-not $script:Force) {
+                    Fail 4 "Existing non-managed install directory: $($script:InstallDir)" 'Move it aside, or re-run with -Force to back it up and replace it.'
+                }
+                Write-Warn "Replacing a non-managed install because -Force was supplied: $($script:InstallDir)"
+            }
+        }
+    }
+}
+
+function Test-DestinationPreflight {
+    if ((Test-Path -LiteralPath $script:InstallDir) -and -not (Get-Item -LiteralPath $script:InstallDir -Force).PSIsContainer) {
+        Fail 4 "Install path exists but is not a directory: $($script:InstallDir)" 'Move it aside or choose another -InstallDir.'
+    }
+    if ((Test-Path -LiteralPath $script:BinDir) -and -not (Get-Item -LiteralPath $script:BinDir -Force).PSIsContainer) {
+        Fail 4 "PATH shim directory exists but is not a directory: $($script:BinDir)" 'Move it aside or choose another -BinDir.'
+    }
+    Test-WritableTarget $script:InstallDir 'Install directory'
+    Test-WritableTarget $script:BinDir 'PATH shim directory'
+    if ($script:InstallPlugin) {
+        Test-WritableTarget $script:PluginDir 'mpv plugin directory'
+    }
+    $existing = Get-Command 'tuitube' -ErrorAction SilentlyContinue
+    if ($null -ne $existing -and $existing.CommandType -eq 'Application') {
+        $resolved = $existing.Source
+        if (-not (Test-PathEqual $resolved $script:ShimPath) -and -not (Test-PathWithin $resolved $script:InstallDir)) {
+            Fail 4 "PATH already resolves tuitube to an unrelated executable: $resolved" 'Move the conflicting executable or adjust PATH; -Force does not override this conflict.'
+        }
+    }
+    if (Test-Path -LiteralPath $script:ShimPath -PathType Container) {
+        Fail 4 "PATH shim path is a directory: $($script:ShimPath)" 'Move it aside, then re-run.'
+    }
+    if (Test-Path -LiteralPath $script:ShimPath -PathType Leaf) {
+        $content = [IO.File]::ReadAllText($script:ShimPath)
+        $expected = '"' + (Join-Path $script:InstallDir 'tuitube.exe') + '" %*'
+        if ($content -cne $expected) {
+            Fail 4 "PATH shim exists with unrelated content: $($script:ShimPath)" 'Move it aside, then re-run.'
+        }
+    }
+}
+
+function Test-MpvInitial {
+    $script:MpvPending = $false
+    if ($script:ArchiveIsBundled -and -not $script:InstallMpv) {
+        Write-Check 'Using the bundled archive; mpv.exe and yt-dlp.exe will be installed beside tuitube.exe'
+        return
+    }
+    if (Test-CommandAvailable 'mpv') {
+        Write-Check "mpv found at $(Get-CommandPath 'mpv')"
+        return
+    }
+    if (Test-CommandAvailable 'vlc') {
+        Write-Warn 'vlc is present, but mpv is still required for TuiTube plugin playback'
+    }
+    if ($script:InstallMpv) {
+        $script:MpvPending = $true
+        Write-Check 'mpv is missing; package-manager installation was explicitly requested'
+        return
+    }
+    Write-Err 'mpv is required for the slim archive but was not found on PATH'
+    Write-Err '  winget: winget install --id shinchiro.mpv --silent --accept-package-agreements --accept-source-agreements'
+    Write-Err '  scoop:  scoop install mpv'
+    Write-Err 'Re-run with -InstallMpv -Yes to opt into package-manager installation.'
+    Fail 4 'Missing mpv' 'Install mpv with the command above, then re-run the installer.'
+}
+
+function Install-MpvPackage {
+    if (-not $script:MpvPending) { return }
+    $manager = $null
+    if (Test-CommandAvailable 'winget') { $manager = 'winget' }
+    elseif (Test-CommandAvailable 'scoop') { $manager = 'scoop' }
+    else {
+        Fail 4 'No supported package manager found for mpv' 'Install mpv manually with winget or scoop, then re-run.'
+    }
+    Write-Install "Installing mpv with $manager (explicit -InstallMpv -Yes)"
+    $rc = 0
+    if ($manager -eq 'winget') {
+        & winget install --id shinchiro.mpv --silent --accept-package-agreements --accept-source-agreements
+        $rc = $LASTEXITCODE
+    } else {
+        & scoop install mpv
+        $rc = $LASTEXITCODE
+    }
+    if ($rc -ne 0) {
+        Write-Err 'mpv installation failed. System package state may have changed.'
+        Fail 4 'mpv package-manager installation failed' 'Run the package-manager command manually, then re-run the installer.'
+    }
+    $script:MpvInstalledByInstaller = $true
+    if (-not (Test-CommandAvailable 'mpv')) {
+        Fail 4 'mpv is still missing after package installation' 'Check your package manager output, then re-run the installer.'
+    }
+    Write-Install "mpv installed at $(Get-CommandPath 'mpv')"
+}
+
+function Invoke-TestProcess([string]$Path, [string]$Arguments, [string]$WorkingDirectory) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $extension = [IO.Path]::GetExtension($Path).ToLowerInvariant()
+    if ($extension -eq '.cmd' -or $extension -eq '.bat') {
+        $psi.FileName = $env:ComSpec
+        if ([string]::IsNullOrEmpty($psi.FileName)) { $psi.FileName = 'cmd.exe' }
+        $psi.Arguments = '/d /s /c ""' + $Path + '" ' + $Arguments + '"'
+    } else {
+        $psi.FileName = $Path
+        $psi.Arguments = $Arguments
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $WorkingDirectory
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $psi
+    [void]$process.Start()
+    $stdout = $process.StandardOutput.ReadToEnd()
+    $stderr = $process.StandardError.ReadToEnd()
+    $process.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; StdOut = $stdout; StdErr = $stderr }
+}
+
+function Test-StagedExecutable([string]$Path, [string]$Arguments, [string]$Label) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Fail 7 "$Label is missing from the archive" 'Report the release; the archive is incomplete.'
+    }
+    if ($env:TUITUBE_TEST_ROOT) {
+        return ''
+    }
+    try {
+        $result = Invoke-TestProcess $Path $Arguments (Split-Path -Parent $Path)
+    } catch {
+        Fail 8 "$Label could not be executed: $($_.Exception.Message)" 'Inspect the binary and re-run with a compatible release.'
+    }
+    if ($result.ExitCode -ne 0) {
+        if (-not [string]::IsNullOrEmpty($result.StdErr)) { Write-Err $result.StdErr.Trim() }
+        Fail 8 "$Label smoke test failed" 'Inspect the binary/loader error above, then re-run with a compatible release.'
+    }
+    return $result.StdOut
+}
+
+function Test-StagedSmoke {
+    $testCommand = $env:TUITUBE_TEST_SMOKE_COMMAND
+    if (-not [string]::IsNullOrEmpty($testCommand)) {
+        if (-not [IO.Path]::IsPathRooted($testCommand)) {
+            Usage-Error 'TUITUBE_TEST_SMOKE_COMMAND must be an absolute executable path'
+        }
+        if ($env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY -eq '1') {
+            Write-Verify 'Staged TuiTube smoke test skipped by test-only installed-smoke override'
+            return
+        }
+        try {
+            $result = Invoke-TestProcess $testCommand '' $script:StagedApp
+        } catch {
+            Fail 8 "Staged smoke command could not be executed: $($_.Exception.Message)" 'Inspect the test command and re-run.'
+        }
+        if ($result.ExitCode -ne 0) {
+            Fail 8 'Staged smoke test failed' 'Inspect the binary/loader error, then re-run with a compatible release.'
+        }
+        Write-Verify 'Staged TuiTube smoke test passed'
+        return
+    }
+    [void](Test-StagedExecutable (Join-Path $script:StagedApp 'tuitube.exe') '--help' 'Staged TuiTube')
+    Write-Verify 'Staged TuiTube --help smoke test passed'
+}
+
+function Test-InstalledSmoke {
+    $testCommand = $env:TUITUBE_TEST_SMOKE_COMMAND
+    if (-not [string]::IsNullOrEmpty($testCommand)) {
+        if (-not [IO.Path]::IsPathRooted($testCommand)) {
+            Usage-Error 'TUITUBE_TEST_SMOKE_COMMAND must be an absolute executable path'
+        }
+        try {
+            $result = Invoke-TestProcess $testCommand '' $script:InstallDir
+        } catch {
+            Fail 8 "Installed smoke command could not be executed: $($_.Exception.Message)" 'The previous install will be restored; inspect the test command.'
+        }
+        if ($result.ExitCode -ne 0) {
+            Fail 8 'Installed smoke test failed' 'The previous install will be restored; report the release if the binary cannot run.'
+        }
+        Write-Verify 'Installed TuiTube smoke test passed'
+        return
+    }
+    [void](Test-StagedExecutable (Join-Path $script:InstallDir 'tuitube.exe') '--help' 'Installed TuiTube')
+    Write-Verify 'Installed TuiTube --help smoke test passed'
+}
+
+function Test-Archive([string]$ZipPath) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    } catch {
+        Fail 7 'Archive is corrupt or unreadable' 'Delete the cached download and re-run; report the release if it persists.'
+    }
+    try {
+        if ($archive.Entries.Count -eq 0) {
+            Fail 7 'Archive is empty' 'Report the release; the archive is not usable.'
+        }
+        $required = @(
+            "$($script:ArchiveTop)/tuitube.exe",
+            "$($script:ArchiveTop)/tuitube.dll",
+            "$($script:ArchiveTop)/tuitube.json"
+        )
+        if ($script:ArchiveIsBundled) {
+            $required += "$($script:ArchiveTop)/mpv.exe"
+            $required += "$($script:ArchiveTop)/yt-dlp.exe"
+        }
+        $seen = @{}
+        $tops = @{}
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            if ([string]::IsNullOrEmpty($name)) { continue }
+            if ($name.StartsWith('/') -or $name -match '^[A-Za-z]:') {
+                Fail 7 'Archive contains an absolute path' 'Report the release; the installer rejects unsafe archives.'
+            }
+            $parts = $name.Split('/')
+            if ($parts -contains '..') {
+                Fail 7 'Archive contains a .. traversal path' 'Report the release; the installer rejects unsafe archives.'
+            }
+            if ([IO.Path]::IsPathRooted($name)) {
+                Fail 7 'Archive contains a rooted path' 'Report the release; the installer rejects unsafe archives.'
+            }
+            if ($parts[0] -ne $script:ArchiveTop) {
+                Fail 7 "Archive has an unexpected top-level directory: $($parts[0])" 'Report the release; the archive layout does not match the installer contract.'
+            }
+            $tops[$parts[0]] = $true
+            $seen[$name] = $true
+        }
+        if ($tops.Count -ne 1) {
+            Fail 7 'Archive has unexpected files outside the top-level directory' 'Report the release; the archive layout does not match the installer contract.'
+        }
+        $counts = @{}
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName.Replace('\', '/')
+            if ([string]::IsNullOrEmpty($name)) { continue }
+            if ($counts.ContainsKey($name)) {
+                Fail 7 "Archive contains duplicate entry: $name" 'Report the release; the archive layout does not match the installer contract.'
+            }
+            $counts[$name] = $true
+        }
+        foreach ($name in $required) {
+            if (-not $seen.ContainsKey($name)) {
+                Fail 7 "Archive is missing required entry: $name" 'Report the release; the archive is incomplete.'
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Expand-ArchiveSafe([string]$ZipPath, [string]$Destination) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $relative = $entry.FullName.Replace('\', '/')
+            if ([string]::IsNullOrEmpty($relative)) { continue }
+            $target = Join-Path $Destination $relative
+            $full = [IO.Path]::GetFullPath($target)
+            if (-not (Test-PathWithin $full $Destination)) {
+                Fail 7 'Archive entry escapes the staging directory' 'Report the release; the installer rejects unsafe archives.'
+            }
+            if ($relative.EndsWith('/')) {
+                if (-not (Test-Path -LiteralPath $full)) {
+                    New-Item -ItemType Directory -Path $full -Force | Out-Null
+                }
+                continue
+            }
+            $parent = Split-Path -Parent $full
+            if (-not (Test-Path -LiteralPath $parent)) {
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $full, $true)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Prepare-Ytdlp {
+    $script:YtdlpManaged = $false
+    $script:YtdlpPath = ''
+    if ($script:ArchiveIsBundled) {
+        $bundled = Join-Path $script:StagedApp 'yt-dlp.exe'
+        [void](Test-StagedExecutable $bundled '--version' 'Bundled yt-dlp')
+        $script:YtdlpPath = $script:YtdlpTarget
+        $script:YtdlpManaged = $true
+        Write-Verify 'Bundled yt-dlp --version smoke test passed'
+        return
+    }
+    if ($script:NoYtdlp) {
+        Write-Warn 'yt-dlp is not installed and -NoYtdlp was supplied; downloads/search fallback will be unavailable'
+        return
+    }
+    $urls = Get-YtdlpUrls
+    $download = Join-Path $script:TempDir 'yt-dlp.exe'
+    $sums = Join-Path $script:TempDir 'SHA2-256SUMS'
+    Download-Required "$($urls.Base)/yt-dlp.exe" $download 'yt-dlp'
+    Download-Required $urls.Sums $sums 'yt-dlp checksums'
+    Verify-Checksum $download $sums 'yt-dlp.exe' 'yt-dlp'
+    $script:YtdlpDownload = $download
+    $script:YtdlpPath = $script:YtdlpTarget
+    $script:YtdlpManaged = $true
+}
+
+function Prepare-Staging {
+    $parent = Split-Path -Parent $script:InstallDir
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $script:StagingDir = Join-Path $parent ("$(Split-Path -Leaf $script:InstallDir).staging." + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $script:StagingDir | Out-Null
+    $script:StagedApp = Join-Path $script:StagingDir $script:ArchiveTop
+}
+
+function Copy-PluginSourcesForInstall {
+    $script:PluginSourceDir = Join-Path $script:TempDir 'plugin-source'
+    if (-not (Test-Path -LiteralPath $script:PluginSourceDir)) {
+        New-Item -ItemType Directory -Path $script:PluginSourceDir -Force | Out-Null
+    }
+    foreach ($entry in $script:PluginPlan) {
+        if ($entry.Skip) { continue }
+        $destination = Join-Path $script:PluginSourceDir $entry.Name
+        Copy-Item -LiteralPath $entry.Source -Destination $destination -Force
+        $entry.Source = $destination
+    }
+}
+
+function Preserve-InstallFiles {
+    if (-not (Test-Path -LiteralPath $script:InstallDir -PathType Container)) { return }
+    foreach ($name in @('tuitube.json', 'yt-dlp', 'yt-dlp.exe')) {
+        $source = Join-Path $script:InstallDir $name
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $script:StagedApp $name) -Force
+            $script:PreservedFiles += $name
+            Write-Check "Preserving existing install-dir $name across the upgrade"
+        }
+    }
+}
+
+function Prepare-Plugin {
+    $script:PluginManaged = $false
+    $script:PluginPaths = @()
+    $script:PluginPlan = @()
+    if (-not $script:InstallPlugin) {
+        if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+            $oldPaths = Get-ManifestArray $script:OldManifest 'plugin_paths'
+            $carry = $true
+            foreach ($p in $oldPaths) {
+                if (-not (Test-PathWithin $p $script:PluginDir) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                    $carry = $false
+                    break
+                }
+            }
+            if ($carry -and $oldPaths.Count -gt 0) {
+                $script:PluginManaged = $true
+                $script:PluginPaths = $oldPaths
+                $script:ManagedRuntimeDlls = @(Get-ManifestArray $script:OldManifest 'managed_runtime_dlls')
+                Write-Check 'Carrying forward managed mpv plugin ownership'
+            }
+        }
+        return
+    }
+    $mpvAvailable = Test-CommandAvailable 'mpv'
+    if (-not $mpvAvailable -and $script:ArchiveIsBundled) {
+        $mpvAvailable = Test-Path -LiteralPath (Join-Path $script:StagedApp 'mpv.exe') -PathType Leaf
+    }
+    if (-not $mpvAvailable) {
+        Fail 4 'mpv is required before installing the TuiTube plugin' 'Install mpv or re-run with -InstallMpv -Yes, then re-run the installer.'
+    }
+    $sourceDir = $script:StagedApp
+    $pluginSource = Join-Path $sourceDir 'tuitube.dll'
+    if (-not (Test-Path -LiteralPath $pluginSource -PathType Leaf)) {
+        Fail 7 'Staged archive is missing tuitube.dll' 'Report the release; the plugin cannot be installed.'
+    }
+    $sources = @($pluginSource)
+    foreach ($dll in @(Get-ChildItem -LiteralPath $sourceDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)) {
+        if (-not (Test-PathEqual $dll.FullName $pluginSource)) {
+            $sources += $dll.FullName
+        }
+    }
+    $conflicts = @()
+    foreach ($src in $sources) {
+        $name = Split-Path -Leaf $src
+        $target = Join-Path $script:PluginDir $name
+        $entry = [pscustomobject]@{
+            Source = $src
+            Target = $target
+            Name = $name
+            Exists = (Test-Path -LiteralPath $target -PathType Leaf)
+            Skip = $false
+            Managed = $false
+        }
+        if ($entry.Exists) {
+            $oldManaged = $false
+            if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+                foreach ($p in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
+                    if (Test-PathEqual $p $target) { $oldManaged = $true; break }
+                }
+            }
+            $entry.Managed = $oldManaged
+            $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+            $dstHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+            if ($srcHash -eq $dstHash) {
+                $entry.Skip = $true
+                if ($oldManaged) {
+                    $script:PluginManaged = $true
+                    $script:PluginPaths += $target
+                }
+                $script:PluginPlan += $entry
+                continue
+            }
+            if (-not $oldManaged -and -not $script:Force) {
+                $conflicts += $target
+            }
+        }
+        $script:PluginPlan += $entry
+    }
+    if ($conflicts.Count -gt 0) {
+        Write-Err 'Conflicting plugin/runtime files already exist:'
+        foreach ($c in $conflicts) { Write-Err "  $c" }
+        Fail 9 'Plugin target files already exist with different content' 'Re-run with -Force to back up the conflicting files and replace them.'
+    }
+    foreach ($entry in $script:PluginPlan) {
+        if (-not $entry.Skip) {
+            $script:PluginManaged = $true
+            $script:PluginPaths += $entry.Target
+        }
+    }
+    $script:PluginPaths = @($script:PluginPaths | Sort-Object -Unique)
+}
+
+function Install-AppSwap {
+    $script:MutationStarted = $true
+    $shimInsideInstall = Test-PathWithin $script:BinDir $script:InstallDir
+    if ($shimInsideInstall -and (Test-Path -LiteralPath $script:ShimPath -PathType Leaf)) {
+        $script:ShimBackupPath = Join-Path $script:TempDir 'tuitube.cmd.previous'
+        Copy-Item -LiteralPath $script:ShimPath -Destination $script:ShimBackupPath -Force
+        $script:ShimExisted = $true
+    }
+    if (Test-Path -LiteralPath $script:InstallDir -PathType Container) {
+        $base = $script:InstallDir + '.bak.' + (Get-Date -Format 'yyyyMMddHHmmss')
+        $script:BackupDir = $base
+        $i = 1
+        while (Test-Path -LiteralPath $script:BackupDir) {
+            $script:BackupDir = "$base.$i"
+            $i++
+        }
+        Move-Item -LiteralPath $script:InstallDir -Destination $script:BackupDir
+        $script:AppBackedUp = $true
+        Write-Install "Backed up existing install to $($script:BackupDir)"
+    } else {
+        $script:NewInstall = $true
+    }
+    Move-Item -LiteralPath $script:StagedApp -Destination $script:InstallDir
+    $script:AppSwapped = $true
+    if ($shimInsideInstall -and $script:ShimExisted -and $script:ShimBackupPath -and (Test-Path -LiteralPath $script:ShimBackupPath)) {
+        $shimDir = Split-Path -Parent $script:ShimPath
+        if (-not (Test-Path -LiteralPath $shimDir)) {
+            New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $script:ShimBackupPath -Destination $script:ShimPath -Force
+    }
+    Write-Install "Installed app tree at $($script:InstallDir)"
+}
+
+function Install-PreparedYtdlp {
+    if (-not $script:YtdlpManaged) { return }
+    if ($script:ArchiveIsBundled) {
+        [void](Test-StagedExecutable (Join-Path $script:InstallDir 'yt-dlp.exe') '--version' 'Installed yt-dlp')
+        Write-Verify 'Installed yt-dlp --version smoke test passed'
+        return
+    }
+    if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {
+        [void](Test-StagedExecutable $script:YtdlpTarget '--version' 'Existing yt-dlp')
+        $script:YtdlpManaged = $false
+        return
+    }
+    $temp = Join-Path $script:InstallDir ('.yt-dlp.download.' + $PID)
+    if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {
+        $script:YtdlpReplacedBackup = Join-Path $script:TempDir 'yt-dlp.previous'
+        Copy-Item -LiteralPath $script:YtdlpTarget -Destination $script:YtdlpReplacedBackup -Force
+        $script:YtdlpReplaced = $true
+    }
+    Copy-Item -LiteralPath $script:YtdlpDownload -Destination $temp -Force
+    Move-Item -LiteralPath $temp -Destination $script:YtdlpTarget
+    $script:YtdlpNewInstalled = $true
+    [void](Test-StagedExecutable $script:YtdlpTarget '--version' 'Downloaded yt-dlp')
+    Write-Install "yt-dlp installed at $($script:YtdlpTarget)"
+}
+
+function Write-Shim {
+    $content = '"' + (Join-Path $script:InstallDir 'tuitube.exe') + '" %*'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    if (Test-Path -LiteralPath $script:ShimPath -PathType Leaf) {
+        $existing = [IO.File]::ReadAllText($script:ShimPath)
+        if ($existing -ceq $content) {
+            Write-Check "PATH shim already points to $($script:InstallDir)\tuitube.exe"
+            return
+        }
+        $script:ShimExisted = $true
+        if (-not $script:ShimBackupPath) {
+            $script:ShimBackupPath = Join-Path $script:TempDir 'tuitube.cmd.previous'
+        }
+        Copy-Item -LiteralPath $script:ShimPath -Destination $script:ShimBackupPath -Force
+    }
+    if (-not (Test-Path -LiteralPath $script:BinDir)) {
+        New-Item -ItemType Directory -Path $script:BinDir -Force | Out-Null
+    }
+    $tmp = Join-Path $script:BinDir ('.tuitube.cmd.' + $PID)
+    [IO.File]::WriteAllText($tmp, $content, $utf8)
+    Move-Item -LiteralPath $tmp -Destination $script:ShimPath -Force
+    $script:ShimChanged = $true
+    Write-Install "PATH shim created at $($script:ShimPath)"
+}
+
+function Verify-Shim {
+    if (-not (Test-Path -LiteralPath $script:ShimPath -PathType Leaf)) {
+        Fail 4 "PATH shim is missing: $($script:ShimPath)" 'Re-run the installer or create the shim manually.'
+    }
+    $expected = '"' + (Join-Path $script:InstallDir 'tuitube.exe') + '" %*'
+    $actual = [IO.File]::ReadAllText($script:ShimPath)
+    if ($actual -cne $expected) {
+        Fail 4 "PATH shim has unexpected content: $($script:ShimPath)" 'Remove the shim and re-run the installer.'
+    }
+    $raw = Get-UserPathRaw
+    if (-not (Test-PathEntryPresent $raw $script:BinDir)) {
+        Fail 4 "PATH entry is missing: $($script:BinDir)" 'Re-run the installer or add the directory to the user PATH.'
+    }
+}
+
+function Install-PluginFiles {
+    if (-not $script:InstallPlugin) { return }
+    if ($script:PluginPlan.Count -eq 0) {
+        Fail 9 'Plugin installation plan is empty' 'Re-run the installer; the archive may be incomplete.'
+    }
+    if (-not (Test-Path -LiteralPath $script:PluginDir)) {
+        New-Item -ItemType Directory -Path $script:PluginDir -Force | Out-Null
+    }
+    foreach ($entry in $script:PluginPlan) {
+        if ($entry.Skip) { continue }
+        if ($entry.Exists) {
+            $backup = $entry.Target + '.bak.' + (Get-Date -Format 'yyyyMMddHHmmss')
+            Copy-Item -LiteralPath $entry.Target -Destination $backup -Force
+            $script:PluginBackups += [pscustomobject]@{ Original = $entry.Target; Backup = $backup; Managed = $entry.Managed }
+            if (-not $entry.Managed) {
+                $script:PluginForceBackups += $backup
+            }
+        }
+        Copy-Item -LiteralPath $entry.Source -Destination $entry.Target -Force
+        $script:PluginNewFiles += $entry.Target
+        Write-Install "mpv plugin file installed: $($entry.Target)"
+    }
+    foreach ($backup in $script:PluginForceBackups) {
+        Write-Install "Previous plugin file kept at $backup"
+    }
+}
+
+function Rollback {
+    if ($script:RollbackDone) { return $true }
+    $script:RollbackDone = $true
+    if (-not $script:MutationStarted) { return $true }
+    Write-Rollback 'Restoring previous app and PATH state'
+    $ok = $true
+    if ($script:PathChanged) {
+        try {
+            Set-UserPathRaw $script:PathOldRaw
+            Send-EnvironmentChange
+        } catch {
+            $ok = $false
+        }
+    }
+    if ($script:ShimChanged) {
+        try {
+            if (Test-Path -LiteralPath $script:ShimPath) {
+                Remove-Item -LiteralPath $script:ShimPath -Force
+            }
+        } catch {
+            $ok = $false
+        }
+    }
+    if ($script:InstallPlugin) {
+        foreach ($item in $script:PluginBackups) {
+            try {
+                if (Test-Path -LiteralPath $item.Backup) {
+                    Copy-Item -LiteralPath $item.Backup -Destination $item.Original -Force
+                    Remove-Item -LiteralPath $item.Backup -Force
+                }
+            } catch {
+                $ok = $false
+            }
+        }
+        foreach ($file in $script:PluginNewFiles) {
+            $hadBackup = $false
+            foreach ($item in $script:PluginBackups) {
+                if (Test-PathEqual $item.Original $file) { $hadBackup = $true; break }
+            }
+            if (-not $hadBackup) {
+                try {
+                    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+                } catch {
+                    $ok = $false
+                }
+            }
+        }
+    }
+    if ($script:YtdlpNewInstalled -and (Test-Path -LiteralPath $script:YtdlpTarget)) {
+        try { Remove-Item -LiteralPath $script:YtdlpTarget -Force } catch { $ok = $false }
+    }
+    if ($script:YtdlpReplaced -and $script:YtdlpReplacedBackup -and (Test-Path -LiteralPath $script:YtdlpReplacedBackup)) {
+        try { Copy-Item -LiteralPath $script:YtdlpReplacedBackup -Destination $script:YtdlpTarget -Force } catch { $ok = $false }
+    }
+    if ($script:AppSwapped -and (Test-Path -LiteralPath $script:InstallDir)) {
+        try { Remove-Item -LiteralPath $script:InstallDir -Recurse -Force } catch { $ok = $false }
+    }
+    if ($script:AppBackedUp -and $script:BackupDir -and (Test-Path -LiteralPath $script:BackupDir)) {
+        try { Move-Item -LiteralPath $script:BackupDir -Destination $script:InstallDir } catch { $ok = $false }
+    }
+    if ($script:ShimChanged -and $script:ShimExisted -and $script:ShimBackupPath -and (Test-Path -LiteralPath $script:ShimBackupPath)) {
+        try {
+            $shimDir = Split-Path -Parent $script:ShimPath
+            if (-not (Test-Path -LiteralPath $shimDir)) {
+                New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $script:ShimBackupPath -Destination $script:ShimPath -Force
+        } catch {
+            $ok = $false
+        }
+    }
+    if (-not $ok) {
+        Write-Err 'Automatic rollback was incomplete. Manual recovery may be required.'
+        if ($script:BackupDir) { Write-Err "Previous app backup: $($script:BackupDir)" }
+        foreach ($item in $script:PluginBackups) { Write-Err "Previous plugin backup: $($item.Backup)" }
+        return $false
+    }
+    Write-Rollback 'Previous app and PATH state restored'
+    return $true
+}
+
+function Cleanup {
+    if ($script:Cleaned) { return }
+    $script:Cleaned = $true
+    $status = $script:ExitCode
+    if (-not $script:InstallSuccess -and $script:MutationStarted) {
+        if (-not (Rollback)) { $status = 9 }
+    }
+    if (-not $script:InstallSuccess -and $script:MpvInstalledByInstaller) {
+        Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+    }
+    if ($script:StagingDir -and (Test-Path -LiteralPath $script:StagingDir)) {
+        try { Remove-Item -LiteralPath $script:StagingDir -Recurse -Force } catch { }
+    }
+    if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
+        try { Remove-Item -LiteralPath $script:TempDir -Recurse -Force } catch { }
+    }
+    $script:ExitCode = $status
+}
+
+function Write-Manifest {
+    $managed = @()
+    $managedDllNames = @()
+    if (Test-Path -LiteralPath $script:InstallDir -PathType Container) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -File -Force)) {
+            $relative = $item.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
+            if ($relative -eq '.tuitube-install.json') { continue }
+            if ($script:PreservedFiles -contains $relative) { continue }
+            $managed += $relative
+        }
+    }
+    if ($script:InstallPlugin) {
+        $managedDllNames = @($script:ManagedRuntimeDlls)
+    }
+    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $obj = [ordered]@{
+        schema_version = 1
+        version = $script:ResolvedVersion
+        platform = 'windows-x64'
+        installed_at = $now
+        install_dir = $script:InstallDir
+        bin_dir = $script:BinDir
+        shim_path = $script:ShimPath
+        path_entry_added = [bool]$script:PathEntryAdded
+        ytdlp_managed = [bool]$script:YtdlpManaged
+        ytdlp_path = [string]$script:YtdlpPath
+        plugin_managed = [bool]$script:PluginManaged
+        plugin_paths = @($script:PluginPaths)
+        managed_runtime_dlls = @($managedDllNames | Sort-Object -Unique)
+        managed_files = @($managed | Sort-Object)
+        preserved_files = @($script:PreservedFiles)
+    }
+    $json = ConvertTo-Json -InputObject $obj -Depth 8
+    $tmp = Join-Path $script:InstallDir ('.tuitube-install.json.tmp.' + $PID)
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $script:ManifestPath -Force
+    Write-Install "Install manifest written to $($script:ManifestPath)"
+}
+
+function Complete-Install {
+    $script:InstallSuccess = $true
+    if ($script:BackupDir -and (Test-Path -LiteralPath $script:BackupDir)) {
+        try { Remove-Item -LiteralPath $script:BackupDir -Recurse -Force } catch { Write-Warn "Could not remove backup: $($script:BackupDir)" }
+    }
+    $parent = Split-Path -Parent $script:InstallDir
+    $leaf = Split-Path -Leaf $script:InstallDir
+    if (Test-Path -LiteralPath $parent) {
+        foreach ($old in @(Get-ChildItem -LiteralPath $parent -Directory -Filter "$leaf.bak.*" -ErrorAction SilentlyContinue)) {
+            try { Remove-Item -LiteralPath $old.FullName -Recurse -Force } catch { }
+        }
+    }
+    foreach ($backup in $script:PluginBackups) {
+        if (-not ($script:PluginForceBackups -contains $backup.Backup) -and (Test-Path -LiteralPath $backup.Backup)) {
+            try { Remove-Item -LiteralPath $backup.Backup -Force } catch { Write-Warn "Could not remove plugin backup: $($backup.Backup)" }
+        }
+    }
+    Write-Install "TuiTube $($script:ResolvedVersion) installed at $($script:InstallDir)"
+    Write-Install "PATH shim: $($script:ShimPath)"
+    if ($script:YtdlpManaged) {
+        Write-Install "Managed yt-dlp: $($script:YtdlpPath)"
+    } elseif (-not [string]::IsNullOrEmpty($script:YtdlpPath)) {
+        Write-Install "Using existing yt-dlp: $($script:YtdlpPath)"
+    }
+    if ($script:PluginManaged) {
+        Write-Install "Managed mpv plugin files: $($script:PluginPaths.Count)"
+    }
+    if ($script:MpvInstalledByInstaller) {
+        Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+    }
+    Write-Install "Open a new shell to pick up the updated user PATH."
+    Write-Install "Run 'tuitube' (or '$($script:ShimPath)') to start."
+    Write-Install 'Re-run the same command to update; use -Uninstall to remove managed files.'
+}
+
+function Invoke-Uninstall {
+    $manifestPath = Join-Path $script:InstallDir '.tuitube-install.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        if ((Test-Path -LiteralPath $script:InstallDir) -or (Test-Path -LiteralPath $script:ShimPath)) {
+            Write-Err "Install manifest is missing: $manifestPath"
+            Write-ManualCleanup
+            Fail 9 'Cannot uninstall without an ownership manifest' 'Remove only paths you recognize; user data must be preserved.'
+        }
+        Write-Check "TuiTube is not installed under $($script:InstallDir)"
+        return
+    }
+    $manifest = Read-Manifest $manifestPath
+    if ($null -eq $manifest) {
+        Write-Err "Install manifest is corrupt or does not match $($script:InstallDir)"
+        Write-ManualCleanup
+        Fail 9 'Refusing destructive uninstall with a corrupt manifest' 'Remove only paths you recognize; user data must be preserved.'
+    }
+    $script:OldManifest = $manifest
+    $script:OldManifestOk = $true
+    Write-Check "Uninstalling TuiTube $($manifest.version)"
+
+    $ytdlp = [string]$manifest.ytdlp_path
+    if ($manifest.ytdlp_managed -eq $true -and -not [string]::IsNullOrEmpty($ytdlp)) {
+        if ((Test-PathWithin $ytdlp $script:ConfigDir) -or (Test-PathWithin $ytdlp $script:InstallDir)) {
+            if (Test-Path -LiteralPath $ytdlp -PathType Leaf) {
+                Remove-Item -LiteralPath $ytdlp -Force
+                Write-Install "Removed managed yt-dlp: $ytdlp"
+            }
+        } else {
+            Write-Warn "Leaving yt-dlp outside managed paths: $ytdlp"
+        }
+    }
+
+    if ($manifest.plugin_managed -eq $true) {
+        foreach ($plugin in (Get-ManifestArray $manifest 'plugin_paths')) {
+            if (-not (Test-PathWithin $plugin $script:PluginDir)) {
+                Write-Warn "Leaving plugin outside the managed plugin directory: $plugin"
+                continue
+            }
+            if (Test-Path -LiteralPath $plugin) {
+                Remove-Item -LiteralPath $plugin -Force
+                Write-Install "Removed managed mpv plugin file: $plugin"
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath $script:InstallDir -PathType Container) {
+        $managedFiles = Get-ManifestArray $manifest 'managed_files'
+        $unmanaged = $false
+        if ($managedFiles.Count -eq 0) {
+            $unmanaged = $true
+        } else {
+            foreach ($item in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -Force -ErrorAction SilentlyContinue)) {
+                if ($item.PSIsContainer) { continue }
+                $relative = $item.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
+                if ($relative -eq '.tuitube-install.json') { continue }
+                if (-not ($managedFiles -contains $relative)) {
+                    $unmanaged = $true
+                    break
+                }
+            }
+        }
+        if ($unmanaged) {
+            $preserved = $script:InstallDir + '.preserved.' + (Get-Date -Format 'yyyyMMddHHmmss')
+            $i = 1
+            while (Test-Path -LiteralPath $preserved) {
+                $preserved = $script:InstallDir + '.preserved.' + (Get-Date -Format 'yyyyMMddHHmmss') + ".$i"
+                $i++
+            }
+            Move-Item -LiteralPath $script:InstallDir -Destination $preserved
+            Write-Install "Preserved install directory with unmanaged files: $preserved"
+        } else {
+            Remove-Item -LiteralPath $script:InstallDir -Recurse -Force
+            Write-Install "Removed managed install directory: $($script:InstallDir)"
+        }
+    } else {
+        Write-Check "Install directory already absent: $($script:InstallDir)"
+    }
+
+    if (Test-Path -LiteralPath $script:ShimPath -PathType Leaf) {
+        $expected = '"' + (Join-Path $script:InstallDir 'tuitube.exe') + '" %*'
+        $actual = [IO.File]::ReadAllText($script:ShimPath)
+        if ($actual -ceq $expected) {
+            Remove-Item -LiteralPath $script:ShimPath -Force
+            Write-Install "Removed managed PATH shim: $($script:ShimPath)"
+        } else {
+            Write-Warn "Leaving unrelated PATH shim: $($script:ShimPath)"
+        }
+    }
+
+    if ($manifest.path_entry_added -eq $true) {
+        if (Remove-UserPathEntry $script:BinDir) {
+            Send-EnvironmentChange
+            Write-Install "Removed managed user PATH entry: $($script:BinDir)"
+        }
+    }
+    Write-Install 'Uninstall complete. User config/state and downloads were preserved.'
+}
+
+function Write-ManualCleanup {
+    Write-Err "Managed app directory: $($script:InstallDir)"
+    Write-Err "PATH shim: $($script:ShimPath)"
+    Write-Err "Installer yt-dlp path: $($script:YtdlpTarget)"
+    Write-Err "mpv plugin directory: $($script:PluginDir)"
+    Write-Err 'Remove only paths you recognize; user config/state and downloads must be preserved.'
+}
+
+function Invoke-DryRun {
+    Write-Check "Platform: Windows $($env:PROCESSOR_ARCHITECTURE)"
+    Write-Check "Install directory: $($script:InstallDir)"
+    Write-Check "PATH shim: $($script:ShimPath)"
+    Write-Check "Plugin target: $($script:PluginDir)"
+    if ($script:Version) {
+        Write-Check "Version: $($script:Version)"
+    } else {
+        Write-Check 'Version: latest available release (resolved during the real install)'
+    }
+    if ($script:NoYtdlp) {
+        Write-Check "Archive: $($script:SlimArchive) (requires mpv on PATH)"
+    } else {
+        Write-Check "Archive: $($script:BundledArchive) (includes mpv.exe and yt-dlp.exe)"
+    }
+    Write-Check "Download tool: PowerShell Invoke-WebRequest"
+    Write-Check "Archive extractor: System.IO.Compression.ZipFile"
+    Write-Check "Checksum tool: Get-FileHash SHA256"
+    if (Test-CommandAvailable 'mpv') {
+        Write-Check "mpv: present at $(Get-CommandPath 'mpv')"
+    } elseif ($script:InstallMpv) {
+        Write-Check 'mpv: missing; would install with winget/scoop (-InstallMpv -Yes)'
+    } elseif ($script:NoYtdlp) {
+        Write-Warn 'mpv: missing; the slim archive requires mpv and the real install would fail'
+    } else {
+        Write-Check 'mpv: missing from PATH; the bundled archive supplies mpv.exe'
+    }
+    if (Test-CommandAvailable 'ffmpeg') {
+        Write-Check "ffmpeg: present at $(Get-CommandPath 'ffmpeg')"
+    } else {
+        Write-Warn 'ffmpeg: missing; optional, needed for merging high-resolution downloads'
+    }
+    Write-Install "Would stage beside $($script:InstallDir), verify checksums, smoke-test, and swap atomically"
+    Write-Install 'Would update the user PATH only after the app swap and smoke checks pass'
+    Write-Check 'Dry run complete; no files or PATH entries were changed'
+}
+
+function Invoke-Install {
+    New-TempDir
+    Prepare-ManifestState
+    Resolve-Release
+    Set-ReleaseUrls
+    if ($script:OldManifestOk -and $script:OldManifest.version -eq $script:ResolvedVersion -and -not $script:Force) {
+        $script:YtdlpManaged = [bool]($script:OldManifest.ytdlp_managed -eq $true)
+        $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
+        if (-not (Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.exe') -PathType Leaf)) {
+            Write-Check "Manifest says $($script:ResolvedVersion) is installed, but tuitube.exe is missing; repairing"
+        } else {
+            Write-Check "TuiTube $($script:ResolvedVersion) is already installed at $($script:InstallDir)"
+            Test-InstalledSmoke
+            $script:MutationStarted = $true
+            $script:YtdlpManaged = [bool]($script:OldManifest.ytdlp_managed -eq $true)
+            $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
+            $script:PluginManaged = [bool]($script:OldManifest.plugin_managed -eq $true)
+            $script:PluginPaths = @(Get-ManifestArray $script:OldManifest 'plugin_paths')
+            $script:PreservedFiles = @(Get-ManifestArray $script:OldManifest 'preserved_files')
+            $script:ManagedRuntimeDlls = @(Get-ManifestArray $script:OldManifest 'managed_runtime_dlls')
+            $script:PathEntryAdded = [bool]($script:OldManifest.path_entry_added -eq $true)
+            if ($script:OldManifest.path_entry_added -eq $true) {
+                $script:PathOldRaw = Get-UserPathRaw
+            }
+            Write-Shim
+            if (-not (Test-PathEntryPresent (Get-UserPathRaw) $script:BinDir)) {
+                $script:PathOldRaw = Get-UserPathRaw
+                $added = Add-UserPathEntry $script:BinDir
+                if ($added) {
+                    $script:PathChanged = $true
+                    $script:PathEntryAdded = $true
+                    Send-EnvironmentChange
+                }
+            }
+            Verify-Shim
+            if ($script:InstallPlugin) {
+                $installedDll = Join-Path $script:InstallDir 'tuitube.dll'
+                if (-not (Test-Path -LiteralPath $installedDll -PathType Leaf)) {
+                    Fail 4 'The installed app is missing tuitube.dll' 'Re-run with -Force to reinstall the archive before installing the plugin.'
+                }
+                $script:PluginSourceDir = $script:InstallDir
+                $script:PluginPlan = @()
+                $pluginEntry = [pscustomobject]@{
+                    Source = $installedDll
+                    Target = (Join-Path $script:PluginDir 'tuitube.dll')
+                    Name = 'tuitube.dll'
+                    Exists = (Test-Path -LiteralPath (Join-Path $script:PluginDir 'tuitube.dll') -PathType Leaf)
+                    Skip = $false
+                    Managed = $false
+                }
+                $script:PluginPlan += $pluginEntry
+                foreach ($dll in @(Get-ChildItem -LiteralPath $script:InstallDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)) {
+                    if (-not (Test-PathEqual $dll.FullName $installedDll)) {
+                        $target = Join-Path $script:PluginDir $dll.Name
+                        $script:PluginPlan += [pscustomobject]@{
+                            Source = $dll.FullName
+                            Target = $target
+                            Name = $dll.Name
+                            Exists = (Test-Path -LiteralPath $target -PathType Leaf)
+                            Skip = $false
+                            Managed = $false
+                        }
+                    }
+                }
+                foreach ($entry in $script:PluginPlan) {
+                    if ($entry.Exists) {
+                        $oldManaged = $false
+                        if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+                            foreach ($p in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
+                                if (Test-PathEqual $p $entry.Target) { $oldManaged = $true; break }
+                            }
+                        }
+                        $entry.Managed = $oldManaged
+                        $srcHash = (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash
+                        $dstHash = (Get-FileHash -LiteralPath $entry.Target -Algorithm SHA256).Hash
+                        if ($srcHash -eq $dstHash) {
+                            $entry.Skip = $true
+                            if ($oldManaged) { $script:PluginManaged = $true; $script:PluginPaths += $entry.Target }
+                            continue
+                        }
+                        if (-not $oldManaged -and -not $script:Force) {
+                            Fail 9 "Plugin target already exists with different content: $($entry.Target)" 'Re-run with -Force to back up the conflicting files and replace them.'
+                        }
+                    }
+                    $script:PluginManaged = $true
+                    $script:PluginPaths += $entry.Target
+                }
+                $script:PluginPaths = @($script:PluginPaths | Sort-Object -Unique)
+                $script:ManagedRuntimeDlls = @($script:PluginPlan | Where-Object { $_.Name -like '*.dll' -and $_.Name -ne 'tuitube.dll' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+                Install-PluginFiles
+            }
+            Write-Manifest
+            $script:InstallSuccess = $true
+            Write-Install 'Already installed; app files were not changed'
+            return
+        }
+    }
+
+    Test-MpvInitial
+    Download-Required $script:SumsUrl (Join-Path $script:TempDir 'SHA256SUMS.txt') 'TuiTube checksums'
+    $zip = Join-Path $script:TempDir $script:ArchiveName
+    Download-Required $script:ArchiveUrl $zip 'TuiTube archive'
+    Verify-Checksum $zip (Join-Path $script:TempDir 'SHA256SUMS.txt') $script:ArchiveName 'TuiTube archive'
+    if ($script:MpvPending -or ($script:NoYtdlp -and $script:InstallMpv -and -not (Test-CommandAvailable 'mpv'))) {
+        $script:MpvPending = $true
+        Install-MpvPackage
+    }
+    Prepare-Staging
+    Test-Archive $zip
+    Expand-ArchiveSafe $zip $script:StagingDir
+    Preserve-InstallFiles
+    Prepare-Ytdlp
+    Test-StagedSmoke
+    Prepare-Plugin
+    if ($script:InstallPlugin) {
+        Copy-PluginSourcesForInstall
+    }
+    Install-AppSwap
+    Install-PreparedYtdlp
+    Test-InstalledSmoke
+    Write-Shim
+    $script:PathOldRaw = Get-UserPathRaw
+    $oldPathManaged = $false
+    if ($script:OldManifestOk -and $null -ne $script:OldManifest) {
+        $oldPathManaged = $script:OldManifest.path_entry_added -eq $true
+    }
+    if (-not (Test-PathEntryPresent $script:PathOldRaw $script:BinDir)) {
+        $added = Add-UserPathEntry $script:BinDir
+        if ($added) {
+            $script:PathChanged = $true
+            $script:PathEntryAdded = $true
+            Send-EnvironmentChange
+        }
+    } elseif ($oldPathManaged) {
+        $script:PathEntryAdded = $true
+    }
+    Verify-Shim
+    Install-PluginFiles
+    if ($script:InstallPlugin) {
+        foreach ($entry in $script:PluginPlan) {
+            if ($entry.Name -like '*.dll' -and $entry.Name -ne 'tuitube.dll') {
+                $script:ManagedRuntimeDlls += $entry.Name
+            }
+        }
+        $script:ManagedRuntimeDlls = @($script:ManagedRuntimeDlls | Sort-Object -Unique)
+    }
+    Write-Manifest
+    Complete-Install
+}
+
+function Invoke-Main {
+    $script:ExitCode = 0
+    try {
+        Initialize-Color
+        Initialize-Arguments
+        Assert-WindowsPlatform
+        Resolve-InstallerPaths
+        if ($script:Uninstall) {
+            if ($script:DryRun) {
+                $manifestPath = Join-Path $script:InstallDir '.tuitube-install.json'
+                if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+                    $m = Read-Manifest $manifestPath
+                    if ($null -eq $m) {
+                        Fail 9 'Refusing destructive uninstall with a corrupt manifest' 'Remove only paths you recognize; user data must be preserved.'
+                    }
+                    Write-Check "Would uninstall using manifest: $manifestPath"
+                    Write-Install "Would remove managed app files and PATH shim: $($script:ShimPath)"
+                    Write-Check 'Dry run complete; no files or PATH entries were changed'
+                } elseif ((Test-Path -LiteralPath $script:InstallDir) -or (Test-Path -LiteralPath $script:ShimPath)) {
+                    Fail 9 "Install manifest is missing: $manifestPath" 'Remove only paths you recognize; user data must be preserved.'
+                } else {
+                    Write-Check "TuiTube is not installed under $($script:InstallDir)"
+                }
+                return
+            }
+            Invoke-Uninstall
+            return
+        }
+        if ($script:DryRun) {
+            Invoke-DryRun
+            return
+        }
+        Select-Archive
+        Test-DestinationPreflight
+        Invoke-Install
+    } catch {
+        $ex = $_.Exception
+        $code = 1
+        if ($null -ne $ex.Data -and $ex.Data.Contains('ExitCode')) {
+            $code = [int]$ex.Data['ExitCode']
+        }
+        $reported = $false
+        $skip = $false
+        if ($null -ne $ex.Data -and $ex.Data.Contains('Reported')) {
+            $reported = [bool]$ex.Data['Reported']
+        }
+        if ($null -ne $ex.Data -and $ex.Data.Contains('Skip')) {
+            $skip = [bool]$ex.Data['Skip']
+        }
+        if (-not $reported -and -not $skip) {
+            Write-Err "Unexpected installer error: $($ex.Message)"
+        }
+        $script:ExitCode = $code
+    } finally {
+        Cleanup
+    }
+    exit $script:ExitCode
+}
+
+Invoke-Main

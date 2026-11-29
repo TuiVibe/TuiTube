@@ -47,6 +47,9 @@ jobs:
           h2=$(sha256sum ./tuitube | awk '{print $1}')
           test "$h1" = "$h2"
 
+      - name: Installer tests (POSIX, hermetic)
+        run: sh tests/install/test_install.sh
+
   build-and-test-windows:
     runs-on: windows-latest
     defaults:
@@ -95,3 +98,13 @@ jobs:
         with:
           name: tuitube-windows-x64
           path: dist/tuitube-windows-x64
+
+      - name: Installer parse check (PowerShell 5.1)
+        shell: powershell
+        run: |
+          [void][scriptblock]::Create((Get-Content -Raw ./install.ps1))
+          [void][scriptblock]::Create((Get-Content -Raw ./tests/install/test_install.ps1))
+
+      - name: Installer tests (PowerShell, hermetic)
+        shell: powershell
+        run: ./tests/install/test_install.ps1

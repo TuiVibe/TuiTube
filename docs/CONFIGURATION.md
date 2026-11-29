@@ -40,6 +40,8 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 
 TuiTube does not bundle `mpv` or `yt-dlp`. Both standalone and `mpv` plugin targets share a unified `yt-dlp` resolver across startup checks, video playback (`--script-opts-append=ytdl_hook-ytdl_path=...` for standalone `mpv` and file-local `script-opts-append` for the `mpv` plugin), `Ctrl+S` background downloads, and `yt-dlp` search fallback.
 
+> **Installer note:** `install.sh` (Linux/WSL) and `install.ps1` (Windows) set up these runtime binaries for you. Linux downloads the official `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. See the README's “Install (one line)” section for flags, update, and uninstall behavior.
+
 ### Placement Matrix
 
 | Target | System `PATH` / Package Manager | App / Host Directory | TuiTube Config Directory | Explicit `"ytdlp_path"` in `tuitube.json` |
@@ -96,7 +98,7 @@ Alternatively, save the binary anywhere and point `"ytdlp_path"` in `tuitube.jso
 
 ## 4. Complete `tuitube.json` Option Reference
 
-All 27 configuration keys are optional; omitted keys keep their built-in defaults.
+All 28 configuration keys are optional; omitted keys keep their built-in defaults.
 
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -117,7 +119,7 @@ All 27 configuration keys are optional; omitted keys keep their built-in default
 | `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `mascot` | `string` | `""` | Path to PNG/JPEG image | Optional mascot artwork displayed on the empty detail view. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `single_click_select` | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
-| `show_extra_metadata` | `boolean` | `false` | `true` / `false` | Show additional metadata (view counts, publish dates) in list rows. |
+| `show_extra_metadata` | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
 | `infinite_scroll` | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
 | `save_history` | `boolean` | `true` | `true` / `false` | Persist watched videos to `history.json`. |
 | `dim_watched_videos` | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |
@@ -125,6 +127,7 @@ All 27 configuration keys are optional; omitted keys keep their built-in default
 | `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
 | `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
 | `hide_members_only` | `boolean` | `false` | `true` / `false` | Also accepts alias `"hide_member_videos"`. Hides channel-members-only videos in search/browse/recommended (and Feed when `feed_use_rss: false`). |
+| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep localized metadata. UI language is still controlled by `language`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `key_bindings` | `array` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |
 
@@ -133,6 +136,16 @@ All 27 configuration keys are optional; omitted keys keep their built-in default
 YouTube's InnerTube API returns localized video titles and descriptions according to the request's `context.client.hl` and `Accept-Language` header. Because YouTube does not provide an unauthenticated *"original uploader language only"* parameter, videos that have creator-provided or auto-translated metadata will match your configured `"language"`:
 - `"language": "auto"` (default) aligns YouTube results with your OS language (e.g., Vietnamese `"vi"` / `"VN"`, Japanese `"ja"` / `"JP"`, English `"en"` / `"US"`).
 - To force a consistent language regardless of OS settings, set `"language": "en"` or `"language": "vi"`, etc.
+
+By default, video titles and the selected video's description use the uploader's **original** metadata while the UI chrome stays localized. Originals are resolved lazily and best-effort:
+- List-row titles are resolved first via YouTube's public **oEmbed** endpoint (`https://www.youtube.com/oembed?url=...&format=json`), with a `youtubei/v1/player` fallback using an English/neutral request context when oEmbed fails.
+- The selected detail video additionally fetches `youtubei/v1/player` once to restore `videoDetails.title` and `videoDetails.shortDescription`, which are less affected by the configured locale than `next`.
+- Resolution is **lazy, non-blocking, and best-effort**: lists render immediately, then originals are filled in on background workers (first ~30 unresolved video rows per list, with a bounded success-only cache). Failed/private/deleted lookups silently keep the localized text — no error is surfaced.
+- If the player metadata lacks a title or description, the existing original-title lookup and localized `next` description remain as fallbacks.
+- Resolved originals are used consistently for list rows, the detail pane, player window titles, download status, Favorites and History; history persistence keeps the original so it survives a restart.
+- URLs in the displayed description are underlined and clickable; HTTP(S), `www.`, and conservative bare-domain links open in the default browser. Bare-domain links are limited to a curated set of common generic and country-code TLDs, so ordinary file names such as `README.md` or `image.png` are not linkified. Unbroken tokens longer than 2048 bytes are not linkified. Unsupported schemes and truncated `...` links are ignored. Copy Description always copies the displayed description text.
+- Channel and playlist names are uploader-authored and already unlocalized, so they are shown as-is. RSS-feed and `yt-dlp` search results are natively original and need no extra lookup.
+- Set `"original_titles": false` to explicitly opt back into locale-translated titles/descriptions and avoid the extra lookups. Already-resolved or history-persisted originals are then ignored (not displayed) everywhere, and description links stay clickable on the localized text.
 
 ---
 

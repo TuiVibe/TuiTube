@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <pango/pangocairo.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,22 @@
 #endif
 
 static int g_tests_run = 0;
+
+/*
+ * The wrapped-link geometry test needs a real Pango layout, which on Linux
+ * makes libpangoft2 call FcInit(). fontconfig 2.15 on Ubuntu parses its XML
+ * config through libexpat on an internal thread and intentionally retains those
+ * allocations for the process lifetime; LeakSanitizer reports them as direct
+ * leaks even though none of the bytes belong to TuiTube. Suppress only those
+ * two third-party modules so leaks in our own code are still fatal.
+ */
+#if defined(__SANITIZE_ADDRESS__)
+const char *__lsan_default_suppressions(void);
+const char *__lsan_default_suppressions(void) {
+    return "leak:libfontconfig\n"
+           "leak:libexpat\n";
+}
+#endif
 
 static void test_temp_base(char *out, size_t cap) {
 #ifdef _WIN32
@@ -313,11 +330,15 @@ static void test_innertube_search_browse_next_json(void) {
     assert(ml.items[0].kind == ITEM_VIDEO && strcmp(ml.items[0].id, "vid00000001") == 0);
     assert(strcmp(ml.items[0].title, "Legacy Video") == 0);
     assert(strcmp(ml.items[0].author_id, "UC111") == 0);
+    assert(ml.items[0].view_count_text && strcmp(ml.items[0].view_count_text, "10K views") == 0);
+    assert(ml.items[0].published_text && strcmp(ml.items[0].published_text, "2 days ago") == 0);
     assert(ml.items[0].is_live == true);
 
     assert(ml.items[1].kind == ITEM_CHANNEL && strcmp(ml.items[1].id, "UC2222222222") == 0);
     assert(ml.items[2].kind == ITEM_PLAYLIST && strcmp(ml.items[2].id, "PL999888") == 0);
     assert(strcmp(ml.items[2].title, "Modern Playlist Lockup") == 0);
+    assert(ml.items[2].author && strcmp(ml.items[2].author, "Creator X") == 0);
+    assert(ml.items[2].view_count_text && strcmp(ml.items[2].view_count_text, "25 videos") == 0);
     assert(strcmp(ml.items[2].thumbnail_url, "https://i.ytimg.com/vi/abc/mqdefault.jpg") == 0);
     assert(ml.continuation_token && strcmp(ml.continuation_token, "CONT_TOK_1") == 0);
     media_list_free(&ml);
@@ -874,12 +895,79 @@ static void test_live_shelf_lockup_engagement_and_members_only(void) {
     media_list_free(&ml);
 }
 
+static void test_lockup_relative_publish_classification(void) {
+    const char *search_json =
+        "{"
+        "  \"contents\": {\"twoColumnSearchResultsRenderer\": {\"primaryContents\": {\"sectionListRenderer\": {\"contents\": ["
+        "    {\"itemSectionRenderer\": {\"contents\": ["
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relOnly01\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Relative Only\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"Creator\"}}, {\"text\": {\"content\": \"3 days ago\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }},"
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relViews02\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Views And Age\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"Creator\"}}, {\"text\": {\"content\": \"12K views\"}}, {\"text\": {\"content\": \"4 hours ago\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }},"
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relVi03\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Tieng Viet\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"K\\u00eanh\"}}, {\"text\": {\"content\": \"3 ng\\u00e0y tr\\u01b0\\u1edbc\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }}"
+        "    ]}}"
+        "  ]}}}}"
+        "}";
+
+    MediaList ml;
+    media_list_init(&ml);
+    char err[128] = {0};
+    assert(innertube_parse_search_json(search_json, strlen(search_json), &ml, err, sizeof(err)));
+    assert(ml.count == 3);
+
+    assert(strcmp(ml.items[0].id, "relOnly01") == 0);
+    assert(ml.items[0].author && strcmp(ml.items[0].author, "Creator") == 0);
+    assert(ml.items[0].published_text && strcmp(ml.items[0].published_text, "3 days ago") == 0);
+    assert(ml.items[0].view_count_text == NULL);
+
+    assert(strcmp(ml.items[1].id, "relViews02") == 0);
+    assert(ml.items[1].author && strcmp(ml.items[1].author, "Creator") == 0);
+    assert(ml.items[1].view_count_text && strcmp(ml.items[1].view_count_text, "12K views") == 0);
+    assert(ml.items[1].published_text && strcmp(ml.items[1].published_text, "4 hours ago") == 0);
+
+    assert(strcmp(ml.items[2].id, "relVi03") == 0);
+    assert(ml.items[2].author && strcmp(ml.items[2].author, "K\xC3\xAA" "nh") == 0);
+    assert(ml.items[2].published_text &&
+           strcmp(ml.items[2].published_text, "3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c") == 0);
+    assert(ml.items[2].view_count_text == NULL);
+    media_list_free(&ml);
+}
+
 static void test_http_pool_detail_gen_independence(void) {
     HttpPool *pool = http_pool_create(1);
     assert(pool != NULL);
 
     http_pool_set_active_gen(pool, 10);
     http_pool_set_active_detail_gen(pool, 1);
+
+    assert(http_pool_should_cancel_detail(pool, 0));
+    assert(!http_pool_should_cancel_detail(pool, 1));
+    assert(!http_pool_should_cancel_detail(NULL, 0));
 
     int ran_stale_search = 0;
     int ran_stale_detail = 0;
@@ -1642,6 +1730,950 @@ static void test_locale_parsing_and_innertube_headers(void) {
     innertube_set_locale("en", "US");
 }
 
+static void test_original_titles(void) {
+    /* (a) Config parsing: true / false / omitted / non-bool */
+    char tmpdir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_orig_cfg", tmpdir, sizeof(tmpdir));
+    char cfg_file[PATH_MAX + 32];
+    snprintf(cfg_file, sizeof(cfg_file), "%s/tuitube.json", tmpdir);
+
+    const char *cfg_true = "{ \"original_titles\": true }\n";
+    assert(tt_write_file_atomic(cfg_file, cfg_true, strlen(cfg_true)));
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.original_titles == true);
+    config_free(&cfg);
+
+    const char *cfg_false = "{ \"original_titles\": false }\n";
+    assert(tt_write_file_atomic(cfg_file, cfg_false, strlen(cfg_false)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.original_titles == false);
+    config_free(&cfg);
+
+    const char *cfg_omitted = "{ \"language\": \"vi\" }\n";
+    assert(tt_write_file_atomic(cfg_file, cfg_omitted, strlen(cfg_omitted)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.original_titles == true);
+    config_free(&cfg);
+
+    const char *cfg_nonbool = "{ \"original_titles\": \"yes\" }\n";
+    assert(tt_write_file_atomic(cfg_file, cfg_nonbool, strlen(cfg_nonbool)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.original_titles == true);
+    config_free(&cfg);
+
+    assert(tt_write_file_atomic(cfg_file, "{}\n", 3));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.original_titles == true);
+    config_free(&cfg);
+
+    test_unlink_file(cfg_file);
+    test_rmdir(tmpdir);
+
+    /* (b) display helper prefers original_title, copies/frees it */
+    MediaItem src = {0};
+    src.kind = ITEM_VIDEO;
+    snprintf(src.id, sizeof(src.id), "abc123XYZ");
+    src.title = tt_strdup("Vietnamese title");
+    src.original_title = tt_strdup("Original English Title");
+
+    assert(strcmp(media_item_display_title(&src), "Original English Title") == 0);
+
+    MediaItem copy;
+    assert(media_item_copy(&copy, &src));
+    assert(copy.original_title && strcmp(copy.original_title, "Original English Title") == 0);
+    assert(strcmp(media_item_display_title(&copy), "Original English Title") == 0);
+    media_item_free_fields(&copy);
+    assert(copy.title == NULL && copy.original_title == NULL);
+
+    /* Empty original_title falls back to the localized title */
+    MediaItem empty_orig = {0};
+    empty_orig.title = tt_strdup("Localized");
+    empty_orig.original_title = tt_strdup("");
+    assert(strcmp(media_item_display_title(&empty_orig), "Localized") == 0);
+    media_item_free_fields(&empty_orig);
+
+    /* NULL original_title falls back too, and NULL item is safe */
+    MediaItem no_orig = {0};
+    no_orig.title = tt_strdup("Only Title");
+    assert(strcmp(media_item_display_title(&no_orig), "Only Title") == 0);
+    media_item_free_fields(&no_orig);
+    assert(media_item_display_title(NULL) == NULL);
+    media_item_free_fields(&src);
+
+    /* (c) oEmbed JSON title extraction */
+    char out[128];
+    const char *valid =
+        "{\"title\":\"I Survived 100 Days in a Cave\","
+        "\"author_name\":\"MrBeast\",\"type\":\"video\"}";
+    assert(innertube_parse_oembed_json(valid, strlen(valid), out, sizeof(out)));
+    assert(strcmp(out, "I Survived 100 Days in a Cave") == 0);
+
+    const char *empty_obj = "{}";
+    out[0] = 'x';
+    assert(!innertube_parse_oembed_json(empty_obj, strlen(empty_obj), out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *empty_title = "{\"title\":\"\"}";
+    assert(!innertube_parse_oembed_json(empty_title, strlen(empty_title), out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *malformed = "{\"title\": ";
+    assert(!innertube_parse_oembed_json(malformed, strlen(malformed), out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *non_string_title = "{\"title\": 42}";
+    assert(!innertube_parse_oembed_json(non_string_title, strlen(non_string_title), out, sizeof(out)));
+
+    /* (d) player-endpoint fallback JSON title extraction */
+    const char *player_valid =
+        "{\"videoDetails\":{\"videoId\":\"abc123XYZ\","
+        "\"title\":\"Uploader Original Title\"},\"playabilityStatus\":{\"status\":\"OK\"}}";
+    assert(innertube_parse_player_title_json(player_valid, strlen(player_valid), out, sizeof(out)));
+    assert(strcmp(out, "Uploader Original Title") == 0);
+
+    const char *player_no_details = "{\"playabilityStatus\":{\"status\":\"OK\"}}";
+    out[0] = 'x';
+    assert(!innertube_parse_player_title_json(player_no_details, strlen(player_no_details),
+                                              out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *player_no_title = "{\"videoDetails\":{\"videoId\":\"abc123XYZ\"}}";
+    assert(!innertube_parse_player_title_json(player_no_title, strlen(player_no_title),
+                                              out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *player_empty_title = "{\"videoDetails\":{\"title\":\"\"}}";
+    assert(!innertube_parse_player_title_json(player_empty_title, strlen(player_empty_title),
+                                              out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *player_non_string = "{\"videoDetails\":{\"title\":42}}";
+    assert(!innertube_parse_player_title_json(player_non_string, strlen(player_non_string),
+                                              out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *player_malformed = "{\"videoDetails\":{\"title\": ";
+    assert(!innertube_parse_player_title_json(player_malformed, strlen(player_malformed),
+                                              out, sizeof(out)));
+    assert(out[0] == '\0');
+
+    const char *oembed_missing_title = "{\"author_name\":\"Nobody\"}";
+    assert(!innertube_parse_oembed_json(oembed_missing_title, strlen(oembed_missing_title),
+                                        out, sizeof(out)));
+
+    /* oEmbed failure triggers the player fallback; oEmbed success wins. */
+    assert(innertube_parse_original_title_fallback(NULL, 0, false,
+                                                   player_valid, strlen(player_valid), true,
+                                                   out, sizeof(out)));
+    assert(strcmp(out, "Uploader Original Title") == 0);
+    assert(innertube_parse_original_title_fallback(valid, strlen(valid), true,
+                                                   player_valid, strlen(player_valid), true,
+                                                   out, sizeof(out)));
+    assert(strcmp(out, "I Survived 100 Days in a Cave") == 0);
+    out[0] = 'x';
+    assert(!innertube_parse_original_title_fallback(NULL, 0, false,
+                                                    player_malformed, strlen(player_malformed), true,
+                                                    out, sizeof(out)));
+    assert(out[0] == '\0');
+    assert(innertube_parse_original_title_fallback(oembed_missing_title,
+                                                   strlen(oembed_missing_title), true,
+                                                   player_valid, strlen(player_valid), true,
+                                                   out, sizeof(out)));
+    assert(strcmp(out, "Uploader Original Title") == 0);
+
+    /* (e) Cache reset is callable and idempotent */
+    innertube_original_title_cache_reset();
+    innertube_original_title_cache_reset();
+    innertube_original_title_cache_reset();
+}
+
+static void test_original_title_detail_merge(void) {
+    MediaItem selected = {0};
+    selected.kind = ITEM_VIDEO;
+    snprintf(selected.id, sizeof(selected.id), "mergeVid1");
+    selected.title = tt_strdup("Localized listed title");
+    selected.original_title = tt_strdup("Resolved original title");
+
+    MediaItem detail_item;
+    assert(media_item_copy(&detail_item, &selected));
+
+    MediaItem localized_detail = {0};
+    localized_detail.kind = ITEM_VIDEO;
+    snprintf(localized_detail.id, sizeof(localized_detail.id), "mergeVid1");
+    localized_detail.title = tt_strdup("Localized detail title");
+    localized_detail.author = tt_strdup("Channel");
+    localized_detail.description = tt_strdup("Description");
+    localized_detail.details_loaded = true;
+
+    assert(media_item_apply_detail_merge(&selected, &detail_item, true, &localized_detail));
+    assert(strcmp(selected.title, "Localized detail title") == 0);
+    assert(selected.original_title && strcmp(selected.original_title, "Resolved original title") == 0);
+    assert(detail_item.original_title &&
+           strcmp(detail_item.original_title, "Resolved original title") == 0);
+    assert(strcmp(media_item_display_title(&detail_item), "Resolved original title") == 0);
+
+    MediaItem fresh_original = {0};
+    fresh_original.kind = ITEM_VIDEO;
+    snprintf(fresh_original.id, sizeof(fresh_original.id), "mergeVid1");
+    fresh_original.title = tt_strdup("Localized detail title");
+    fresh_original.original_title = tt_strdup("New original from detail");
+    assert(media_item_apply_detail_merge(&selected, &detail_item, true, &fresh_original));
+    assert(strcmp(media_item_display_title(&selected), "New original from detail") == 0);
+    assert(strcmp(media_item_display_title(&detail_item), "New original from detail") == 0);
+
+    /* Detail refresh without an original must not discard the resolved one. */
+    MediaItem localized_refresh = {0};
+    localized_refresh.kind = ITEM_VIDEO;
+    snprintf(localized_refresh.id, sizeof(localized_refresh.id), "mergeVid1");
+    localized_refresh.title = tt_strdup("Localized again");
+    assert(media_item_apply_detail_merge(&selected, &detail_item, true, &localized_refresh));
+    assert(strcmp(media_item_display_title(&selected), "New original from detail") == 0);
+    assert(strcmp(media_item_display_title(&detail_item), "New original from detail") == 0);
+
+    /* A resolved original already in the detail pane must reach the row. */
+    MediaItem pane_only = {0};
+    pane_only.kind = ITEM_VIDEO;
+    snprintf(pane_only.id, sizeof(pane_only.id), "mergeVid2");
+    pane_only.title = tt_strdup("Pane localized");
+    pane_only.original_title = tt_strdup("Pane resolved original");
+
+    MediaItem row_without_original = {0};
+    row_without_original.kind = ITEM_VIDEO;
+    snprintf(row_without_original.id, sizeof(row_without_original.id), "mergeVid2");
+    row_without_original.title = tt_strdup("Row localized");
+
+    MediaItem detail_without_original = {0};
+    detail_without_original.kind = ITEM_VIDEO;
+    snprintf(detail_without_original.id, sizeof(detail_without_original.id), "mergeVid2");
+    detail_without_original.title = tt_strdup("Detail localized");
+    assert(media_item_apply_detail_merge(&row_without_original, &pane_only, true,
+                                         &detail_without_original));
+    assert(strcmp(media_item_display_title(&row_without_original),
+                  "Pane resolved original") == 0);
+    assert(strcmp(media_item_display_title(&pane_only), "Pane resolved original") == 0);
+
+    media_item_free_fields(&selected);
+    media_item_free_fields(&detail_item);
+    media_item_free_fields(&localized_detail);
+    media_item_free_fields(&fresh_original);
+    media_item_free_fields(&localized_refresh);
+    media_item_free_fields(&pane_only);
+    media_item_free_fields(&row_without_original);
+    media_item_free_fields(&detail_without_original);
+}
+
+static void test_original_opt_out_display_and_merge(void) {
+    MediaItem row = {0};
+    row.kind = ITEM_VIDEO;
+    snprintf(row.id, sizeof(row.id), "optOut01");
+    row.title = tt_strdup("Localized row title");
+    row.original_title = tt_strdup("Original row title");
+    row.description = tt_strdup("Localized row description");
+    row.original_description = tt_strdup("Original row description");
+
+    /* Display selection only honours originals when explicitly enabled. */
+    assert(strcmp(media_item_display_title_for(&row, true), "Original row title") == 0);
+    assert(strcmp(media_item_display_title_for(&row, false), "Localized row title") == 0);
+    assert(strcmp(media_item_display_description_for(&row, true),
+                  "Original row description") == 0);
+    assert(strcmp(media_item_display_description_for(&row, false),
+                  "Localized row description") == 0);
+    assert(media_item_has_description_for(&row, true));
+    assert(media_item_has_description_for(&row, false));
+    assert(media_item_display_title(NULL) == NULL);
+    assert(media_item_display_title_for(NULL, false) == NULL);
+    assert(media_item_display_description_for(NULL, true) == NULL);
+
+    /* A localized detail refresh after an original response keeps both the
+       localized metadata and the resolved original; only display selection
+       decides which one is shown. */
+    MediaItem pane;
+    assert(media_item_copy(&pane, &row));
+    MediaItem localized_refresh = {0};
+    localized_refresh.kind = ITEM_VIDEO;
+    snprintf(localized_refresh.id, sizeof(localized_refresh.id), "optOut01");
+    localized_refresh.title = tt_strdup("Newer localized detail title");
+    localized_refresh.description = tt_strdup("Newer localized detail description");
+    assert(media_item_apply_detail_merge(&row, &pane, true, &localized_refresh));
+    assert(strcmp(row.title, "Newer localized detail title") == 0);
+    assert(strcmp(row.description, "Newer localized detail description") == 0);
+    assert(strcmp(media_item_display_title_for(&row, true), "Original row title") == 0);
+    assert(strcmp(media_item_display_title_for(&row, false),
+                  "Newer localized detail title") == 0);
+    assert(strcmp(media_item_display_description_for(&row, false),
+                  "Newer localized detail description") == 0);
+
+    /* Empty originals never leak through the opt-out path. */
+    free(row.original_title);
+    row.original_title = tt_strdup("");
+    free(row.original_description);
+    row.original_description = tt_strdup("");
+    assert(strcmp(media_item_display_title_for(&row, false),
+                  "Newer localized detail title") == 0);
+    assert(strcmp(media_item_display_title_for(&row, true),
+                  "Newer localized detail title") == 0);
+
+    media_item_free_fields(&row);
+    media_item_free_fields(&pane);
+    media_item_free_fields(&localized_refresh);
+}
+
+static void test_background_title_patch_is_field_only(void) {
+    MediaItem detail = {0};
+    detail.kind = ITEM_VIDEO;
+    snprintf(detail.id, sizeof(detail.id), "patchVid1");
+    detail.title = tt_strdup("Newest detail title");
+    detail.author = tt_strdup("Channel");
+    detail.description = tt_strdup("Newest detail description");
+
+    assert(media_item_set_original_title(&detail, "Late original title"));
+    assert(strcmp(detail.original_title, "Late original title") == 0);
+    assert(strcmp(detail.title, "Newest detail title") == 0);
+    assert(strcmp(detail.description, "Newest detail description") == 0);
+    assert(strcmp(detail.author, "Channel") == 0);
+
+    /* A resolved original is never overwritten by a later background result. */
+    assert(!media_item_set_original_title(&detail, "Stale original title"));
+    assert(strcmp(detail.original_title, "Late original title") == 0);
+    assert(!media_item_set_original_title(&detail, ""));
+    assert(!media_item_set_original_title(NULL, "x"));
+
+    /* media_item_merge_details treats its source as the newer, authoritative
+       detail response for localized fields, while preserving a non-empty
+       original when the source has none. Stale-response rejection belongs to
+       the request_gen checks in app_process_async_results(), not this helper. */
+    MediaItem incoming = {0};
+    incoming.kind = ITEM_VIDEO;
+    snprintf(incoming.id, sizeof(incoming.id), "patchVid1");
+    incoming.title = tt_strdup("Newer detail title");
+    incoming.description = tt_strdup("Newer detail description");
+    media_item_merge_details(&detail, &incoming);
+    assert(strcmp(detail.title, "Newer detail title") == 0);
+    assert(strcmp(detail.description, "Newer detail description") == 0);
+    assert(strcmp(detail.original_title, "Late original title") == 0);
+    assert(strcmp(detail.author, "Channel") == 0);
+
+    media_item_free_fields(&detail);
+    media_item_free_fields(&incoming);
+}
+
+static void test_detail_merge_preserves_relative_publish_text(void) {
+    MediaItem row = {0};
+    row.kind = ITEM_VIDEO;
+    snprintf(row.id, sizeof(row.id), "ageVid01");
+    row.title = tt_strdup("Old row title");
+    row.published_text = tt_strdup("3 days ago");
+    row.published_epoch = 123;
+
+    MediaItem pane;
+    assert(media_item_copy(&pane, &row));
+
+    MediaItem detail = {0};
+    detail.kind = ITEM_VIDEO;
+    snprintf(detail.id, sizeof(detail.id), "ageVid01");
+    detail.title = tt_strdup("New detail title");
+    detail.description = tt_strdup("New detail description");
+    detail.published_text = tt_strdup("Nov 26, 2026");
+    detail.published_epoch = 456;
+    detail.details_loaded = true;
+
+    assert(media_item_apply_detail_merge(&row, &pane, true, &detail));
+    assert(row.published_text && strcmp(row.published_text, "3 days ago") == 0);
+    assert(pane.published_text && strcmp(pane.published_text, "Nov 26, 2026") == 0);
+    assert(detail.published_text && strcmp(detail.published_text, "Nov 26, 2026") == 0);
+    assert(strcmp(row.title, "New detail title") == 0);
+    assert(strcmp(row.description, "New detail description") == 0);
+
+    MediaItem fresh_pane;
+    assert(media_item_copy(&fresh_pane, &row));
+    MediaItem other_detail = {0};
+    other_detail.kind = ITEM_VIDEO;
+    snprintf(other_detail.id, sizeof(other_detail.id), "otherVid02");
+    other_detail.title = tt_strdup("Other detail title");
+    other_detail.published_text = tt_strdup("Nov 27, 2026");
+    other_detail.published_epoch = 789;
+    other_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&row, &fresh_pane, true, &other_detail));
+    assert(row.published_text && strcmp(row.published_text, "3 days ago") == 0);
+    assert(fresh_pane.published_text && strcmp(fresh_pane.published_text, "Nov 27, 2026") == 0);
+
+    MediaItem row_without_age = {0};
+    row_without_age.kind = ITEM_VIDEO;
+    snprintf(row_without_age.id, sizeof(row_without_age.id), "ageVid03");
+    row_without_age.title = tt_strdup("No age row");
+    MediaItem pane_without_age;
+    assert(media_item_copy(&pane_without_age, &row_without_age));
+    MediaItem dated_detail = {0};
+    dated_detail.kind = ITEM_VIDEO;
+    snprintf(dated_detail.id, sizeof(dated_detail.id), "ageVid03");
+    dated_detail.title = tt_strdup("Dated detail");
+    dated_detail.published_text = tt_strdup("Nov 28, 2026");
+    dated_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&row_without_age, &pane_without_age, true, &dated_detail));
+    assert(row_without_age.published_text &&
+           strcmp(row_without_age.published_text, "Nov 28, 2026") == 0);
+    assert(pane_without_age.published_text &&
+           strcmp(pane_without_age.published_text, "Nov 28, 2026") == 0);
+
+    MediaItem whitespace_row = {0};
+    whitespace_row.kind = ITEM_VIDEO;
+    snprintf(whitespace_row.id, sizeof(whitespace_row.id), "ageVid04");
+    whitespace_row.title = tt_strdup("Whitespace row");
+    whitespace_row.published_text = tt_strdup("   ");
+    MediaItem whitespace_pane;
+    assert(media_item_copy(&whitespace_pane, &whitespace_row));
+    MediaItem whitespace_detail = {0};
+    whitespace_detail.kind = ITEM_VIDEO;
+    snprintf(whitespace_detail.id, sizeof(whitespace_detail.id), "ageVid04");
+    whitespace_detail.title = tt_strdup("Whitespace detail");
+    whitespace_detail.published_text = tt_strdup("Nov 29, 2026");
+    whitespace_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&whitespace_row, &whitespace_pane, true,
+                                         &whitespace_detail));
+    assert(whitespace_row.published_text &&
+           strcmp(whitespace_row.published_text, "Nov 29, 2026") == 0);
+    assert(whitespace_pane.published_text &&
+           strcmp(whitespace_pane.published_text, "Nov 29, 2026") == 0);
+
+    media_item_free_fields(&row);
+    media_item_free_fields(&pane);
+    media_item_free_fields(&detail);
+    media_item_free_fields(&fresh_pane);
+    media_item_free_fields(&other_detail);
+    media_item_free_fields(&row_without_age);
+    media_item_free_fields(&pane_without_age);
+    media_item_free_fields(&dated_detail);
+    media_item_free_fields(&whitespace_row);
+    media_item_free_fields(&whitespace_pane);
+    media_item_free_fields(&whitespace_detail);
+}
+
+static void test_copy_description_gating_and_player_opt_out(void) {
+    MediaItem item = {0};
+    item.kind = ITEM_VIDEO;
+    snprintf(item.id, sizeof(item.id), "copyVid01");
+    item.title = tt_strdup("Localized copy title");
+    item.original_title = tt_strdup("Original copy title");
+    item.original_description = tt_strdup("Only original description");
+
+    /* "Copy Description" is offered when only original_description exists and
+       copies exactly the displayed text. */
+    assert(media_item_has_description_for(&item, true));
+    assert(strcmp(media_item_display_description_for(&item, true),
+                  "Only original description") == 0);
+    /* With originals opted out the localized path is empty, so the menu entry
+       must not appear. */
+    assert(!media_item_has_description_for(&item, false));
+    assert(media_item_display_description_for(&item, false) == NULL);
+
+    item.description = tt_strdup("Localized description only");
+    free(item.original_description);
+    item.original_description = NULL;
+    assert(media_item_has_description_for(&item, true));
+    assert(strcmp(media_item_display_description_for(&item, true),
+                  "Localized description only") == 0);
+    assert(media_item_has_description_for(&item, false));
+    assert(strcmp(media_item_display_description_for(&item, false),
+                  "Localized description only") == 0);
+
+    /* Player titles follow the same config flag. */
+    assert(strcmp(player_video_title_for(&item, true), "Original copy title") == 0);
+    assert(strcmp(player_video_title_for(&item, false), "Localized copy title") == 0);
+    assert(player_video_title_for(NULL, true) == NULL);
+
+    char *mpv_arg = NULL;
+    char *vlc_arg = NULL;
+    assert(player_build_title_args_for(&item, false, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Localized copy title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Localized copy title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+    assert(player_build_title_args_for(&item, true, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Original copy title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Original copy title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+
+    media_item_free_fields(&item);
+}
+
+static void test_row_freshness_text_filtering(void) {
+    assert(media_item_row_freshness_text(NULL) == NULL);
+
+    MediaItem it = {0};
+    it.kind = ITEM_VIDEO;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    it.published_text = tt_strdup("");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("   \t ");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("Nov 26, 2026");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("2026-07-08");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("3 days ago");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("  20 minutes ago");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    it.kind = ITEM_CHANNEL;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    it.kind = ITEM_PLAYLIST;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    media_item_free_fields(&it);
+}
+
+static void test_player_title_selection_opt_out(void) {
+    MediaItem row = {0};
+    row.kind = ITEM_VIDEO;
+    snprintf(row.id, sizeof(row.id), "viewVid01");
+    row.title = tt_strdup("Localized view title");
+    row.original_title = tt_strdup("Original view title");
+
+    assert(strcmp(player_video_title_for(&row, false), "Localized view title") == 0);
+    assert(strcmp(player_video_title_for(&row, true), "Original view title") == 0);
+
+    char *mpv_arg = NULL;
+    char *vlc_arg = NULL;
+    assert(player_build_title_args_for(&row, false, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Localized view title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Localized view title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+
+    assert(player_build_title_args_for(&row, true, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Original view title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Original view title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+
+    free(row.title);
+    row.title = NULL;
+    assert(strcmp(player_video_title_for(&row, false), "viewVid01") == 0);
+    assert(strcmp(player_video_title_for(&row, true), "Original view title") == 0);
+
+    assert(player_video_title_for(NULL, true) == NULL);
+    assert(player_video_title_for(NULL, false) == NULL);
+    assert(!player_build_title_args_for(NULL, true, &mpv_arg, &vlc_arg));
+    assert(mpv_arg == NULL && vlc_arg == NULL);
+
+    media_item_free_fields(&row);
+}
+
+static void test_desc_link_hit_translation_and_clipping(void) {
+    TtLinkRect rects[4] = {0};
+    rects[0].rect = (TtRectF){10.0, 30.0, 40.0, 15.0};
+    rects[0].link = 0;
+    rects[1].rect = (TtRectF){100.0, 10.0, 50.0, 15.0};
+    rects[1].link = 1;
+    TtRectF area = {50.0, 100.0, 200.0, 50.0};
+
+    assert(tt_desc_link_hit(NULL, 0, area, 0.0, 60.0, 140.0) == -1);
+
+    /* Outside the description viewport horizontally/vertically. */
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 49.0, 110.0) == -1);
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 50.0, 99.0) == -1);
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 250.0, 110.0) == -1);
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 100.0, 150.0) == -1);
+
+    /* Link 0 is at layout y=30, so unscrolled it maps to viewport y=130. */
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 65.0, 140.0) == 0);
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 49.0, 140.0) == -1);
+
+    /* Scrolling by 20 moves the rect above the viewport: no stale hit. */
+    assert(tt_desc_link_hit(rects, 2, area, 20.0, 65.0, 110.0) == 0);
+    assert(tt_desc_link_hit(rects, 2, area, 20.0, 65.0, 140.0) == -1);
+    assert(tt_desc_link_hit(rects, 2, area, 40.0, 65.0, 90.0) == -1);
+
+    /* Link 1 is partly above the viewport; only its clipped part is hittable. */
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 160.0, 112.0) == 1);
+    assert(tt_desc_link_hit(rects, 2, area, 0.0, 160.0, 150.0) == -1);
+    assert(tt_desc_link_hit(rects, 2, area, 5.0, 160.0, 108.0) == 1);
+    assert(tt_desc_link_hit(rects, 2, area, 5.0, 160.0, 103.0) == -1);
+
+    /* Overlapping rectangles resolve topmost-first. */
+    TtLinkRect overlap[2] = {0};
+    overlap[0].rect = (TtRectF){20.0, 20.0, 60.0, 20.0};
+    overlap[0].link = 0;
+    overlap[1].rect = (TtRectF){30.0, 22.0, 60.0, 20.0};
+    overlap[1].link = 1;
+    assert(tt_desc_link_hit(overlap, 2, area, 0.0, 85.0, 130.0) == 1);
+    assert(tt_desc_link_hit(overlap, 2, area, 0.0, 75.0, 132.0) == 0);
+}
+
+static void test_original_description_and_url_links(void) {
+    char title[128];
+    char *desc = NULL;
+    const char *player =
+        "{\"videoDetails\":{\"title\":\"Vinh Xo goc\","
+        "\"shortDescription\":\"Dong 1\\nXem https://youtube.com/@VinhXo (nguon).\"}}";
+    assert(innertube_parse_player_metadata_json(player, strlen(player), title, sizeof(title), &desc));
+    assert(strcmp(title, "Vinh Xo goc") == 0);
+    assert(desc && strcmp(desc, "Dong 1\nXem https://youtube.com/@VinhXo (nguon).") == 0);
+    free(desc);
+    desc = NULL;
+
+    const char *desc_only =
+        "{\"videoDetails\":{\"title\":\"\",\"shortDescription\":\"Only description\"}}";
+    assert(innertube_parse_player_metadata_json(desc_only, strlen(desc_only), title,
+                                                sizeof(title), &desc));
+    assert(title[0] == '\0');
+    assert(desc && strcmp(desc, "Only description") == 0);
+    free(desc);
+    desc = NULL;
+
+    const char *no_details = "{\"playabilityStatus\":{\"status\":\"OK\"}}";
+    assert(!innertube_parse_player_metadata_json(no_details, strlen(no_details), title,
+                                                 sizeof(title), &desc));
+    assert(desc == NULL);
+    const char *empty_meta = "{\"videoDetails\":{\"title\":\"\",\"shortDescription\":\"\"}}";
+    assert(!innertube_parse_player_metadata_json(empty_meta, strlen(empty_meta), title,
+                                                 sizeof(title), &desc));
+    assert(desc == NULL);
+    const char *malformed = "{\"videoDetails\":";
+    assert(!innertube_parse_player_metadata_json(malformed, strlen(malformed), title,
+                                                 sizeof(title), &desc));
+    assert(desc == NULL);
+
+    MediaItem item = {0};
+    item.kind = ITEM_VIDEO;
+    snprintf(item.id, sizeof(item.id), "descVid01");
+    item.title = tt_strdup("Localized title");
+    item.description = tt_strdup("Localized description");
+    item.original_description = tt_strdup("Original description");
+    assert(strcmp(media_item_display_description(&item), "Original description") == 0);
+
+    MediaItem copy;
+    assert(media_item_copy(&copy, &item));
+    assert(copy.original_description &&
+           strcmp(copy.original_description, "Original description") == 0);
+    assert(strcmp(media_item_display_description(&copy), "Original description") == 0);
+    media_item_free_fields(&copy);
+    assert(copy.original_description == NULL);
+
+    MediaItem localized = {0};
+    localized.kind = ITEM_VIDEO;
+    snprintf(localized.id, sizeof(localized.id), "descVid01");
+    localized.description = tt_strdup("Localized refresh");
+    MediaItem pane;
+    assert(media_item_copy(&pane, &item));
+    assert(media_item_apply_detail_merge(&item, &pane, true, &localized));
+    assert(strcmp(media_item_display_description(&item), "Original description") == 0);
+    assert(strcmp(media_item_display_description(&pane), "Original description") == 0);
+
+    item.original_description[0] = '\0';
+    assert(strcmp(media_item_display_description(&item), "Localized refresh") == 0);
+    media_item_free_fields(&item);
+    media_item_free_fields(&pane);
+    media_item_free_fields(&localized);
+
+    const char *text =
+        "Read https://Example.com/a_(b), www.youtube.com/@chan and youtu.be/x. "
+        "Wiki en.wikipedia.org/wiki/Test. Not ftp://example.com or a@b.com or https://x.com/...";
+    TtTextSpan spans[8];
+    size_t n = tt_find_url_spans(text, spans, 8);
+    assert(n == 4);
+    char url[256];
+    assert(tt_url_from_span(text, spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://Example.com/a_(b)") == 0);
+    assert(tt_url_from_span(text, spans[1], url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/@chan") == 0);
+    assert(tt_url_from_span(text, spans[2], url, sizeof(url)));
+    assert(strcmp(url, "https://youtu.be/x") == 0);
+    assert(tt_url_from_span(text, spans[3], url, sizeof(url)));
+    assert(strcmp(url, "https://en.wikipedia.org/wiki/Test") == 0);
+
+    const char *shortener = "Mirror: bit.ly/abc123 and t.co/x";
+    n = tt_find_url_spans(shortener, spans, 8);
+    assert(n == 2);
+    assert(tt_url_from_span(shortener, spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://bit.ly/abc123") == 0);
+    assert(tt_url_from_span(shortener, spans[1], url, sizeof(url)));
+    assert(strcmp(url, "https://t.co/x") == 0);
+
+    const char *filenames =
+        "README.md (README.md) config.json Node.js libfoo.so image.png www.foo";
+    assert(tt_find_url_spans(filenames, spans, 8) == 0);
+
+    const char *explicit_file = "https://README.md";
+    n = tt_find_url_spans(explicit_file, spans, 8);
+    assert(n == 1);
+    assert(tt_url_from_span(explicit_file, spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://README.md") == 0);
+
+    TtTextSpan none[4];
+    assert(tt_find_url_spans("mail me at a@b.com or ftp://x", none, 4) == 0);
+    const char *caps = "HTTP://Example.COM/path";
+    assert(tt_find_url_spans(caps, spans, 8) == 1);
+    assert(tt_url_from_span(caps, spans[0], url, sizeof(url)));
+    assert(strcmp(url, "HTTP://Example.COM/path") == 0);
+
+    char err[64] = {0};
+    assert(!tt_open_url("ftp://example.com", err, sizeof(err)));
+    assert(err[0] != '\0');
+    assert(!tt_open_url("javascript:alert(1)", err, sizeof(err)));
+    assert(!tt_open_url("https://exa mple.com", err, sizeof(err)));
+    assert(!tt_open_url("", err, sizeof(err)));
+}
+
+static void test_url_scan_long_token(void) {
+    enum { LONG_TOKEN_BYTES = 64 * 1024 };
+    char *long_token = malloc((size_t)LONG_TOKEN_BYTES + 1);
+    assert(long_token);
+    for (size_t i = 0; i < LONG_TOKEN_BYTES; i++) {
+        long_token[i] = (i % 2 == 0) ? 'a' : ',';
+    }
+    long_token[LONG_TOKEN_BYTES] = '\0';
+
+    TtTextSpan spans[4];
+    assert(tt_find_url_spans(long_token, spans, 4) == 0);
+
+    char *with_url = tt_asprintf("%s https://example.com/ok", long_token);
+    assert(with_url);
+    size_t n = tt_find_url_spans(with_url, spans, 4);
+    assert(n == 1);
+    char url[64];
+    assert(tt_url_from_span(with_url, spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://example.com/ok") == 0);
+    free(with_url);
+    free(long_token);
+
+    char explicit_url[400];
+    size_t pos = (size_t)snprintf(explicit_url, sizeof(explicit_url),
+                                  "https://example.com/");
+    while (pos < 300) explicit_url[pos++] = 'a';
+    explicit_url[pos] = '\0';
+    n = tt_find_url_spans(explicit_url, spans, 4);
+    assert(n == 1);
+    assert(spans[0].start == 0);
+    assert(spans[0].end == strlen(explicit_url));
+
+    enum { CAP_BYTES = 2048 };
+    char *at_cap = malloc(CAP_BYTES + 1);
+    assert(at_cap);
+    size_t prefix = (size_t)snprintf(at_cap, CAP_BYTES + 1, "https://example.com/");
+    memset(at_cap + prefix, 'a', CAP_BYTES - prefix);
+    at_cap[CAP_BYTES] = '\0';
+    assert(tt_find_url_spans(at_cap, spans, 4) == 1);
+    free(at_cap);
+
+    assert(tt_find_url_spans("https://example.com/path?u=other.com...", spans, 4) == 0);
+    n = tt_find_url_spans("https://example.com/path?u=other.com... https://good.example/ok",
+                          spans, 4);
+    assert(n == 1);
+    assert(tt_url_from_span("https://example.com/path?u=other.com... https://good.example/ok",
+                            spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://good.example/ok") == 0);
+}
+
+static void test_url_link_rect_geometry(void) {
+    /*
+     * Two long URLs separated by prose. At this narrow width every URL must
+     * wrap across multiple visual lines regardless of font metrics, so the
+     * assertions below do not depend on which font "Sans" resolves to.
+     */
+    const char *text =
+        "See https://example.com/a/very/long/path/that/must/wrap/across/lines/for/testing "
+        "and https://www.youtube.com/@channel/with/a/long/vanity/name too.";
+    TtTextSpan spans[8];
+    size_t span_count = tt_find_url_spans(text, spans, 8);
+    assert(span_count == 2);
+
+    /* Use a private font map/context so Pango's global default map (and its
+       fontconfig caches) is never created inside the sanitizer run. */
+    PangoFontMap *fm = pango_cairo_font_map_new();
+    assert(fm != NULL);
+    PangoContext *ctx = pango_font_map_create_context(fm);
+    assert(ctx != NULL);
+    PangoLayout *layout = pango_layout_new(ctx);
+    assert(layout != NULL);
+
+    PangoFontDescription *fd = pango_font_description_new();
+    pango_font_description_set_family(fd, "Sans");
+    pango_font_description_set_absolute_size(fd, 13.0 * PANGO_SCALE);
+    pango_layout_set_font_description(layout, fd);
+    pango_font_description_free(fd);
+    pango_layout_set_text(layout, text, -1);
+    pango_layout_set_width(layout, (int)(120 * PANGO_SCALE));
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+
+    TtLinkRect rects[32];
+    size_t rect_count = tt_layout_link_rects(layout, spans, span_count, rects, 32);
+    assert(rect_count > 0);
+
+    /* Every rectangle must be a plausible, positive-size hit target. */
+    for (size_t i = 0; i < rect_count; i++) {
+        assert(rects[i].link < span_count);
+        assert(rects[i].rect.w > 0.5);
+        assert(rects[i].rect.h > 0.5);
+    }
+
+    /* Both links must produce at least one rectangle. */
+    bool seen[2] = {false, false};
+    for (size_t i = 0; i < rect_count; i++) seen[rects[i].link] = true;
+    assert(seen[0] && seen[1]);
+
+    /* The URLs are longer than the width, so each spans several visual lines. */
+    size_t per_link[2] = {0, 0};
+    for (size_t i = 0; i < rect_count; i++) per_link[rects[i].link]++;
+    assert(per_link[0] >= 2 && per_link[1] >= 2);
+
+    /*
+     * Cross-check every rectangle against Pango's own index-to-position
+     * oracle for the first byte of its link. This catches passing
+     * line-relative byte indexes to Pango, which shifts later-line links.
+     */
+    for (size_t i = 0; i < rect_count; i++) {
+        const TtTextSpan *span = &spans[rects[i].link];
+        PangoRectangle pos;
+        pango_layout_index_to_pos(layout, (int)span->start, &pos);
+        double want_x = (double)pos.x / PANGO_SCALE;
+        double want_y = (double)pos.y / PANGO_SCALE;
+        /* Only the first rectangle of each link starts at the link's first byte. */
+        bool first_of_link = true;
+        for (size_t j = 0; j < i; j++) {
+            if (rects[j].link == rects[i].link) first_of_link = false;
+        }
+        if (first_of_link) {
+            assert(fabs(rects[i].rect.x - want_x) < 2.0);
+            assert(fabs(rects[i].rect.y - want_y) < 2.0);
+        }
+    }
+
+    /*
+     * Rect heights must describe one line, not the line's absolute bottom
+     * offset. With the yrange API misread as a height, rectangles further down
+     * the layout grow progressively taller; every rect height here is one
+     * line pitch, so all heights must be equal within a tolerance.
+     */
+    double h0 = rects[0].rect.h;
+    for (size_t i = 1; i < rect_count; i++) {
+        assert(fabs(rects[i].rect.h - h0) < 0.5);
+    }
+
+    g_object_unref(layout);
+    g_object_unref(ctx);
+    g_object_unref(fm);
+}
+
+static void test_history_original_title_roundtrip(void) {
+    HistoryList hl;
+    history_init(&hl);
+
+    MediaItem v = {0};
+    v.kind = ITEM_VIDEO;
+    snprintf(v.id, sizeof(v.id), "histOrig01");
+    v.title = tt_strdup("Localized history title");
+    v.original_title = tt_strdup("Original history title");
+    v.author = tt_strdup("History Channel");
+    assert(history_record(&hl, &v, 1234));
+
+    char hist_path[PATH_MAX];
+    test_make_temp_file("tuitube_test_hist_orig.json", hist_path, sizeof(hist_path));
+    assert(history_save(&hl, hist_path));
+    history_free(&hl);
+
+    history_init(&hl);
+    assert(history_load(&hl, hist_path));
+    assert(hl.count == 1);
+    assert(strcmp(hl.items[0].title, "Localized history title") == 0);
+    assert(hl.items[0].original_title &&
+           strcmp(hl.items[0].original_title, "Original history title") == 0);
+    history_free(&hl);
+    test_unlink_file(hist_path);
+
+    /* Backward compatibility: files without original_title still load. */
+    const char *legacy =
+        "[\n"
+        "  {\"video_id\":\"legacy01\",\"title\":\"Legacy title\",\"author\":\"Old\"}\n"
+        "]\n";
+    assert(tt_write_file_atomic(hist_path, legacy, strlen(legacy)));
+    history_init(&hl);
+    assert(history_load(&hl, hist_path));
+    assert(hl.count == 1 && strcmp(hl.items[0].title, "Legacy title") == 0);
+    assert(hl.items[0].original_title && hl.items[0].original_title[0] == '\0');
+    history_free(&hl);
+
+    /* A later play without a resolved original keeps the persisted one. */
+    history_free(&hl);
+    history_init(&hl);
+    MediaItem with_orig = {0};
+    with_orig.kind = ITEM_VIDEO;
+    snprintf(with_orig.id, sizeof(with_orig.id), "keepOrig01");
+    with_orig.title = tt_strdup("Keep localized");
+    with_orig.original_title = tt_strdup("Keep original");
+    assert(history_record(&hl, &with_orig, 1000));
+    assert(history_save(&hl, hist_path));
+    history_free(&hl);
+
+    history_init(&hl);
+    assert(history_load(&hl, hist_path));
+    MediaItem localized_only = {0};
+    localized_only.kind = ITEM_VIDEO;
+    snprintf(localized_only.id, sizeof(localized_only.id), "keepOrig01");
+    localized_only.title = tt_strdup("Keep localized again");
+    assert(history_record(&hl, &localized_only, 2000));
+    assert(hl.items[0].original_title &&
+           strcmp(hl.items[0].original_title, "Keep original") == 0);
+    assert(strcmp(hl.items[0].title, "Keep localized again") == 0);
+    history_free(&hl);
+    test_unlink_file(hist_path);
+    media_item_free_fields(&v);
+    media_item_free_fields(&with_orig);
+    media_item_free_fields(&localized_only);
+}
+
+static void test_player_original_title_selection(void) {
+    MediaItem video = {0};
+    video.kind = ITEM_VIDEO;
+    snprintf(video.id, sizeof(video.id), "titleVid01");
+    video.title = tt_strdup("Localized player title");
+
+    assert(strcmp(player_video_title(&video), "Localized player title") == 0);
+
+    video.original_title = tt_strdup("Original player title");
+    assert(strcmp(player_video_title(&video), "Original player title") == 0);
+
+    char *mpv_arg = NULL;
+    char *vlc_arg = NULL;
+    assert(player_build_title_args(&video, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Original player title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Original player title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+
+    /* Missing titles fall back to the video id. */
+    media_item_free_fields(&video);
+    video.kind = ITEM_VIDEO;
+    snprintf(video.id, sizeof(video.id), "titleVid01");
+    assert(strcmp(player_video_title(&video), "titleVid01") == 0);
+    assert(player_build_title_args(&video, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=titleVid01") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=titleVid01") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+    assert(player_video_title(NULL) == NULL);
+    media_item_free_fields(&video);
+}
+
 static void test_non_english_lockup_and_badges(void) {
     const char *vi_browse =
         "{"
@@ -1993,6 +3025,7 @@ int main(void) {
     RUN_TEST(test_new_keybindings_and_formatting);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);
     RUN_TEST(test_live_shelf_lockup_engagement_and_members_only);
+    RUN_TEST(test_lockup_relative_publish_classification);
     RUN_TEST(test_http_pool_detail_gen_independence);
     RUN_TEST(test_config_members_only_and_download);
     RUN_TEST(test_wayland_shm_sizing_and_scaling);
@@ -2006,6 +3039,20 @@ int main(void) {
     RUN_TEST(test_mpv_overlay_section_close_win_and_bindings);
     RUN_TEST(test_player_launch_and_exe_resolution);
     RUN_TEST(test_locale_parsing_and_innertube_headers);
+    RUN_TEST(test_original_titles);
+    RUN_TEST(test_original_title_detail_merge);
+    RUN_TEST(test_original_description_and_url_links);
+    RUN_TEST(test_url_scan_long_token);
+    RUN_TEST(test_original_opt_out_display_and_merge);
+    RUN_TEST(test_background_title_patch_is_field_only);
+    RUN_TEST(test_detail_merge_preserves_relative_publish_text);
+    RUN_TEST(test_row_freshness_text_filtering);
+    RUN_TEST(test_copy_description_gating_and_player_opt_out);
+    RUN_TEST(test_player_title_selection_opt_out);
+    RUN_TEST(test_desc_link_hit_translation_and_clipping);
+    RUN_TEST(test_url_link_rect_geometry);
+    RUN_TEST(test_history_original_title_roundtrip);
+    RUN_TEST(test_player_original_title_selection);
     RUN_TEST(test_non_english_lockup_and_badges);
     RUN_TEST(test_pe_subsystem_and_runtime_dep_checks);
     RUN_TEST(test_ytdlp_path_resolution_and_mpv_opts);

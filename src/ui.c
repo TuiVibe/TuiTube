@@ -91,6 +91,7 @@ typedef enum {
     HIT_ACT_FAVORITE,
     HIT_ACT_COPY_URL,
     HIT_DESC_SCROLLBAR,
+    HIT_DESC_LINK,
     HIT_RIGHT_PANE,
     HIT_CTX_ITEM,
     HIT_CTX_MENU,
@@ -193,6 +194,14 @@ struct UiState {
     double list_scroll_y;
     double desc_scroll_y;
     double desc_max_scroll;
+    TtTextSpan desc_link_spans[64];
+    size_t desc_link_count;
+    TtLinkRect desc_link_rects[512];
+    size_t desc_link_rect_count;
+    char *desc_link_cache_text;
+    double desc_link_cache_w;
+    double desc_link_cache_dh;
+    ssize_t hover_desc_link;
     bool loading_more;
 
     char status_text[256];
@@ -972,6 +981,17 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
     return ui;
 }
 
+static void desc_links_reset(UiState *ui) {
+    if (!ui) return;
+    ui->desc_link_count = 0;
+    ui->desc_link_rect_count = 0;
+    ui->desc_link_cache_w = 0.0;
+    ui->desc_link_cache_dh = 0.0;
+    free(ui->desc_link_cache_text);
+    ui->desc_link_cache_text = NULL;
+    ui->hover_desc_link = -1;
+}
+
 void ui_destroy(UiState *ui) {
     if (!ui) return;
     if (ui->measure_pl) g_object_unref(ui->measure_pl);
@@ -984,6 +1004,7 @@ void ui_destroy(UiState *ui) {
 #endif
     free(ui->font_family);
     if (ui->mascot_surf) cairo_surface_destroy(ui->mascot_surf);
+    desc_links_reset(ui);
     free(ui->search_buf);
     ime_clear_preedit(ui);
     media_list_free(&ui->list);
@@ -1072,6 +1093,7 @@ void ui_set_status(UiState *ui, const char *fmt, ...) {
 }
 
 static void sync_detail_from_selection(UiState *ui) {
+    desc_links_reset(ui);
     media_item_free_fields(&ui->detail_item);
     ui->has_detail_item = false;
     ui->desc_scroll_y = 0.0;
@@ -1119,34 +1141,6 @@ void ui_set_list(UiState *ui, MediaList *new_list, bool append) {
     wayland_request_redraw(ui->wl);
 }
 
-static void replace_if_nonempty(char **dst, const char *src) {
-    if (src && src[0]) {
-        free(*dst);
-        *dst = tt_strdup(src);
-    }
-}
-
-static void merge_media_details(MediaItem *dst, const MediaItem *src) {
-    if (!dst || !src) return;
-    replace_if_nonempty(&dst->title, src->title);
-    replace_if_nonempty(&dst->author, src->author);
-    replace_if_nonempty(&dst->author_id, src->author_id);
-    replace_if_nonempty(&dst->view_count_text, src->view_count_text);
-    replace_if_nonempty(&dst->published_text, src->published_text);
-    replace_if_nonempty(&dst->description, src->description);
-    if ((!dst->duration_text || !dst->duration_text[0]) && src->duration_text && src->duration_text[0]) {
-        free(dst->duration_text);
-        dst->duration_text = tt_strdup(src->duration_text);
-    }
-    if ((!dst->thumbnail_url || !dst->thumbnail_url[0]) && src->thumbnail_url && src->thumbnail_url[0]) {
-        free(dst->thumbnail_url);
-        dst->thumbnail_url = tt_strdup(src->thumbnail_url);
-    }
-    dst->is_live = dst->is_live || src->is_live;
-    dst->is_members_only = dst->is_members_only || src->is_members_only;
-    dst->details_loaded = true;
-}
-
 void ui_set_detail_item(UiState *ui, const MediaItem *detail) {
     if (!ui || !detail) return;
     bool sel_matches = (ui->selected_idx >= 0 && (size_t)ui->selected_idx < ui->list.count &&
@@ -1155,28 +1149,29 @@ void ui_set_detail_item(UiState *ui, const MediaItem *detail) {
         return;
     }
 
-    if (sel_matches) {
-        MediaItem *sel = &ui->list.items[ui->selected_idx];
-        merge_media_details(sel, detail);
-        if (!ui->has_detail_item || strcmp(ui->detail_item.id, detail->id) != 0) {
-            media_item_free_fields(&ui->detail_item);
-            media_item_copy(&ui->detail_item, sel);
-            ui->has_detail_item = true;
-        } else {
-            merge_media_details(&ui->detail_item, detail);
-        }
-    } else {
-        if (!ui->has_detail_item || strcmp(ui->detail_item.id, detail->id) != 0) {
-            media_item_free_fields(&ui->detail_item);
-            media_item_copy(&ui->detail_item, detail);
-            ui->has_detail_item = true;
-        } else {
-            merge_media_details(&ui->detail_item, detail);
-        }
-        ui->detail_item.details_loaded = true;
-    }
+    desc_links_reset(ui);
+    MediaItem *sel = sel_matches ? &ui->list.items[ui->selected_idx] : NULL;
+    ui->has_detail_item = media_item_apply_detail_merge(sel, &ui->detail_item,
+                                                        ui->has_detail_item, detail);
     ui->desc_scroll_y = 0.0;
     wayland_request_redraw(ui->wl);
+}
+
+bool ui_set_detail_original_title(UiState *ui, const char *video_id, const char *title) {
+    if (!ui || !video_id || !video_id[0] || !title || !title[0]) return false;
+    bool changed = false;
+    if (ui->has_detail_item && strcmp(ui->detail_item.id, video_id) == 0) {
+        changed = media_item_set_original_title(&ui->detail_item, title) || changed;
+    }
+    if (ui->selected_idx >= 0 && (size_t)ui->selected_idx < ui->list.count) {
+        MediaItem *sel = &ui->list.items[ui->selected_idx];
+        if (strcmp(sel->id, video_id) == 0) {
+            changed = media_item_set_original_title(sel, title) || changed;
+        }
+    }
+    if (!changed) return false;
+    wayland_request_redraw(ui->wl);
+    return true;
 }
 
 void ui_mark_video_watched(UiState *ui, const char *video_id) {
@@ -1291,6 +1286,11 @@ static void clamp_list_scroll(UiState *ui, const Layout *L) {
 
 void ui_restore_list_state(UiState *ui, MediaList *restored, ssize_t selected_idx, double scroll_y) {
     if (!ui || !restored) return;
+    ui->desc_link_count = 0;
+    ui->desc_link_rect_count = 0;
+    free(ui->desc_link_cache_text);
+    ui->desc_link_cache_text = NULL;
+    ui->hover_desc_link = -1;
     ui->loading_more = false;
     ui->busy = false;
     ui->error_text[0] = '\0';
@@ -1449,6 +1449,205 @@ static void draw_badge_pill(cairo_t *cr, const UiState *ui, double x, double y,
                    PANGO_ALIGN_CENTER, true);
 }
 
+static void desc_links_sync(UiState *ui, const char *desc) {
+    if (!ui) return;
+    if (!desc) desc = "";
+    if (ui->desc_link_cache_text && strcmp(ui->desc_link_cache_text, desc) == 0) return;
+    free(ui->desc_link_cache_text);
+    ui->desc_link_cache_text = tt_strdup(desc);
+    ui->desc_link_count = tt_find_url_spans(desc, ui->desc_link_spans,
+                                            sizeof(ui->desc_link_spans) / sizeof(ui->desc_link_spans[0]));
+    ui->desc_link_rect_count = 0;
+    ui->desc_link_cache_w = 0.0;
+    ui->desc_link_cache_dh = 0.0;
+    ui->hover_desc_link = -1;
+}
+
+static PangoAttrList *desc_links_attrs(const UiState *ui) {
+    if (!ui || ui->desc_link_count == 0) return NULL;
+    PangoAttrList *attrs = pango_attr_list_new();
+    if (!attrs) return NULL;
+    ColorRGBA accent = ui->cfg->theme.elem_selected.bg;
+    for (size_t i = 0; i < ui->desc_link_count; i++) {
+        TtTextSpan span = ui->desc_link_spans[i];
+        PangoAttribute *u = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+        u->start_index = (guint)span.start;
+        u->end_index = (guint)span.end;
+        pango_attr_list_insert(attrs, u);
+        PangoAttribute *fg = pango_attr_foreground_new(
+            (guint16)(accent.r * 257u), (guint16)(accent.g * 257u),
+            (guint16)(accent.b * 257u));
+        fg->start_index = (guint)span.start;
+        fg->end_index = (guint)span.end;
+        pango_attr_list_insert(attrs, fg);
+        PangoAttribute *fa = pango_attr_foreground_alpha_new((guint16)(accent.a * 257u));
+        fa->start_index = (guint)span.start;
+        fa->end_index = (guint)span.end;
+        pango_attr_list_insert(attrs, fa);
+    }
+    return attrs;
+}
+
+static void desc_links_update_rects(UiState *ui, PangoLayout *layout) {
+    ui->desc_link_rect_count = 0;
+    if (!ui || !layout || ui->desc_link_count == 0) return;
+    ui->desc_link_rect_count = tt_layout_link_rects(
+        layout, ui->desc_link_spans, ui->desc_link_count,
+        ui->desc_link_rects,
+        sizeof(ui->desc_link_rects) / sizeof(ui->desc_link_rects[0]));
+}
+
+static void desc_layout_apply(UiState *ui, PangoLayout *layout, const char *desc, double text_w) {
+    PangoFontDescription *dd = make_font_desc(ui, 0.95, false);
+    pango_layout_set_font_description(layout, dd);
+    pango_font_description_free(dd);
+    pango_layout_set_text(layout, desc, -1);
+    pango_layout_set_width(layout, (int)(text_w * PANGO_SCALE));
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_spacing(layout, (int)(ui->cfg->font_size * 0.35 * PANGO_SCALE));
+    PangoAttrList *attrs = desc_links_attrs(ui);
+    if (attrs) {
+        pango_layout_set_attributes(layout, attrs);
+        pango_attr_list_unref(attrs);
+    }
+}
+
+static double desc_text_width(const UiState *ui, const Layout *L)
+{
+    double pad = SP_LG;
+    double cw = L->right_pane.w - pad * 2.0;
+    double text_w = cw - 12.0;
+    if (text_w < 40.0) text_w = cw;
+    (void)ui;
+    return text_w;
+}
+
+static void desc_clamp_scroll(UiState *ui, double desc_h) {
+    ui->desc_max_scroll = fmax(0.0, ui->desc_link_cache_dh - desc_h);
+    if (ui->desc_scroll_y > ui->desc_max_scroll) ui->desc_scroll_y = ui->desc_max_scroll;
+    if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
+}
+
+static bool desc_link_cache_needs_measure(const UiState *ui, double text_w) {
+    if (ui->desc_link_cache_dh <= 0.0) return true;
+    if (fabs(ui->desc_link_cache_w - text_w) > 0.5) return true;
+    if (ui->desc_link_count > 0 && ui->desc_link_rect_count == 0) return true;
+    return false;
+}
+
+static void desc_measure_and_cache_links(UiState *ui, PangoLayout *layout,
+                                         const char *desc, double text_w, double desc_h) {
+    desc_links_sync(ui, desc);
+    if (desc_link_cache_needs_measure(ui, text_w)) {
+        int dw = 0, dh = 0;
+        pango_layout_get_pixel_size(layout, &dw, &dh);
+        ui->desc_link_cache_w = text_w;
+        ui->desc_link_cache_dh = (double)dh;
+        desc_links_update_rects(ui, layout);
+    }
+    desc_clamp_scroll(ui, desc_h);
+}
+
+static bool desc_links_ensure_rects(UiState *ui, const Layout *L) {
+    if (!ui || !L) return false;
+    const MediaItem *item = ui_get_detail_item(ui);
+    const char *desc = media_item_display_description_for(item, ui->cfg->original_titles);
+    if (!desc || !desc[0] || L->desc_area.h <= 10.0) return false;
+
+    desc_links_sync(ui, desc);
+    if (ui->desc_link_count == 0) return false;
+
+    double text_w = desc_text_width(ui, L);
+    if (text_w < 10.0) return false;
+    if (!desc_link_cache_needs_measure(ui, text_w)) {
+        desc_clamp_scroll(ui, L->desc_area.h);
+        return ui->desc_link_rect_count > 0;
+    }
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    if (!surf) return false;
+    cairo_t *cr = cairo_create(surf);
+    if (!cr) {
+        cairo_surface_destroy(surf);
+        return false;
+    }
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    if (layout) {
+        desc_layout_apply(ui, layout, desc, text_w);
+        desc_measure_and_cache_links(ui, layout, desc, text_w, L->desc_area.h);
+        g_object_unref(layout);
+    }
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return ui->desc_link_rect_count > 0;
+}
+
+static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
+                                      const MediaItem *item, double *io_meta_x,
+                                      double y, double cw, double *io_line_h) {
+    if (!item->author || !item->author[0]) return;
+    const Theme *t = &ui->cfg->theme;
+    bool has_author_link = (item->author_id && item->author_id[0]) || item->kind == ITEM_CHANNEL;
+
+    /* Measure with the same Cairo/Pango context that draws the text.
+       The shared measurement layout can differ slightly from the scaled
+       render context, which makes Pango ellipsize a name that fits. */
+    PangoLayout *al = pango_cairo_create_layout(cr);
+    PangoFontDescription *ad = make_font_desc_w(ui, 0.95, PANGO_WEIGHT_BOLD);
+    pango_layout_set_font_description(al, ad);
+    pango_font_description_free(ad);
+    pango_layout_set_text(al, item->author, -1);
+    pango_layout_set_width(al, -1);
+    pango_layout_set_single_paragraph_mode(al, TRUE);
+    int aw = 0, ah = 0;
+    pango_layout_get_pixel_size(al, &aw, &ah);
+
+    double pad_x = has_author_link ? 7.0 : 0.0;
+    double needed_w = (double)aw + pad_x * 2.0 + 1.0;
+    double pill_w = fmin(cw, needed_w);
+    double pill_h = fmax(*io_line_h, (double)ah + 4.0);
+    bool fits = needed_w <= cw;
+
+    bool ahot = false;
+    if (has_author_link) {
+        Rect ar = {*io_meta_x, y, pill_w, pill_h};
+        L->detail_author = ar;
+        ahot = (ui->hover_id == HIT_DETAIL_AUTHOR || ui->pressed_id == HIT_DETAIL_AUTHOR);
+        draw_rounded_rect(cr, ar, 4.0);
+        set_cairo_color(cr, ahot ? t->elem_hover.bg : t->elem_normal.bg, ahot ? 1.0 : 0.85);
+        cairo_fill(cr);
+    }
+
+    if (!fits) {
+        double text_max_w = pill_w - pad_x * 2.0;
+        pango_layout_set_width(al, (int)(text_max_w * PANGO_SCALE));
+        pango_layout_set_ellipsize(al, PANGO_ELLIPSIZE_END);
+    }
+    int lw = 0, lh = 0;
+    pango_layout_get_pixel_size(al, &lw, &lh);
+    double ty = y + (pill_h - lh) * 0.5;
+    set_cairo_color(cr,
+                    has_author_link ? (ahot ? t->elem_hover.fg : t->elem_normal.fg)
+                                    : t->text_normal.fg,
+                    has_author_link ? 1.0 : 0.88);
+    cairo_move_to(cr, *io_meta_x + pad_x, ty);
+    pango_cairo_show_layout(cr, al);
+    cairo_new_path(cr);
+
+    if (has_author_link && ahot) {
+        Rect ar = L->detail_author;
+        set_cairo_color(cr, t->elem_selected.bg, 0.9);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, ar.x + 7.0, ar.y + ar.h - 2.0);
+        cairo_line_to(cr, ar.x + ar.w - 7.0, ar.y + ar.h - 2.0);
+        cairo_stroke(cr);
+    }
+
+    g_object_unref(al);
+    *io_meta_x += pill_w + SP_SM;
+    *io_line_h = pill_h;
+}
+
 static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     const Theme *t = &ui->cfg->theme;
     Rect rp = L->right_pane;
@@ -1568,12 +1767,13 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     y += max_th + SP_MD;
 
     /* Title (wrapped, 1.22x bold) */
-    if (item->title && item->title[0]) {
+    const char *disp_title = media_item_display_title_for(item, ui->cfg->original_titles);
+    if (disp_title && disp_title[0]) {
         PangoLayout *tl = pango_cairo_create_layout(cr);
         PangoFontDescription *td = make_font_desc(ui, 1.22, true);
         pango_layout_set_font_description(tl, td);
         pango_font_description_free(td);
-        pango_layout_set_text(tl, item->title, -1);
+        pango_layout_set_text(tl, disp_title, -1);
         pango_layout_set_width(tl, (int)(cw * PANGO_SCALE));
         pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
         set_cairo_color(cr, t->text_normal.fg, 1.0);
@@ -1589,37 +1789,7 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     /* Clickable Author pill/link + metadata line */
     double meta_x = rp.x + pad;
     double line_h = ui->cfg->font_size * 1.6;
-    bool has_author_link = (item->author && item->author[0]) &&
-                           ((item->author_id && item->author_id[0]) || item->kind == ITEM_CHANNEL);
-    if (item->author && item->author[0]) {
-        double aw = 0.0, ah = 0.0;
-        measure_text_size(ui, item->author, 0.95, PANGO_WEIGHT_SEMIBOLD, &aw, &ah);
-        double pill_w = fmin(cw, aw + (has_author_link ? 14.0 : 0.0));
-        double pill_h = fmax(line_h, ah + 4.0);
-        if (has_author_link) {
-            Rect ar = {meta_x, y, pill_w, pill_h};
-            L->detail_author = ar;
-            bool ahot = (ui->hover_id == HIT_DETAIL_AUTHOR || ui->pressed_id == HIT_DETAIL_AUTHOR);
-            draw_rounded_rect(cr, ar, 4.0);
-            set_cairo_color(cr, ahot ? t->elem_hover.bg : t->elem_normal.bg, ahot ? 1.0 : 0.85);
-            cairo_fill(cr);
-            draw_text_line(cr, ui, item->author, ar.x + 7.0, ar.y, ar.w - 14.0, ar.h,
-                           ahot ? t->elem_hover.fg : t->elem_normal.fg, 1.0, 0.95,
-                           true, PANGO_ALIGN_LEFT, true);
-            if (ahot) {
-                set_cairo_color(cr, t->elem_selected.bg, 0.9);
-                cairo_set_line_width(cr, 1.0);
-                cairo_move_to(cr, ar.x + 7.0, ar.y + ar.h - 2.0);
-                cairo_line_to(cr, ar.x + ar.w - 7.0, ar.y + ar.h - 2.0);
-                cairo_stroke(cr);
-            }
-        } else {
-            draw_text_line(cr, ui, item->author, meta_x, y, pill_w, pill_h,
-                           t->text_normal.fg, 0.88, 0.95, true, PANGO_ALIGN_LEFT, true);
-        }
-        meta_x += pill_w + SP_SM;
-        line_h = pill_h;
-    }
+    render_detail_author_pill(ui, cr, L, item, &meta_x, y, cw, &line_h);
 
     StrBuf meta;
     sb_init(&meta);
@@ -1707,25 +1877,14 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
             cairo_stroke(cr);
         }
 
-        if (item->description && item->description[0]) {
-            double text_w = cw - 12.0;
-            if (text_w < 40.0) text_w = cw;
+        const char *desc = media_item_display_description_for(item, ui->cfg->original_titles);
+        desc_links_sync(ui, desc ? desc : "");
+        if (desc && desc[0]) {
+            double text_w = desc_text_width(ui, L);
 
             PangoLayout *dl = pango_cairo_create_layout(cr);
-            PangoFontDescription *dd = make_font_desc(ui, 0.95, false);
-            pango_layout_set_font_description(dl, dd);
-            pango_font_description_free(dd);
-            pango_layout_set_text(dl, item->description, -1);
-            pango_layout_set_width(dl, (int)(text_w * PANGO_SCALE));
-            pango_layout_set_wrap(dl, PANGO_WRAP_WORD_CHAR);
-            pango_layout_set_spacing(dl, (int)(ui->cfg->font_size * 0.35 * PANGO_SCALE));
-
-            int dw = 0, dh = 0;
-            pango_layout_get_pixel_size(dl, &dw, &dh);
-            ui->desc_max_scroll = (double)dh - desc_h;
-            if (ui->desc_max_scroll < 0.0) ui->desc_max_scroll = 0.0;
-            if (ui->desc_scroll_y > ui->desc_max_scroll) ui->desc_scroll_y = ui->desc_max_scroll;
-            if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
+            desc_layout_apply(ui, dl, desc, text_w);
+            desc_measure_and_cache_links(ui, dl, desc, text_w, desc_h);
 
             cairo_save(cr);
             cairo_rectangle(cr, L->desc_area.x, L->desc_area.y, text_w, L->desc_area.h);
@@ -2070,13 +2229,14 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
     snprintf(m->labels[c], sizeof(m->labels[c]), "Copy URL");
     m->icons[c++] = ICON_COPY;
 
-    if (item->title && item->title[0]) {
+    const char *ctx_disp_title = media_item_display_title_for(item, ui->cfg->original_titles);
+    if (ctx_disp_title && ctx_disp_title[0]) {
         m->actions[c] = CTX_ACT_COPY_TITLE;
         snprintf(m->labels[c], sizeof(m->labels[c]), "Copy Title");
         m->icons[c++] = ICON_COPY;
     }
 
-    if (item->description && item->description[0]) {
+    if (media_item_has_description_for(item, ui->cfg->original_titles)) {
         m->actions[c] = CTX_ACT_COPY_DESC;
         snprintf(m->labels[c], sizeof(m->labels[c]), "Copy Description");
         m->icons[c++] = ICON_COPY;
@@ -2238,6 +2398,161 @@ static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
     cairo_restore(cr);
 }
 
+static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
+                            size_t idx, double rh, int tw, int th) {
+    const Theme *t = &ui->cfg->theme;
+    const MediaItem *it = &ui->list.items[idx];
+    double ry = L->list_area.y + (double)idx * rh - ui->list_scroll_y;
+    bool selected = ((ssize_t)idx == ui->selected_idx);
+    bool hovered = (!selected && (ssize_t)idx == ui->hover_idx);
+
+    ThemePair rp = selected ? t->elem_selected : (hovered ? t->text_hover : t->text_normal);
+    Rect card = {L->list_area.x + 6.0, ry + 2.0, L->list_area.w - 12.0, rh - 4.0};
+
+    if (selected || hovered) {
+        draw_rounded_rect(cr, card, 6.0);
+        set_cairo_color(cr, rp.bg, 1.0);
+        cairo_fill(cr);
+    }
+    if (selected) {
+        Rect bar = {card.x + 2.0, card.y + 4.0, 3.0, card.h - 8.0};
+        draw_rounded_rect(cr, bar, 1.5);
+        set_cairo_color(cr, t->elem_selected.fg, 0.85);
+        cairo_fill(cr);
+    }
+
+    double dim = (!selected && ui->cfg->dim_watched_videos && it->watched) ? 0.56 : 1.0;
+
+    Rect tb = {card.x + 8.0, ry + (rh - th) * 0.5, (double)tw, (double)th};
+    draw_rounded_rect(cr, tb, 6.0);
+    set_cairo_color(cr, t->base.bg, dim);
+    cairo_fill(cr);
+
+    cairo_surface_t *surf = acquire_thumb(ui, it);
+    if (surf) {
+        draw_surface_fit(cr, surf, tb, true, 6.0);
+        if (dim < 1.0) {
+            draw_rounded_rect(cr, tb, 6.0);
+            set_cairo_color(cr, t->text_normal.bg, 1.0 - dim);
+            cairo_fill(cr);
+        }
+    } else {
+        draw_thumb_placeholder(cr, t, tb, it->kind);
+    }
+
+    /* Watched pill (top-left) */
+    if (it->watched && ui->cfg->dim_watched_videos) {
+        draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + 4.0, tb.w - 8.0,
+                        "WATCHED", 0.06, 0.06, 0.08, 0.80, false, 0.0);
+    }
+
+    /* Bottom-right Duration / LIVE / Kind badge */
+    const char *badge = it->is_live ? "LIVE"
+                      : (it->duration_text && it->duration_text[0]) ? it->duration_text
+                      : (it->kind == ITEM_CHANNEL) ? "CHANNEL"
+                      : (it->kind == ITEM_PLAYLIST) ? "PLAYLIST" : NULL;
+    if (badge && badge[0]) {
+        double bh_est = ui->cfg->font_size * 0.95 + 4.0;
+        if (it->is_live) {
+            draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
+                            badge, 0.85, 0.16, 0.16, 0.94, true, tb.x + tb.w - 4.0);
+        } else {
+            draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
+                            badge, 0.06, 0.06, 0.08, 0.84, true, tb.x + tb.w - 4.0);
+        }
+    }
+
+    /* Title (constant SEMIBOLD weight for zero reflow jitter) */
+    double tx = tb.x + tb.w + SP_SM;
+    double avail_w = (card.x + card.w) - tx - SP_SM;
+    if (avail_w > 10.0) {
+        double ty = ry + 6.0;
+        const char *disp_title = media_item_display_title_for(it, ui->cfg->original_titles);
+        if (disp_title && disp_title[0]) {
+            PangoLayout *tl = pango_cairo_create_layout(cr);
+            PangoFontDescription *td = make_font_desc_w(ui, 0.96, PANGO_WEIGHT_SEMIBOLD);
+            pango_layout_set_font_description(tl, td);
+            pango_font_description_free(td);
+            pango_layout_set_text(tl, disp_title, -1);
+            pango_layout_set_width(tl, (int)(avail_w * PANGO_SCALE));
+            pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
+            pango_layout_set_ellipsize(tl, PANGO_ELLIPSIZE_END);
+            pango_layout_set_height(tl, -2);
+
+            set_cairo_color(cr, rp.fg, dim);
+            cairo_move_to(cr, tx, ty);
+            pango_cairo_show_layout(cr, tl);
+            cairo_new_path(cr);
+            int pw = 0, ph = 0;
+            pango_layout_get_pixel_size(tl, &pw, &ph);
+            g_object_unref(tl);
+            ty += ph + 3.0;
+        }
+
+        const char *fresh_text = media_item_row_freshness_text(it);
+
+        double meta_line_h = ui->cfg->font_size * 1.35;
+        double meta_advance = ui->cfg->font_size * 1.25;
+        double fresh_w = 0.0;
+        double fresh_draw_w = 0.0;
+        bool fresh_shown = false;
+        bool has_author = it->author && it->author[0];
+        double min_author_w = has_author ? ui->cfg->font_size * 3.0 : 0.0;
+        if (fresh_text) {
+            measure_text_size(ui, fresh_text, 0.85, PANGO_WEIGHT_NORMAL, &fresh_w, NULL);
+            double fresh_avail = avail_w - (has_author ? min_author_w + SP_SM : 0.0);
+            fresh_shown = fresh_w > 2.0 && fresh_avail > 2.0;
+            fresh_draw_w = fmin(fresh_w, fresh_avail);
+        }
+
+        double author_w = avail_w;
+        if (fresh_shown) {
+            author_w = avail_w - fresh_draw_w - SP_SM;
+            if (author_w < min_author_w) author_w = 0.0;
+        }
+        bool meta_drawn = false;
+        if (has_author && author_w > 2.0) {
+            draw_text_line(cr, ui, it->author, tx, ty, author_w, meta_line_h,
+                           rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_LEFT, false);
+            meta_drawn = true;
+        }
+        if (fresh_shown) {
+            draw_text_line(cr, ui, fresh_text, tx + avail_w - fresh_draw_w, ty,
+                           fresh_draw_w, meta_line_h,
+                           rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_RIGHT, false);
+            meta_drawn = true;
+        }
+        if (meta_drawn) ty += meta_advance;
+
+        if (ui->cfg->show_extra_metadata) {
+            const char *extra_view = (it->view_count_text && it->view_count_text[0])
+                                         ? it->view_count_text : NULL;
+            const char *extra_pub = (!fresh_shown && it->published_text &&
+                                     it->published_text[0]) ? it->published_text : NULL;
+            if (extra_view || extra_pub) {
+                char extra[192] = {0};
+                if (extra_view && extra_pub) {
+                    snprintf(extra, sizeof(extra), "%s • %s", extra_view, extra_pub);
+                } else if (extra_view) {
+                    snprintf(extra, sizeof(extra), "%s", extra_view);
+                } else {
+                    snprintf(extra, sizeof(extra), "%s", extra_pub);
+                }
+                draw_text_line(cr, ui, extra, tx, ty, avail_w, ui->cfg->font_size * 1.3,
+                               rp.fg, dim * 0.70, 0.80, false, PANGO_ALIGN_LEFT, false);
+            }
+        }
+    }
+
+    if (!selected && !hovered) {
+        set_cairo_color(cr, t->base.fg, 0.12);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, card.x + 6.0, ry + rh - 0.5);
+        cairo_line_to(cr, card.x + card.w - 6.0, ry + rh - 0.5);
+        cairo_stroke(cr);
+    }
+}
+
 void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     UiState *ui = ctx;
     ui->win_w = width;
@@ -2376,122 +2691,7 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
         int tw = th * 16 / 9;
 
         for (size_t i = first; i <= last; i++) {
-            const MediaItem *it = &ui->list.items[i];
-            double ry = L.list_area.y + (double)i * rh - ui->list_scroll_y;
-            bool selected = ((ssize_t)i == ui->selected_idx);
-            bool hovered = (!selected && (ssize_t)i == ui->hover_idx);
-
-            ThemePair rp = selected ? t->elem_selected : (hovered ? t->text_hover : t->text_normal);
-            Rect card = {L.list_area.x + 6.0, ry + 2.0, L.list_area.w - 12.0, rh - 4.0};
-
-            if (selected || hovered) {
-                draw_rounded_rect(cr, card, 6.0);
-                set_cairo_color(cr, rp.bg, 1.0);
-                cairo_fill(cr);
-            }
-            if (selected) {
-                Rect bar = {card.x + 2.0, card.y + 4.0, 3.0, card.h - 8.0};
-                draw_rounded_rect(cr, bar, 1.5);
-                set_cairo_color(cr, t->elem_selected.fg, 0.85);
-                cairo_fill(cr);
-            }
-
-            double dim = (!selected && ui->cfg->dim_watched_videos && it->watched) ? 0.56 : 1.0;
-
-            Rect tb = {card.x + 8.0, ry + (rh - th) * 0.5, (double)tw, (double)th};
-            draw_rounded_rect(cr, tb, 6.0);
-            set_cairo_color(cr, t->base.bg, dim);
-            cairo_fill(cr);
-
-            cairo_surface_t *surf = acquire_thumb(ui, it);
-            if (surf) {
-                draw_surface_fit(cr, surf, tb, true, 6.0);
-                if (dim < 1.0) {
-                    draw_rounded_rect(cr, tb, 6.0);
-                    set_cairo_color(cr, t->text_normal.bg, 1.0 - dim);
-                    cairo_fill(cr);
-                }
-            } else {
-                draw_thumb_placeholder(cr, t, tb, it->kind);
-            }
-
-            /* Watched pill (top-left) */
-            if (it->watched && ui->cfg->dim_watched_videos) {
-                draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + 4.0, tb.w - 8.0,
-                                "WATCHED", 0.06, 0.06, 0.08, 0.80, false, 0.0);
-            }
-
-            /* Bottom-right Duration / LIVE / Kind badge */
-            const char *badge = it->is_live ? "LIVE"
-                              : (it->duration_text && it->duration_text[0]) ? it->duration_text
-                              : (it->kind == ITEM_CHANNEL) ? "CHANNEL"
-                              : (it->kind == ITEM_PLAYLIST) ? "PLAYLIST" : NULL;
-            if (badge && badge[0]) {
-                double bh_est = ui->cfg->font_size * 0.95 + 4.0;
-                if (it->is_live) {
-                    draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
-                                    badge, 0.85, 0.16, 0.16, 0.94, true, tb.x + tb.w - 4.0);
-                } else {
-                    draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
-                                    badge, 0.06, 0.06, 0.08, 0.84, true, tb.x + tb.w - 4.0);
-                }
-            }
-
-            /* Title (constant SEMIBOLD weight for zero reflow jitter) */
-            double tx = tb.x + tb.w + SP_SM;
-            double avail_w = (card.x + card.w) - tx - SP_SM;
-            if (avail_w > 10.0) {
-                double ty = ry + 6.0;
-                if (it->title && it->title[0]) {
-                    PangoLayout *tl = pango_cairo_create_layout(cr);
-                    PangoFontDescription *td = make_font_desc_w(ui, 0.96, PANGO_WEIGHT_SEMIBOLD);
-                    pango_layout_set_font_description(tl, td);
-                    pango_font_description_free(td);
-                    pango_layout_set_text(tl, it->title, -1);
-                    pango_layout_set_width(tl, (int)(avail_w * PANGO_SCALE));
-                    pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
-                    pango_layout_set_ellipsize(tl, PANGO_ELLIPSIZE_END);
-                    pango_layout_set_height(tl, -2);
-
-                    set_cairo_color(cr, rp.fg, dim);
-                    cairo_move_to(cr, tx, ty);
-                    pango_cairo_show_layout(cr, tl);
-                    cairo_new_path(cr);
-                    int pw = 0, ph = 0;
-                    pango_layout_get_pixel_size(tl, &pw, &ph);
-                    g_object_unref(tl);
-                    ty += ph + 3.0;
-                }
-
-                if (it->author && it->author[0]) {
-                    draw_text_line(cr, ui, it->author, tx, ty, avail_w, ui->cfg->font_size * 1.35,
-                                   rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_LEFT, false);
-                    ty += ui->cfg->font_size * 1.25;
-                }
-
-                if (ui->cfg->show_extra_metadata &&
-                    ((it->view_count_text && it->view_count_text[0]) ||
-                     (it->published_text && it->published_text[0]))) {
-                    char extra[192] = {0};
-                    if (it->view_count_text && it->published_text) {
-                        snprintf(extra, sizeof(extra), "%s • %s", it->view_count_text, it->published_text);
-                    } else if (it->view_count_text) {
-                        snprintf(extra, sizeof(extra), "%s", it->view_count_text);
-                    } else {
-                        snprintf(extra, sizeof(extra), "%s", it->published_text);
-                    }
-                    draw_text_line(cr, ui, extra, tx, ty, avail_w, ui->cfg->font_size * 1.3,
-                                   rp.fg, dim * 0.70, 0.80, false, PANGO_ALIGN_LEFT, false);
-                }
-            }
-
-            if (!selected && !hovered) {
-                set_cairo_color(cr, t->base.fg, 0.12);
-                cairo_set_line_width(cr, 1.0);
-                cairo_move_to(cr, card.x + 6.0, ry + rh - 0.5);
-                cairo_line_to(cr, card.x + card.w - 6.0, ry + rh - 0.5);
-                cairo_stroke(cr);
-            }
+            render_list_row(ui, cr, &L, i, rh, tw, th);
         }
     } else {
         render_empty_or_error_list(ui, cr, &L);
@@ -2620,6 +2820,7 @@ void ui_on_resize(void *ctx, int width, int height) {
 }
 
 static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
+    ui->hover_desc_link = -1;
     if (ui->show_help) {
         if (pt_in_rect(x, y, L->help_close_btn)) return HIT_HELP_CLOSE;
         if (pt_in_rect(x, y, L->help_modal_box)) return HIT_HELP_MODAL;
@@ -2689,6 +2890,16 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
         if (pt_in_rect(x, y, L->act_copy)) return HIT_ACT_COPY_URL;
         if (ui->desc_max_scroll > 0.0 && pt_in_rect(x, y, L->desc_scrollbar)) {
             return HIT_DESC_SCROLLBAR;
+        }
+        if (pt_in_rect(x, y, L->desc_area)) {
+            desc_links_ensure_rects(ui, L);
+            TtRectF area = {L->desc_area.x, L->desc_area.y, L->desc_area.w, L->desc_area.h};
+            ssize_t link = tt_desc_link_hit(ui->desc_link_rects, ui->desc_link_rect_count,
+                                            area, ui->desc_scroll_y, x, y);
+            if (link >= 0) {
+                ui->hover_desc_link = link;
+                return HIT_DESC_LINK;
+            }
         }
         return HIT_RIGHT_PANE;
     }
@@ -2761,6 +2972,7 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
         case HIT_ACT_COPY_URL:
         case HIT_CTX_ITEM:
         case HIT_HELP_CLOSE:
+        case HIT_DESC_LINK:
             return TT_CURSOR_POINTER;
         case HIT_ACT_DOWNLOAD: {
             const MediaItem *it = ui_get_detail_item(ui);
@@ -2861,6 +3073,7 @@ void ui_on_pointer_leave(void *ctx) {
     UiState *ui = ctx;
     ui->hover_id = HIT_NONE;
     ui->hover_idx = -1;
+    ui->hover_desc_link = -1;
     ui->ctx_menu.hover_idx = -1;
     wayland_request_redraw(ui->wl);
 }
@@ -2875,12 +3088,34 @@ static void copy_item_field(UiState *ui, int which) {
         else snprintf(url, sizeof(url), "https://www.youtube.com/playlist?list=%s", it->id);
         wayland_clipboard_copy(ui->wl, url);
         ui_set_status(ui, "Copied URL to clipboard");
-    } else if (which == 1 && it->title) {
-        wayland_clipboard_copy(ui->wl, it->title);
-        ui_set_status(ui, "Copied title to clipboard");
-    } else if (which == 2 && it->description) {
-        wayland_clipboard_copy(ui->wl, it->description);
-        ui_set_status(ui, "Copied description to clipboard");
+    } else if (which == 1) {
+        const char *disp_title = media_item_display_title_for(it, ui->cfg->original_titles);
+        if (disp_title && disp_title[0]) {
+            wayland_clipboard_copy(ui->wl, disp_title);
+            ui_set_status(ui, "Copied title to clipboard");
+        }
+    } else if (which == 2) {
+        const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
+        if (desc && desc[0]) {
+            wayland_clipboard_copy(ui->wl, desc);
+            ui_set_status(ui, "Copied description to clipboard");
+        }
+    }
+}
+
+static void open_desc_link(UiState *ui) {
+    const MediaItem *it = ui_get_detail_item(ui);
+    const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
+    if (!desc || !desc[0] || ui->hover_desc_link < 0 ||
+        (size_t)ui->hover_desc_link >= ui->desc_link_count) {
+        return;
+    }
+    char url[2048];
+    TtTextSpan span = ui->desc_link_spans[ui->hover_desc_link];
+    if (!tt_url_from_span(desc, span, url, sizeof(url))) return;
+    char err[256] = {0};
+    if (!tt_open_url(url, err, sizeof(err))) {
+        ui_set_status(ui, "Could not open link: %s", err[0] ? err : "unknown error");
     }
 }
 
@@ -3223,6 +3458,9 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             break;
         case HIT_ACT_COPY_URL:
             copy_item_field(ui, 0);
+            break;
+        case HIT_DESC_LINK:
+            open_desc_link(ui);
             break;
         case HIT_RIGHT_PANE:
             ui->search_sel_all = false;
