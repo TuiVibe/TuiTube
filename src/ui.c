@@ -2599,25 +2599,73 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
                     ty += ph + 3.0;
                 }
 
-                if (it->author && it->author[0]) {
-                    draw_text_line(cr, ui, it->author, tx, ty, avail_w, ui->cfg->font_size * 1.35,
-                                   rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_LEFT, false);
-                    ty += ui->cfg->font_size * 1.25;
+                const char *fresh_text = NULL;
+                if (it->kind == ITEM_VIDEO && it->published_text && it->published_text[0]) {
+                    const char *p = it->published_text;
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    bool looks_absolute = false;
+                    for (const char *q = p; q[0] && q[1] && q[2] && q[3]; q++) {
+                        if (isdigit((unsigned char)q[0]) &&
+                            isdigit((unsigned char)q[1]) &&
+                            isdigit((unsigned char)q[2]) &&
+                            isdigit((unsigned char)q[3])) {
+                            looks_absolute = true;
+                            break;
+                        }
+                    }
+                    if (*p && !looks_absolute) fresh_text = it->published_text;
                 }
 
-                if (ui->cfg->show_extra_metadata &&
-                    ((it->view_count_text && it->view_count_text[0]) ||
-                     (it->published_text && it->published_text[0]))) {
-                    char extra[192] = {0};
-                    if (it->view_count_text && it->published_text) {
-                        snprintf(extra, sizeof(extra), "%s • %s", it->view_count_text, it->published_text);
-                    } else if (it->view_count_text) {
-                        snprintf(extra, sizeof(extra), "%s", it->view_count_text);
-                    } else {
-                        snprintf(extra, sizeof(extra), "%s", it->published_text);
+                double meta_line_h = ui->cfg->font_size * 1.35;
+                double meta_advance = ui->cfg->font_size * 1.25;
+                double fresh_w = 0.0;
+                double fresh_draw_w = 0.0;
+                bool fresh_shown = false;
+                bool has_author = it->author && it->author[0];
+                double min_author_w = has_author ? ui->cfg->font_size * 3.0 : 0.0;
+                if (fresh_text) {
+                    measure_text_size(ui, fresh_text, 0.85, PANGO_WEIGHT_NORMAL, &fresh_w, NULL);
+                    double fresh_avail = avail_w - (has_author ? min_author_w + SP_SM : 0.0);
+                    fresh_shown = fresh_w > 2.0 && fresh_avail > 2.0;
+                    fresh_draw_w = fmin(fresh_w, fresh_avail);
+                }
+
+                double author_w = avail_w;
+                if (fresh_shown) {
+                    author_w = avail_w - fresh_draw_w - SP_SM;
+                    if (author_w < min_author_w) author_w = 0.0;
+                }
+                bool meta_drawn = false;
+                if (has_author && author_w > 2.0) {
+                    draw_text_line(cr, ui, it->author, tx, ty, author_w, meta_line_h,
+                                   rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_LEFT, false);
+                    meta_drawn = true;
+                }
+                if (fresh_shown) {
+                    draw_text_line(cr, ui, fresh_text, tx + avail_w - fresh_draw_w, ty,
+                                   fresh_draw_w, meta_line_h,
+                                   rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_RIGHT, false);
+                    meta_drawn = true;
+                }
+                if (meta_drawn) ty += meta_advance;
+
+                if (ui->cfg->show_extra_metadata) {
+                    const char *extra_view = (it->view_count_text && it->view_count_text[0])
+                                                 ? it->view_count_text : NULL;
+                    const char *extra_pub = (!fresh_shown && it->published_text &&
+                                             it->published_text[0]) ? it->published_text : NULL;
+                    if (extra_view || extra_pub) {
+                        char extra[192] = {0};
+                        if (extra_view && extra_pub) {
+                            snprintf(extra, sizeof(extra), "%s • %s", extra_view, extra_pub);
+                        } else if (extra_view) {
+                            snprintf(extra, sizeof(extra), "%s", extra_view);
+                        } else {
+                            snprintf(extra, sizeof(extra), "%s", extra_pub);
+                        }
+                        draw_text_line(cr, ui, extra, tx, ty, avail_w, ui->cfg->font_size * 1.3,
+                                       rp.fg, dim * 0.70, 0.80, false, PANGO_ALIGN_LEFT, false);
                     }
-                    draw_text_line(cr, ui, extra, tx, ty, avail_w, ui->cfg->font_size * 1.3,
-                                   rp.fg, dim * 0.70, 0.80, false, PANGO_ALIGN_LEFT, false);
                 }
             }
 

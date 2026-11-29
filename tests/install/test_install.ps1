@@ -1,0 +1,521 @@
+# Hermetic tests for install.ps1. All fixtures are generated under TUITUBE_TEST_ROOT.
+# On non-Windows hosts this prints an explicit skip message and exits 0.
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+$script:TestDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:RepoRoot = Split-Path -Parent (Split-Path -Parent $script:TestDir)
+$script:Installer = Join-Path $script:RepoRoot 'install.ps1'
+$script:Pass = 0
+$script:Fail = 0
+
+function Write-Ok([string]$Label) {
+    $script:Pass++
+    [Console]::Out.WriteLine("ok $($script:Pass) - $Label")
+}
+
+function Write-NotOk([string]$Label) {
+    $script:Fail++
+    [Console]::Error.WriteLine("not ok $($script:Pass + $script:Fail) - $Label")
+}
+
+function Assert-True([string]$Label, [bool]$Condition) {
+    if ($Condition) { Write-Ok $Label } else { Write-NotOk $Label }
+}
+
+function Assert-Equal([string]$Label, [string]$Expected, [string]$Actual) {
+    if ($Expected -ceq $Actual) {
+        Write-Ok $Label
+    } else {
+        Write-NotOk "$Label (expected [$Expected], got [$Actual])"
+    }
+}
+
+function Assert-Exit([string]$Label, [int]$Expected, [scriptblock]$Action) {
+    $global:LASTEXITCODE = 0
+    try {
+        $result = & $Action
+        if ($result -is [int]) {
+            $code = $result
+        } else {
+            $code = $global:LASTEXITCODE
+        }
+        if ($null -eq $code) { $code = 0 }
+    } catch {
+        $code = 1
+    }
+    if ($code -eq $Expected) {
+        Write-Ok $Label
+    } else {
+        Write-NotOk "$Label (expected exit $Expected, got $code)"
+    }
+}
+
+function Write-Executable([string]$Path, [string]$Body) {
+    $parent = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($Path, $Body, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function New-TestZip([string]$ZipPath, [string]$Top, [hashtable]$Entries) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $parent = Split-Path -Parent $ZipPath
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    $stream = [IO.File]::Open($ZipPath, [IO.FileMode]::CreateNew)
+    try {
+        $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in $Entries.Keys) {
+                $entry = $zip.CreateEntry("$Top/$name")
+                $writer = New-Object IO.StreamWriter($entry.Open(), (New-Object System.Text.UTF8Encoding($false)))
+                try { $writer.Write([string]$Entries[$name]) } finally { $writer.Dispose() }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function New-Release([string]$Version, [string]$Dir) {
+    $entries = [ordered]@{
+        'tuitube.exe' = 'fixture exe'
+        'tuitube.dll' = 'fixture dll'
+        'tuitube.json' = '{"fixture":"' + $Version + '"}'
+        'README.md' = '# fixture'
+        'LICENSE' = 'MIT'
+        'docs/CONFIGURATION.md' = '# config'
+        'examples/tuitube.json' = '{}'
+    }
+    if ($script:ArchiveKind -eq 'bundled') {
+        $entries['mpv.exe'] = 'fixture mpv'
+        $entries['yt-dlp.exe'] = 'fixture ytdlp'
+        $entries['runtime.dll'] = 'fixture runtime'
+        $top = 'tuitube-windows-x64-bundled'
+        $zip = Join-Path $Dir 'tuitube-windows-x64-bundled.zip'
+    } else {
+        $top = 'tuitube-windows-x64'
+        $zip = Join-Path $Dir 'tuitube-windows-x64.zip'
+    }
+    New-TestZip $zip $top $entries
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $Dir 'SHA256SUMS.txt'), "$hash  $(Split-Path -Leaf $zip)`n")
+}
+
+function Set-TestEnv([string]$CaseDir) {
+    $env:TUITUBE_TEST_ROOT = Join-Path $CaseDir 'root'
+    $env:TUITUBE_FALLBACK_TAG = $null
+    $env:TUITUBE_YTDLP_VERSION = $null
+    $env:TUITUBE_RELEASE_BASE_URL = $null
+    $env:TUITUBE_RELEASE_BASE_URL = 'file://' + (Join-Path $CaseDir 'release')
+    $env:TUITUBE_RELEASES_API_URL = 'file://' + (Join-Path $CaseDir 'releases.json')
+    $env:TUITUBE_RELEASES_ATOM_URL = 'file://' + (Join-Path $CaseDir 'releases.atom')
+    $env:TUITUBE_YTDLP_BASE_URL = 'file://' + (Join-Path $CaseDir 'ytdlp')
+    $env:TUITUBE_YTDLP_SUMS_URL = 'file://' + (Join-Path $CaseDir 'ytdlp/SHA2-256SUMS')
+    $env:TUITUBE_TEST_SMOKE_COMMAND = $null
+    $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = $null
+}
+
+function Invoke-Installer([string[]]$Arguments) {
+    $hostExe = 'powershell.exe'
+    if (-not (Get-Command $hostExe -ErrorAction SilentlyContinue)) {
+        $hostExe = (Get-Process -Id $PID).Path
+    }
+    & $hostExe -NoProfile -ExecutionPolicy Bypass -File $script:Installer @Arguments
+    return $LASTEXITCODE
+}
+
+function Setup-Case([string]$Name) {
+    $case = Join-Path $script:Root ("case-" + $Name)
+    if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
+    New-Item -ItemType Directory -Path (Join-Path $case 'root') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $case 'release') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $case 'ytdlp') -Force | Out-Null
+    $script:Case = $case
+    Set-TestEnv $case
+    $script:ArchiveKind = 'bundled'
+    New-Release 'v0.1.0-test' (Join-Path $case 'release')
+    $releases = @(
+        [ordered]@{
+            tag_name = 'v0.1.0-test'
+            published_at = '2026-01-02T00:00:00Z'
+            draft = $false
+            assets = @(
+                [ordered]@{ name = 'tuitube-windows-x64-bundled.zip' },
+                [ordered]@{ name = 'SHA256SUMS.txt' }
+            )
+        }
+    )
+    ConvertTo-Json -InputObject $releases -Depth 8 | Set-Content -LiteralPath (Join-Path $case 'releases.json') -Encoding UTF8
+    [IO.File]::WriteAllText((Join-Path $case 'releases.atom'), '<feed><entry><link rel="alternate" href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.0-test"/></entry></feed>')
+    return $case
+}
+
+function Get-Manifest([string]$CaseDir) {
+    $path = Join-Path $CaseDir 'root\AppData\Local\TuiTube\.tuitube-install.json'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+}
+
+function Test-Help {
+    Setup-Case 'help' | Out-Null
+    Assert-Exit 'help exits zero' 0 { Invoke-Installer @('-Help') }
+}
+
+function Test-DryRunNoWrite {
+    $case = Setup-Case 'dry-run'
+    $before = @(Get-ChildItem -LiteralPath (Join-Path $case 'root') -Recurse -Force | Select-Object -ExpandProperty FullName | Sort-Object)
+    Assert-Exit 'dry run exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-DryRun') }
+    $after = @(Get-ChildItem -LiteralPath (Join-Path $case 'root') -Recurse -Force | Select-Object -ExpandProperty FullName | Sort-Object)
+    Assert-Equal 'dry run leaves test root unchanged' ($before -join '|') ($after -join '|')
+}
+
+function Test-HappyPath {
+    $case = Setup-Case 'happy'
+    Assert-Exit 'happy path exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    Assert-True 'app exe installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+    Assert-True 'shim created' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd'))
+    $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    Assert-True 'PATH entry added' ($pathRaw -like '*TuiTube\bin*')
+    $manifest = Get-Manifest $case
+    Assert-Equal 'manifest version' 'v0.1.0-test' ([string]$manifest.version)
+    $before = $pathRaw
+    Assert-Exit 'second install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $after = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    Assert-Equal 'second install does not duplicate PATH' $before $after
+}
+
+function Test-ChecksumMismatch {
+    $case = Setup-Case 'checksum'
+    Assert-Exit 'seed install' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $shaBefore = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    [IO.File]::WriteAllText((Join-Path $case 'release\SHA256SUMS.txt'), ('0' * 64) + '  tuitube-windows-x64-bundled.zip' + "`n")
+    Assert-Exit 'checksum mismatch exits 6' 6 { Invoke-Installer @('-Version','v0.2.0-test') }
+    $shaAfter = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    Assert-Equal 'checksum mismatch preserves app' $shaBefore $shaAfter
+}
+
+function Test-MissingArchive {
+    $case = Setup-Case 'missing-archive'
+    Assert-Exit 'seed install' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $shaBefore = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    Remove-Item -LiteralPath (Join-Path $case 'release\tuitube-windows-x64-bundled.zip') -Force
+    Assert-Exit 'missing archive exits 5' 5 { Invoke-Installer @('-Version','v0.2.0-test') }
+    $shaAfter = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    Assert-Equal 'missing archive preserves app' $shaBefore $shaAfter
+}
+
+function Test-SmokeRollback {
+    $case = Setup-Case 'smoke'
+    Assert-Exit 'seed install for rollback' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $shaBefore = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    $fail = Join-Path $case 'fail-smoke.cmd'
+    [IO.File]::WriteAllText($fail, "@exit /b 42`r`n")
+    $env:TUITUBE_TEST_SMOKE_COMMAND = $fail
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    Assert-Exit 'smoke failure exits 8' 8 { Invoke-Installer @('-Version','v0.2.0-test','-Force') }
+    $env:TUITUBE_TEST_SMOKE_COMMAND = $null
+    $shaAfter = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    Assert-Equal 'smoke failure restores app' $shaBefore $shaAfter
+}
+
+function Test-UninstallPreservesData {
+    $case = Setup-Case 'uninstall'
+    Assert-Exit 'install before uninstall' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $config = Join-Path $case 'root\AppData\Roaming\tuitube'
+    New-Item -ItemType Directory -Path $config -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $config 'tuitube.json'), '{"user":true}')
+    [IO.File]::WriteAllText((Join-Path $config 'favlist.json'), 'fav')
+    [IO.File]::WriteAllText((Join-Path $config 'history.json'), 'hist')
+    Assert-Exit 'uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
+    Assert-True 'app directory removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
+    Assert-True 'shim removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
+    Assert-Equal 'config preserved' '{"user":true}' ([IO.File]::ReadAllText((Join-Path $config 'tuitube.json')))
+    Assert-Equal 'favorites preserved' 'fav' ([IO.File]::ReadAllText((Join-Path $config 'favlist.json')))
+    Assert-Equal 'history preserved' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
+    $pathRaw = ''
+    if (Test-Path -LiteralPath (Join-Path $case 'root\user-path.txt')) {
+        $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    }
+    Assert-True 'PATH entry removed' (-not ($pathRaw -like '*TuiTube\bin*'))
+}
+
+function Test-ManifestSpecialPaths {
+    $case = Setup-Case 'special'
+    $special = Join-Path $case 'root\AppData\Local\Tui Tube "quoted" ü'
+    Assert-Exit 'special path install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallDir',$special) }
+    $manifestPath = Join-Path $special '.tuitube-install.json'
+    Assert-True 'special path manifest exists' (Test-Path -LiteralPath $manifestPath)
+    $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    Assert-Equal 'special path preserved in manifest' $special ([string]$m.install_dir)
+}
+
+function Test-NoYtdlpSlim {
+    $case = Setup-Case 'no-ytdlp'
+    $script:ArchiveKind = 'slim'
+    New-Release 'v0.1.0-test' (Join-Path $case 'release')
+    $script:ArchiveKind = 'bundled'
+    $releases = @(
+        [ordered]@{
+            tag_name = 'v0.1.0-test'
+            published_at = '2026-01-02T00:00:00Z'
+            draft = $false
+            assets = @(
+                [ordered]@{ name = 'tuitube-windows-x64.zip' },
+                [ordered]@{ name = 'SHA256SUMS.txt' }
+            )
+        }
+    )
+    ConvertTo-Json -InputObject $releases -Depth 8 | Set-Content -LiteralPath (Join-Path $case 'releases.json') -Encoding UTF8
+    $fakeMpv = Join-Path $case 'fakebin\mpv.cmd'
+    New-Item -ItemType Directory -Path (Join-Path $case 'fakebin') -Force | Out-Null
+    [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
+    $oldPath = $env:PATH
+    $env:PATH = (Join-Path $case 'fakebin') + ';' + $oldPath
+    try {
+        Assert-Exit 'no-ytdlp slim install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-NoYtdlp') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'no-ytdlp does not install yt-dlp' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe')))
+}
+
+function Test-UninstallUnmanagedPreserved {
+    $case = Setup-Case 'uninstall-unmanaged'
+    Assert-Exit 'install before unmanaged preservation' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    [IO.File]::WriteAllText((Join-Path $case 'root\AppData\Local\TuiTube\notes.txt'), 'user file')
+    Assert-Exit 'uninstall with unmanaged file exits zero' 0 { Invoke-Installer @('-Uninstall') }
+    $preserved = @(Get-ChildItem -LiteralPath (Join-Path $case 'root\AppData\Local') -Directory -Filter 'TuiTube.preserved.*' -ErrorAction SilentlyContinue)
+    Assert-True 'unmanaged install moved to preserved directory' ($preserved.Count -eq 1)
+    if ($preserved.Count -eq 1) {
+        Assert-Equal 'unmanaged file survives uninstall' 'user file' ([IO.File]::ReadAllText((Join-Path $preserved[0].FullName 'notes.txt')))
+    }
+}
+
+function Test-ManifestMissingRefusesUninstall {
+    $case = Setup-Case 'missing-manifest'
+    Assert-Exit 'install for missing-manifest test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    Remove-Item -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\.tuitube-install.json') -Force
+    Assert-Exit 'uninstall without manifest exits 9' 9 { Invoke-Installer @('-Uninstall') }
+    Assert-True 'uninstall without manifest preserves app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+}
+
+function Test-UninstallDryRunNoWrite {
+    $case = Setup-Case 'uninstall-dry-run'
+    Assert-Exit 'install before uninstall dry-run' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $before = @(Get-ChildItem -LiteralPath (Join-Path $case 'root') -Recurse -Force | Select-Object -ExpandProperty FullName | Sort-Object)
+    Assert-Exit 'uninstall dry-run exits zero' 0 { Invoke-Installer @('-Uninstall','-DryRun') }
+    $after = @(Get-ChildItem -LiteralPath (Join-Path $case 'root') -Recurse -Force | Select-Object -ExpandProperty FullName | Sort-Object)
+    Assert-Equal 'uninstall dry-run leaves test root unchanged' ($before -join '|') ($after -join '|')
+}
+
+function Test-CorruptManifestRefusesUninstall {
+    $case = Setup-Case 'corrupt-manifest'
+    Assert-Exit 'install for corrupt-manifest test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    [IO.File]::WriteAllText((Join-Path $case 'root\AppData\Local\TuiTube\.tuitube-install.json'), '{not json')
+    Assert-Exit 'uninstall with corrupt manifest exits 9' 9 { Invoke-Installer @('-Uninstall') }
+    Assert-True 'corrupt manifest preserves app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+}
+
+function Test-ReinstallPreservesYtdlpOwnership {
+    $case = Setup-Case 'reinstall-ytdlp'
+    Assert-Exit 'initial install for ownership test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $manifestBefore = Get-Manifest $case
+    Assert-True 'initial manifest marks yt-dlp managed' ($manifestBefore.ytdlp_managed -eq $true)
+    Assert-Exit 'same-version reinstall exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $manifestAfter = Get-Manifest $case
+    Assert-True 'same-version reinstall preserves yt-dlp ownership' ($manifestAfter.ytdlp_managed -eq $true)
+    Assert-True 'same-version reinstall preserves yt-dlp path' ([string]$manifestAfter.ytdlp_path -like '*yt-dlp.exe')
+}
+
+function Test-PostSwapSmokeRollback {
+    $case = Setup-Case 'post-swap'
+    Assert-Exit 'seed install for post-swap rollback' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $shaBefore = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    $pathBefore = ''
+    if (Test-Path -LiteralPath (Join-Path $case 'root\user-path.txt')) {
+        $pathBefore = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    }
+    $fail = Join-Path $case 'fail-installed-smoke.cmd'
+    $marker = Join-Path $case 'staged-smoke-ran.marker'
+    $failBody = '@echo off' + "`r`n" + 'if not exist "' + $marker + '" (' + "`r`n" + '  type nul > "' + $marker + '"' + "`r`n" + '  exit /b 0' + "`r`n" + ')' + "`r`n" + 'exit /b 42' + "`r`n"
+    [IO.File]::WriteAllText($fail, $failBody)
+    $env:TUITUBE_TEST_SMOKE_COMMAND = $fail
+    $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = '1'
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    Assert-Exit 'post-swap smoke failure exits 8' 8 { Invoke-Installer @('-Version','v0.2.0-test','-Force') }
+    $env:TUITUBE_TEST_SMOKE_COMMAND = $null
+    $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = $null
+    $shaAfter = (Get-FileHash -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -Algorithm SHA256).Hash
+    Assert-Equal 'post-swap smoke failure restores app' $shaBefore $shaAfter
+    $manifest = Get-Manifest $case
+    Assert-Equal 'post-swap smoke failure restores manifest version' 'v0.1.0-test' ([string]$manifest.version)
+    $pathAfter = ''
+    if (Test-Path -LiteralPath (Join-Path $case 'root\user-path.txt')) {
+        $pathAfter = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    }
+    Assert-Equal 'post-swap smoke failure preserves PATH' $pathBefore $pathAfter
+}
+
+function Test-DryRunSlimWithoutMpv {
+    $case = Setup-Case 'dry-run-slim'
+    $script:ArchiveKind = 'slim'
+    New-Release 'v0.1.0-test' (Join-Path $case 'release')
+    $script:ArchiveKind = 'bundled'
+    $oldPath = $env:PATH
+    $env:PATH = 'C:\Windows\System32'
+    try {
+        Assert-Exit 'dry-run slim without mpv exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-NoYtdlp','-DryRun') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-UninstallPreservesUnrelatedPathEntry {
+    $case = Setup-Case 'unrelated-path'
+    $entry = Join-Path $case 'root\AppData\Local\TuiTube\bin'
+    [IO.File]::WriteAllText((Join-Path $case 'root\user-path.txt'), $entry + ';C:\Other')
+    Assert-Exit 'install with pre-existing PATH entry exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $manifest = Get-Manifest $case
+    Assert-True 'manifest records no PATH addition for pre-existing entry' ($manifest.path_entry_added -eq $false)
+    Assert-Exit 'uninstall with pre-existing PATH entry exits zero' 0 { Invoke-Installer @('-Uninstall') }
+    $raw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
+    Assert-True 'uninstall preserves pre-existing PATH entry' ($raw -like '*TuiTube\bin*')
+}
+
+function Test-PluginInstall {
+    $case = Setup-Case 'plugin'
+    $fakeMpv = Join-Path $case 'fakebin\mpv.cmd'
+    New-Item -ItemType Directory -Path (Join-Path $case 'fakebin') -Force | Out-Null
+    [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
+    $oldPath = $env:PATH
+    $env:PATH = (Join-Path $case 'fakebin') + ';' + $oldPath
+    try {
+        Assert-Exit 'plugin install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        Assert-True 'plugin dll installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll'))
+        Assert-True 'plugin runtime dll installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\runtime.dll'))
+        $manifest = Get-Manifest $case
+        Assert-True 'manifest records plugin ownership' ($manifest.plugin_managed -eq $true)
+        Assert-True 'manifest records runtime DLL' (@($manifest.managed_runtime_dlls) -contains 'runtime.dll')
+        Assert-Exit 'plugin uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
+        Assert-True 'managed plugin removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-PluginConflict {
+    $case = Setup-Case 'plugin-conflict'
+    $fakeMpv = Join-Path $case 'fakebin\mpv.cmd'
+    New-Item -ItemType Directory -Path (Join-Path $case 'fakebin') -Force | Out-Null
+    [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
+    $pluginDir = Join-Path $case 'root\AppData\Roaming\mpv\scripts'
+    New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $pluginDir 'runtime.dll'), 'different')
+    $oldPath = $env:PATH
+    $env:PATH = (Join-Path $case 'fakebin') + ';' + $oldPath
+    try {
+        Assert-Exit 'plugin conflict exits 9' 9 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        Assert-Equal 'plugin conflict preserves file' 'different' ([IO.File]::ReadAllText((Join-Path $pluginDir 'runtime.dll')))
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-DuplicateChecksum {
+    $case = Setup-Case 'duplicate-checksum'
+    Assert-Exit 'seed install for duplicate checksum' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    $zip = Join-Path $case 'release\tuitube-windows-x64-bundled.zip'
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $case 'release\SHA256SUMS.txt'), "$hash  tuitube-windows-x64-bundled.zip`n$hash  tuitube-windows-x64-bundled.zip`n")
+    Assert-Exit 'duplicate checksum exits 6' 6 { Invoke-Installer @('-Version','v0.2.0-test') }
+}
+
+function Test-ArchiveTraversal {
+    $case = Setup-Case 'traversal'
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipPath = Join-Path $case 'release\tuitube-windows-x64-bundled.zip'
+    Remove-Item -LiteralPath $zipPath -Force
+    $stream = [IO.File]::Open($zipPath, [IO.FileMode]::CreateNew)
+    try {
+        $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in @('tuitube-windows-x64-bundled/tuitube.exe','tuitube-windows-x64-bundled/tuitube.dll','tuitube-windows-x64-bundled/tuitube.json','tuitube-windows-x64-bundled/mpv.exe','tuitube-windows-x64-bundled/yt-dlp.exe','tuitube-windows-x64-bundled/../escape')) {
+                $entry = $zip.CreateEntry($name)
+                $writer = New-Object IO.StreamWriter($entry.Open())
+                try { $writer.Write('x') } finally { $writer.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
+    $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $case 'release\SHA256SUMS.txt'), "$hash  tuitube-windows-x64-bundled.zip`n")
+    Assert-Exit 'archive traversal exits 7' 7 { Invoke-Installer @('-Version','v0.1.0-test') }
+}
+
+$script:Root = $env:TUITUBE_TEST_ROOT
+if ([string]::IsNullOrEmpty($script:Root)) {
+    $script:Root = Join-Path ([IO.Path]::GetTempPath()) ('tuitube-ps-test-' + [Guid]::NewGuid().ToString('N'))
+}
+if (-not (Test-Path -LiteralPath $script:Root)) {
+    New-Item -ItemType Directory -Path $script:Root -Force | Out-Null
+}
+
+$onWindows = $false
+try {
+    $onWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::Windows)
+} catch {
+    $onWindows = $true
+}
+if (-not $onWindows -and [string]::IsNullOrEmpty($env:TUITUBE_TEST_ROOT)) {
+    [Console]::Out.WriteLine('SKIP: install.ps1 tests require Windows PowerShell; this host is not Windows.')
+    exit 0
+}
+if (-not $onWindows) {
+    [Console]::Out.WriteLine('SKIP: install.ps1 tests require Windows; this host is not Windows.')
+    exit 0
+}
+
+try {
+    [Console]::Out.WriteLine('TAP version 13')
+    Test-Help
+    Test-DryRunNoWrite
+    Test-HappyPath
+    Test-ChecksumMismatch
+    Test-MissingArchive
+    Test-SmokeRollback
+    Test-UninstallPreservesData
+    Test-ManifestSpecialPaths
+    Test-UninstallDryRunNoWrite
+    Test-CorruptManifestRefusesUninstall
+    Test-NoYtdlpSlim
+    Test-UninstallUnmanagedPreserved
+    Test-ManifestMissingRefusesUninstall
+    Test-ReinstallPreservesYtdlpOwnership
+    Test-PostSwapSmokeRollback
+    Test-DryRunSlimWithoutMpv
+    Test-UninstallPreservesUnrelatedPathEntry
+    Test-PluginInstall
+    Test-PluginConflict
+    Test-DuplicateChecksum
+    Test-ArchiveTraversal
+    [Console]::Out.WriteLine('')
+    [Console]::Out.WriteLine("$($script:Pass) passed, $($script:Fail) failed")
+    if ($script:Fail -ne 0) { exit 1 }
+    exit 0
+} finally {
+    if (Test-Path -LiteralPath $script:Root) {
+        Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

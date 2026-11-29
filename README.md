@@ -14,6 +14,7 @@ No Electron, no GTK, no Qt — just Cairo/PangoCairo, `libcurl`, `yyjson`, `libj
     - *Windows:* Native Win32 `HWND` (`-mwindows`) with Per-Monitor-DPI-v2 scaling, dark titlebar, top-down BGRA `DIBSection` Cairo rendering, IMM32 IME, Win32 clipboard, and zero Fontconfig/xkbcommon bloat.
   - **`mpv` C Plugin (`./tuitube.so` on Linux, `tuitube.dll` on Windows):** Single-file OSD overlay (`overlay-add`) playing videos directly in the host `mpv` instance (respects your `mpv.conf` by default, zero `libmpv` build/runtime dependency, flushes decoded thumbnail/framebuffer RAM when hidden).
 - **YouTube Search & Browsing:** InnerTube v1 (`search`, `browse`, `next`, `navigation/resolve_url`) with sort/type/live filters, Channel **Videos** / **Live** tabs, pagination (`Next Page` + optional `infinite_scroll`), direct URL / `@handle` resolution (including `/streams` and `/live`), and `yt-dlp --flat-playlist` fallback.
+- **Freshness:** Video rows show YouTube's localized relative publish age (e.g. "20 minutes ago", "3 days ago") without extra requests; enable `show_extra_metadata` for view counts and the full metadata line.
 - **Subscriptions, Feed & History:** Channel/playlist favorites (`favlist.json`), chronological Subscription Feed via Atom RSS (or InnerTube), and watch history (`history.json`) with watched-video dimming.
 - **Background Downloads & Filtering:** Non-blocking `yt-dlp` video downloads (`Ctrl+S` or detail/context menu) and `"hide_members_only"` filtering (pair with `"feed_use_rss": false` to filter Subscription Feed items as well).
 - **Fast Thumbnail Pipeline:** 4-thread priority `libcurl` worker pool, `libjpeg`/`libpng` decoding, disk cache (`~/.cache/tuitube/thumbs`), and LRU Cairo surface cache.
@@ -55,9 +56,73 @@ pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
 
 ---
 
+## Install (one line)
+
+Linux/WSL (x86_64) — installs to `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube` and adds a `tuitube` symlink in `${XDG_BIN_HOME:-$HOME/.local/bin}`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+```
+
+Windows 10/11 (x86_64) — installs the bundled archive to `%LOCALAPPDATA%\TuiTube`, creates a `tuitube.cmd` shim in `%LOCALAPPDATA%\TuiTube\bin`, and adds that directory to your **user** PATH:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+```
+
+The scripts above are fetched from the `main` branch, so the installed version is the latest release they resolve, not necessarily the script revision in the archive. The installer verifies the release archive against `SHA256SUMS.txt` before extracting or running it. If you prefer not to pipe a remote script, download `install.sh` or `install.ps1` first, inspect it, and run it locally:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+less install.sh
+sh install.sh
+```
+
+**Dependencies:**
+
+- **`mpv`:** required on Linux before installation. If missing, the installer prints distro-specific commands and exits; it only invokes a package manager when you explicitly pass `--install-mpv --yes` (or `-InstallMpv -Yes` on Windows). Windows defaults to the bundled archive, which includes `mpv.exe`, and does not require `mpv` on PATH.
+- **`yt-dlp`:** Linux installs the official standalone `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent, after checksum verification. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. Pass `--no-ytdlp` / `-NoYtdlp` to skip it; on Windows that selects the slim archive and requires `mpv` on PATH.
+- **`ffmpeg`:** optional; recommended for merging high-resolution downloads. The installer warns when it is absent and never installs it automatically.
+
+**Update, pin, or customize:**
+
+```bash
+# Re-run the same command to update; a same-version re-run repairs the shim
+sh install.sh
+
+# Pin a release tag
+sh install.sh --version v0.1.0-beta.11
+
+# Custom app/shim directories (absolute paths)
+sh install.sh --install-dir "$HOME/apps/tuitube" --bin-dir "$HOME/bin"
+
+# Opt into the mpv plugin
+sh install.sh --install-plugin
+
+# Remove installer-managed files; user config/state and downloads are preserved
+sh install.sh --uninstall
+```
+
+```powershell
+# Re-run the same one-liner to update, or use a local copy with flags:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.0-beta.11
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallPlugin
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
+```
+
+Uninstall preserves `~/.config/tuitube` (`%APPDATA%\tuitube` on Windows), thumbnail caches, downloads, and any files not recorded as installer-managed. If the app directory contains unmanaged files, it is moved to a `.preserved.<timestamp>` directory instead of being deleted.
+
+> **Trust note:** Piping a remote script is a trust decision. The scripts verify release checksums, but you should inspect them first if that trust model does not fit your environment.
+
+Installer progress lines use `[check]`, `[download]`, `[verify]`, `[install]`, `[rollback]`, `[warn]`, and `[error]` prefixes. On a terminal, those prefixes are colorized; when output is redirected, in CI, or when `NO_COLOR` is set, they stay plain text. Override detection with `TUITUBE_INSTALLER_COLOR=auto|always|never`.
+
+For the full operational guide, safety boundaries, plugin/uninstall behavior, and troubleshooting, see **[docs/INSTALLER.md](docs/INSTALLER.md)**.
+
+---
+
 ## Download & Prebuilt Releases
 
-Prebuilt release archives (`tuitube-windows-x64-bundled.zip` with `mpv.exe` & `yt-dlp.exe` ready to run, slim `tuitube-windows-x64.zip` with MSYS2 UCRT64 runtime DLLs only, `tuitube-linux-x64.tar.gz`, and `SHA256SUMS.txt`) are available on the [GitHub Releases](https://github.com/NvnStar/TuiTube/releases) page (served directly over CDN without requiring a GitHub login). All archives ship with a ready-to-edit `tuitube.json` and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) beside the binaries.
+Prebuilt release archives (`tuitube-windows-x64-bundled.zip` with `mpv.exe` & `yt-dlp.exe` ready to run, slim `tuitube-windows-x64.zip` with MSYS2 UCRT64 runtime DLLs only, `tuitube-linux-x64.tar.gz`, and `SHA256SUMS.txt`) are available on the [GitHub Releases](https://github.com/TuiVibe/TuiTube/releases) page (served directly over CDN without requiring a GitHub login). All archives ship with a ready-to-edit `tuitube.json` and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) beside the binaries.
 
 > [!WARNING]
 > **Runtime Dependencies (`mpv` and `yt-dlp`)**  
@@ -88,7 +153,7 @@ make test      # Run offline unit tests + plugin symbol/linkage checks
 make lint      # Strict -Wall -Wextra -Wpedantic -Werror syntax check
 ```
 
-Prebuilt binaries (`tuitube-windows-x64.zip` with MSYS2 UCRT64 runtime DLLs, `tuitube-linux-x64.tar.gz`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/NvnStar/TuiTube/releases) page (served via direct CDN downloads without requiring a GitHub login).
+Prebuilt binaries (`tuitube-windows-x64.zip` with MSYS2 UCRT64 runtime DLLs, `tuitube-linux-x64.tar.gz`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/TuiVibe/TuiTube/releases) page (served via direct CDN downloads without requiring a GitHub login).
 
 ---
 

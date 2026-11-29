@@ -1,0 +1,201 @@
+# TuiTube Installer Guide
+
+This document is the operational guide and implementation summary for `install.sh`
+(Linux/WSL) and `install.ps1` (Windows). The one-line commands are in the README;
+this page explains behavior, safety boundaries, and verification.
+
+## Quick Start
+
+Linux/WSL x86_64:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+```
+
+Windows 10/11 x86_64:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+```
+
+Both scripts are fetched from `main`, resolve the newest eligible release, verify the
+archive against `SHA256SUMS.txt`, stage beside the destination, smoke-test, and only
+then swap the app into place.
+
+Prefer inspecting first:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+less install.sh
+sh install.sh
+```
+
+## Default Locations
+
+| Platform | App directory | Command shim |
+| :--- | :--- | :--- |
+| Linux/WSL | `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube` | `${XDG_BIN_HOME:-$HOME/.local/bin}/tuitube` symlink |
+| Windows | `%LOCALAPPDATA%\TuiTube` | `%LOCALAPPDATA%\TuiTube\bin\tuitube.cmd` plus user PATH entry |
+
+The installer never edits shell rc files. On Linux it prints the exact `export PATH=...`
+line when the shim directory is not already on PATH. On Windows it edits only the user
+PATH, never the machine PATH, and broadcasts `WM_SETTINGCHANGE`; open a new shell afterward.
+
+## Options
+
+| Linux | Windows | Behavior |
+| :--- | :--- | :--- |
+| `--version <tag>` | `-Version <tag>` | Pin a release tag. |
+| `--install-dir <dir>` | `-InstallDir <dir>` | Absolute app directory override. |
+| `--bin-dir <dir>` | `-BinDir <dir>` | Absolute shim directory override. |
+| `--with-ytdlp` | `-WithYtdlp` | Compatibility no-op; yt-dlp is installed when absent. |
+| `--no-ytdlp` | `-NoYtdlp` | Skip yt-dlp. Windows selects the slim archive and requires mpv on PATH. |
+| `--install-mpv` | `-InstallMpv` | Opt into package-manager mpv installation; Linux also requires `--yes`. |
+| `--install-plugin` | `-InstallPlugin` | Copy the plugin into the user's mpv scripts directory. |
+| `--uninstall` | `-Uninstall` | Remove installer-managed app/shim/PATH state. |
+| `--dry-run` | `-DryRun` | Print planned actions without downloading archives or mutating files. |
+| `--yes` | `-Yes` | Confirm non-interactive package-manager installation. |
+| `--force` | `-Force` | Replace a non-managed install or conflicting plugin file after backup. |
+| `--help` | `-Help` | Print usage and exit 0. |
+
+## Dependencies
+
+- `mpv`: required on Linux before install. If missing, the installer prints distro
+  commands and exits. `--install-mpv --yes` opts into package-manager installation.
+  Windows defaults to the bundled archive, which supplies `mpv.exe`; no PATH mpv is required.
+- `yt-dlp`: Linux downloads the official `yt-dlp_linux` into the TuiTube config directory
+  when no usable copy exists, after checksum verification. Windows uses the bundled
+  `yt-dlp.exe` beside `tuitube.exe`. A `yt-dlp` on PATH is never replaced.
+- `ffmpeg`: optional, never installed automatically. The installer warns when absent.
+
+The installer does not update an existing managed `yt-dlp` on reinstall. Use the
+underlying tool's updater (`yt-dlp -U` / package manager), or remove the managed copy and
+re-run the installer when no PATH copy shadows it.
+
+## Transaction and Safety
+
+1. Detect platform, architecture, tools, destination writability, PATH conflicts, and
+   `mpv` policy before mutation.
+2. Download the checksum file and archive into an installer-owned temp directory.
+3. Verify the archive checksum before extraction or execution.
+4. Extract into a staging directory beside the app directory; reject absolute paths,
+   `..` traversal, duplicate entries, symlinks, and unexpected top-level names.
+5. Run `--help` smoke tests in staging and after the swap.
+6. Move an existing install to a sibling backup, rename the staged tree into place,
+   then create/repair the shim and PATH entry.
+7. Write `.tuitube-install.json` only after the app swap, shim, and smoke checks succeed.
+8. On failure, restore the previous app, shim, PATH value, and managed yt-dlp/plugin
+   state. Print the backup path if automatic recovery is incomplete.
+
+The installer never deletes user config/state:
+
+- `~/.config/tuitube` / `%APPDATA%\tuitube`
+- favorites, history, downloads, thumbnail cache
+- unmanaged files inside the app directory (moved to `*.preserved.<timestamp>` on uninstall)
+
+## Plugin Installation
+
+The plugin is opt-in only.
+
+- Linux target: `${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts/tuitube.so`
+- Windows target: `%APPDATA%\mpv\scripts\tuitube.dll` plus archive runtime DLLs
+
+Existing unmanaged plugin files are not overwritten unless `--force` / `-Force` is used;
+the previous file is backed up first. Uninstall removes plugin files only when the manifest
+records them as managed. A hand-installed plugin predating the manifest is left alone.
+
+There is no plugin-only uninstall flag. Either run full `--uninstall` (managed plugin
+only) or remove the plugin file manually.
+
+## Updates and Pinning
+
+Re-run the same install command to update. The installer resolves the newest release by
+default; `--version` pins one. A same-version re-run repairs the shim and preserves
+manifest ownership without creating a second backup.
+
+The hard-coded fallback tag (`v0.1.0-beta.11`) is used only when both the releases API and
+Atom feed fail. Maintainers should update it at release time. Normal resolution does not
+depend on it.
+
+## Uninstall
+
+```bash
+./install.sh --uninstall
+./install.sh --uninstall --dry-run
+```
+
+```powershell
+.\install.ps1 -Uninstall
+.\install.ps1 -Uninstall -DryRun
+```
+
+Uninstall uses the manifest, not filename guessing. It refuses destructive deletion when
+the manifest is missing or corrupt, and preserves unrelated PATH/shim state.
+
+## Output and Color
+
+Progress lines use stage prefixes:
+
+```text
+[check] [download] [verify] [install] [rollback] [warn] [error]
+```
+
+On interactive terminals the prefixes are colored. Color is disabled when output is
+redirected, `TERM=dumb`, or `NO_COLOR` is set. Override with:
+
+```bash
+TUITUBE_INSTALLER_COLOR=auto|always|never
+```
+
+The same variable works in PowerShell. An invalid value exits 2.
+
+## Verification
+
+Linux:
+
+```bash
+sh -n install.sh
+sh tests/install/test_install.sh
+make lint && make test
+git diff --check
+```
+
+Windows:
+
+```powershell
+powershell -NoProfile -Command "[void][scriptblock]::Create((Get-Content -Raw .\install.ps1)); [void][scriptblock]::Create((Get-Content -Raw .\tests\install\test_install.ps1))"
+powershell -NoProfile -File .\tests\install\test_install.ps1
+pwsh -NoProfile -File .\tests\install\test_install.ps1
+.\install.ps1 -Help
+```
+
+The harnesses generate archives, checksums, and fake tools under `TUITUBE_TEST_ROOT` and
+use `file://` release bases. No network or real user directory is touched. On non-Windows,
+the PowerShell harness prints an explicit skip and exits 0.
+
+Coverage includes happy path, idempotent reinstall, upgrades, checksum mismatch, missing
+archive, corrupt/unsafe archives, missing mpv, `--no-ytdlp`, yt-dlp checksum failure,
+PATH conflicts, post-swap rollback, unrelated-shim preservation, plugin install/conflict,
+manifest special characters, and uninstall preservation.
+
+## Troubleshooting
+
+- `[error] Missing mpv`: install mpv with the printed distro command, then re-run.
+- `[error] ... checksum mismatch`: delete the partial download and re-run; do not bypass.
+- `[error] ... non-managed install directory`: move it aside, or use `--force` after review.
+- `[error] ... plugin target already exists`: inspect the file, then use `--force` to back it up.
+- `[error] ... manifest is missing/corrupt`: uninstall refuses; remove only paths you recognize.
+- Windows PATH changes affect new shells only.
+- Windows unsigned binaries may be blocked by SmartScreen or Smart App Control; the
+  installer cannot bypass that.
+
+## Design Notes and Scope
+
+- POSIX installer uses `sh`/`bash`, `curl` or `wget`, `tar`, and `sha256sum` or `shasum`.
+  `jq` is optional; the mandatory `awk` fallback parses the releases list.
+- Release resolution tries the releases API, then the Atom feed, then the fallback tag.
+- Linux installs yt-dlp to the TuiTube config directory so standalone and plugin modes
+  both discover it.
+- Windows defaults to the bundled archive so mpv and yt-dlp arrive together.
+- Out of scope: macOS/BSD/ARM/32-bit, package-manager distribution, GUI installer,
+  auto-update daemon, launcher `.desktop`/Start Menu entries, and `--update-deps`.

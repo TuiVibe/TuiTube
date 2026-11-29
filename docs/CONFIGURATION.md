@@ -40,6 +40,8 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 
 TuiTube does not bundle `mpv` or `yt-dlp`. Both standalone and `mpv` plugin targets share a unified `yt-dlp` resolver across startup checks, video playback (`--script-opts-append=ytdl_hook-ytdl_path=...` for standalone `mpv` and file-local `script-opts-append` for the `mpv` plugin), `Ctrl+S` background downloads, and `yt-dlp` search fallback.
 
+> **Installer note:** `install.sh` (Linux/WSL) and `install.ps1` (Windows) set up these runtime binaries for you. Linux downloads the official `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. See the README's “Install (one line)” section for flags, update, and uninstall behavior.
+
 ### Placement Matrix
 
 | Target | System `PATH` / Package Manager | App / Host Directory | TuiTube Config Directory | Explicit `"ytdlp_path"` in `tuitube.json` |
@@ -117,7 +119,7 @@ All 28 configuration keys are optional; omitted keys keep their built-in default
 | `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `mascot` | `string` | `""` | Path to PNG/JPEG image | Optional mascot artwork displayed on the empty detail view. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `single_click_select` | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
-| `show_extra_metadata` | `boolean` | `false` | `true` / `false` | Show additional metadata (view counts, publish dates) in list rows. |
+| `show_extra_metadata` | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
 | `infinite_scroll` | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
 | `save_history` | `boolean` | `true` | `true` / `false` | Persist watched videos to `history.json`. |
 | `dim_watched_videos` | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |

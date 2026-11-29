@@ -1,0 +1,605 @@
+#!/bin/sh
+#
+# Hermetic tests for install.sh. Everything is generated under TUITUBE_TEST_ROOT;
+# no network, real home directory, or release binary is used.
+#
+set -u
+
+TEST_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$TEST_DIR/../.." && pwd)
+INSTALLER=$REPO_ROOT/install.sh
+
+if [ -n "${TUITUBE_TEST_ROOT:-}" ]; then
+    ROOT=$TUITUBE_TEST_ROOT
+else
+    ROOT=$(mktemp -d "${TMPDIR:-/tmp}/tuitube-install-test.XXXXXX")
+fi
+mkdir -p "$ROOT"
+ROOT=$(CDPATH= cd -- "$ROOT" && pwd)
+export TUITUBE_TEST_ROOT=$ROOT
+rm -rf "$ROOT"
+mkdir -p "$ROOT"
+
+PASS=0
+FAIL=0
+CASE=
+
+say() {
+    printf '%s\n' "$*"
+}
+
+ok() {
+    PASS=$((PASS + 1))
+    printf 'ok %d - %s\n' "$PASS" "$1"
+}
+
+not_ok() {
+    FAIL=$((FAIL + 1))
+    printf 'not ok %d - %s\n' "$((PASS + FAIL))" "$1" >&2
+}
+
+check() {
+    _ck_label=$1
+    shift
+    if "$@"; then
+        ok "$_ck_label"
+    else
+        not_ok "$_ck_label"
+        return 1
+    fi
+}
+
+check_eq() {
+    _ce_label=$1
+    _ce_expected=$2
+    _ce_actual=$3
+    if [ "$_ce_expected" = "$_ce_actual" ]; then
+        ok "$_ce_label"
+    else
+        not_ok "$_ce_label (expected [$_ce_expected], got [$_ce_actual])"
+        return 1
+    fi
+}
+
+check_fails() {
+    _cf_label=$1
+    _cf_expected=$2
+    shift 2
+    set +e
+    "$@" >"$CASE/out" 2>"$CASE/err"
+    _cf_rc=$?
+    set -e
+    if [ "$_cf_rc" -eq "$_cf_expected" ]; then
+        ok "$_cf_label"
+    else
+        not_ok "$_cf_label (expected exit $_cf_expected, got $_cf_rc)"
+        sed -n '1,80p' "$CASE/out" >&2
+        sed -n '1,80p' "$CASE/err" >&2
+        return 1
+    fi
+}
+
+check_ok() {
+    _co_label=$1
+    shift
+    check_fails "$_co_label" 0 "$@"
+}
+
+write_executable() {
+    _we_path=$1
+    _we_body=$2
+    mkdir -p "$(dirname "$_we_path")"
+    printf '%s\n' "$_we_body" > "$_we_path"
+    chmod 0755 "$_we_path"
+}
+
+make_release() {
+    _mr_version=$1
+    _mr_dir=$2
+    _mr_src=$CASE/src-$_mr_version
+    mkdir -p "$_mr_src/tuitube-linux-x64/docs" "$_mr_src/tuitube-linux-x64/examples"
+    write_executable "$_mr_src/tuitube-linux-x64/tuitube" '#!/bin/sh
+case "${1:-}" in
+    --help) printf "TuiTube fixture '"$_mr_version"'\n"; exit 0 ;;
+esac
+exit 0'
+    printf 'plugin-%s\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.so"
+    printf '{"fixture":"%s"}\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.json"
+    printf '# fixture docs\n' > "$_mr_src/tuitube-linux-x64/docs/CONFIGURATION.md"
+    printf '{}\n' > "$_mr_src/tuitube-linux-x64/examples/tuitube.json"
+    mkdir -p "$_mr_dir"
+    ( cd "$_mr_src" && tar -czf "$_mr_dir/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
+    ( cd "$_mr_dir" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+}
+
+setup_case() {
+    CASE=$ROOT/case-$1
+    rm -rf "$CASE"
+    mkdir -p "$CASE/root" "$CASE/bin" "$CASE/release" "$CASE/release-ytdlp" "$CASE/fakebin"
+    TUITUBE_TEST_ROOT=$CASE/root
+    export TUITUBE_TEST_ROOT
+    TUITUBE_RELEASE_BASE_URL=file://$CASE/release
+    TUITUBE_YTDLP_BASE_URL=file://$CASE/release-ytdlp
+    TUITUBE_YTDLP_SUMS_URL=file://$CASE/release-ytdlp/SHA2-256SUMS
+    TUITUBE_RELEASES_API_URL=file://$CASE/releases.json
+    TUITUBE_RELEASES_ATOM_URL=file://$CASE/releases.atom
+    export TUITUBE_RELEASE_BASE_URL TUITUBE_YTDLP_BASE_URL TUITUBE_YTDLP_SUMS_URL
+    export TUITUBE_RELEASES_API_URL TUITUBE_RELEASES_ATOM_URL
+    make_release v0.1.0-test "$CASE/release"
+    write_executable "$CASE/fakebin/mpv" '#!/bin/sh
+exit 0'
+    write_executable "$CASE/release-ytdlp/yt-dlp_linux" '#!/bin/sh
+[ "${1:-}" = "--version" ] && printf "2026.01.01\n"
+exit 0'
+    ( cd "$CASE/release-ytdlp" && sha256sum yt-dlp_linux > SHA2-256SUMS )
+    cat > "$CASE/releases.json" <<'JSON'
+[
+  {
+    "tag_name": "v0.0.9-old",
+    "published_at": "2025-01-01T00:00:00Z",
+    "draft": false,
+    "assets": [
+      {"name": "tuitube-linux-x64.tar.gz", "url": "ignored"},
+      {"name": "SHA256SUMS.txt", "url": "ignored"}
+    ]
+  },
+  {
+    "tag_name": "v0.1.0-test",
+    "published_at": "2026-01-02T00:00:00Z",
+    "draft": false,
+    "assets": [
+      {"name": "tuitube-linux-x64.tar.gz", "url": "ignored"},
+      {"name": "SHA256SUMS.txt", "url": "ignored"}
+    ]
+  },
+  {
+    "tag_name": "v9.9.9-draft",
+    "published_at": "2027-01-01T00:00:00Z",
+    "draft": true,
+    "assets": [
+      {"name": "tuitube-linux-x64.tar.gz", "url": "ignored"},
+      {"name": "SHA256SUMS.txt", "url": "ignored"}
+    ]
+  },
+  {
+    "tag_name": "v9.9.9-slim-only",
+    "published_at": "2028-01-01T00:00:00Z",
+    "draft": false,
+    "assets": [
+      {"name": "tuitube-windows-x64-bundled.zip", "url": "ignored"}
+    ]
+  }
+]
+JSON
+    cat > "$CASE/releases.atom" <<'ATOM'
+<?xml version="1.0" encoding="UTF-8"?>
+<feed>
+  <entry><link rel="alternate" href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.0-test"/></entry>
+</feed>
+ATOM
+}
+
+make_tool_bin() {
+    _mt_dir=$1
+    if [ -d "$_mt_dir" ]; then return 0; fi
+    mkdir -p "$_mt_dir"
+    for _mt_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort date chmod tr cat sleep id printf env; do
+        _mt_full=$(command -v "$_mt_tool" 2>/dev/null || true)
+        [ -n "$_mt_full" ] && ln -sf "$_mt_full" "$_mt_dir/$_mt_tool"
+    done
+}
+
+run_installer() {
+    make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home sh "$INSTALLER" "$@"
+}
+
+run_installer_no_mpv() {
+    _ri_path=$CASE/no-mpv-bin
+    mkdir -p "$_ri_path"
+    ln -sf "$(command -v yt-dlp)" "$_ri_path/yt-dlp"
+    for _ri_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort date chmod tr cat sleep id printf env; do
+        _ri_full=$(command -v "$_ri_tool" 2>/dev/null || true)
+        [ -n "$_ri_full" ] && ln -sf "$_ri_full" "$_ri_path/$_ri_tool"
+    done
+    PATH=$_ri_path HOME=$CASE/home sh "$INSTALLER" "$@"
+}
+
+test_help() {
+    setup_case help
+    check_ok "help exits zero" run_installer --help
+    grep -q '^Usage:' "$CASE/out" || { not_ok "help prints usage"; return 1; }
+    ok "help prints usage"
+}
+
+test_unsupported_arch() {
+    setup_case unsupported-arch
+    write_executable "$CASE/fakebin/uname" '#!/bin/sh
+case "${1:-}" in
+    -s) printf "Linux\n" ;;
+    -m) printf "aarch64\n" ;;
+    *) printf "Linux\n" ;;
+esac'
+    check_fails "unsupported architecture exits 3" 3 run_installer --version v0.1.0-test
+    [ ! -e "$CASE/root/data" ] || { not_ok "unsupported architecture creates no data dir"; return 1; }
+    ok "unsupported architecture creates no data dir"
+}
+
+test_color_modes() {
+    setup_case color
+    check_ok "color help exits zero" env TUITUBE_INSTALLER_COLOR=always sh "$INSTALLER" --help
+    check_fails "invalid color mode exits 2" 2 env TUITUBE_INSTALLER_COLOR=bogus sh "$INSTALLER" --help
+    env TUITUBE_INSTALLER_COLOR=always TUITUBE_TEST_ROOT="$CASE/root" sh "$INSTALLER" --install-mpv > "$CASE/color-always.out" 2> "$CASE/color-always.err" || true
+    if LC_ALL=C grep -q "$(printf '\033\[31m')" "$CASE/color-always.err"; then
+        ok "always mode emits ANSI color"
+    else
+        not_ok "always mode emits ANSI color"
+    fi
+    env TUITUBE_TEST_ROOT="$CASE/root" sh "$INSTALLER" --install-mpv > "$CASE/color-auto.out" 2> "$CASE/color-auto.err" || true
+    if LC_ALL=C grep -q "$(printf '\033\[')" "$CASE/color-auto.err"; then
+        not_ok "auto mode stays plain when redirected"
+    else
+        ok "auto mode stays plain when redirected"
+    fi
+}
+
+test_dry_run_no_write() {
+    setup_case dry-run
+    mkdir -p "$CASE/root/home"
+    printf 'seed\n' > "$CASE/root/home/keep"
+    before=$(find "$CASE/root" -mindepth 1 -print | sort)
+    check_ok "dry run exits zero" run_installer --version v0.1.0-test --dry-run
+    after=$(find "$CASE/root" -mindepth 1 -print | sort)
+    check_eq "dry run leaves test root unchanged" "$before" "$after"
+}
+
+test_happy_path_and_idempotency() {
+    setup_case happy
+    check_ok "happy path install exits zero" run_installer --version v0.1.0-test
+    check "app binary installed" test -x "$CASE/root/data/tuitube/tuitube"
+    check "plugin shipped" test -f "$CASE/root/data/tuitube/tuitube.so"
+    check "manifest written" test -f "$CASE/root/data/tuitube/.tuitube-install.json"
+    check "PATH shim created" test -L "$CASE/root/bin/tuitube"
+    check_eq "PATH shim target" "$CASE/root/data/tuitube/tuitube" "$(readlink "$CASE/root/bin/tuitube")"
+    check "managed yt-dlp installed" test -x "$CASE/root/config/tuitube/yt-dlp"
+    shim_before=$(readlink "$CASE/root/bin/tuitube")
+    check_ok "second identical install exits zero" run_installer --version v0.1.0-test
+    check_eq "second install keeps one shim target" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
+    backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
+    check_eq "no nested backups after idempotent reinstall" 0 "$backups"
+}
+
+test_upgrade_preserves_user_files() {
+    setup_case upgrade
+    check_ok "initial install for upgrade" run_installer --version v0.1.0-test
+    printf '{"user":true}\n' > "$CASE/root/data/tuitube/tuitube.json"
+    printf 'fav\n' > "$CASE/root/config/tuitube/favlist.json"
+    printf 'hist\n' > "$CASE/root/config/tuitube/history.json"
+    make_release v0.2.0-test "$CASE/release"
+    check_ok "upgrade exits zero" run_installer --version v0.2.0-test
+    check_eq "upgrade preserves install-dir tuitube.json" '{"user":true}' "$(cat "$CASE/root/data/tuitube/tuitube.json")"
+    check_eq "upgrade preserves favlist.json" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
+    check_eq "upgrade preserves history.json" hist "$(cat "$CASE/root/config/tuitube/history.json")"
+    grep -q '0.2.0-test' "$CASE/root/data/tuitube/.tuitube-install.json" || { not_ok "upgrade manifest version"; return 1; }
+    ok "upgrade manifest version"
+}
+
+test_checksum_mismatch() {
+    setup_case checksum
+    check_ok "seed install for checksum test" run_installer --version v0.1.0-test
+    sha_before=$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')
+    make_release v0.2.0-test "$CASE/release"
+    printf '0000000000000000000000000000000000000000000000000000000000000000  tuitube-linux-x64.tar.gz\n' > "$CASE/release/SHA256SUMS.txt"
+    check_fails "checksum mismatch exits 6" 6 run_installer --version v0.2.0-test
+    check_eq "checksum mismatch preserves app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+}
+
+test_missing_archive() {
+    setup_case missing-archive
+    check_ok "seed install for 404 test" run_installer --version v0.1.0-test
+    sha_before=$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')
+    make_release v0.2.0-test "$CASE/release"
+    rm -f "$CASE/release/tuitube-linux-x64.tar.gz"
+    check_fails "missing archive exits 5" 5 run_installer --version v0.2.0-test
+    check_eq "missing archive preserves app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+}
+
+test_corrupt_archive() {
+    setup_case corrupt-archive
+    check_ok "seed install for corrupt test" run_installer --version v0.1.0-test
+    sha_before=$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')
+    make_release v0.2.0-test "$CASE/release"
+    printf 'not a tarball\n' > "$CASE/release/tuitube-linux-x64.tar.gz"
+    ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+    check_fails "corrupt archive exits 7" 7 run_installer --version v0.2.0-test
+    check_eq "corrupt archive preserves app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+}
+
+test_missing_mpv() {
+    setup_case missing-mpv
+    check_fails "missing mpv exits 4" 4 run_installer_no_mpv --version v0.1.0-test
+    [ ! -e "$CASE/root/data" ] || { not_ok "missing mpv creates no data dir"; return 1; }
+    ok "missing mpv creates no data dir"
+}
+
+test_no_ytdlp() {
+    setup_case no-ytdlp
+    rm -f "$CASE/fakebin/yt-dlp"
+    check_ok "no-ytdlp install exits zero" run_installer --version v0.1.0-test --no-ytdlp
+    check "no-ytdlp does not install yt-dlp" test ! -e "$CASE/root/config/tuitube/yt-dlp"
+}
+
+test_smoke_failure_rolls_back() {
+    setup_case smoke-failure
+    check_ok "seed install for smoke failure" run_installer --version v0.1.0-test
+    sha_before=$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')
+    shim_before=$(readlink "$CASE/root/bin/tuitube")
+    make_release v0.2.0-test "$CASE/release"
+    write_executable "$CASE/fail-smoke" '#!/bin/sh
+exit 42'
+    set +e
+    TUITUBE_TEST_SMOKE_COMMAND=$CASE/fail-smoke run_installer --version v0.2.0-test --force >"$CASE/out" 2>"$CASE/err"
+    rc=$?
+    set -e
+    check_eq "smoke failure exits 8" 8 "$rc"
+    check_eq "smoke failure restores app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+    check_eq "smoke failure preserves shim" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
+    backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
+    check_eq "smoke failure removes backup after rollback" 0 "$backups"
+}
+
+test_uninstall_dry_run_no_write() {
+    setup_case uninstall-dry-run
+    check_ok "install before uninstall dry-run" run_installer --version v0.1.0-test
+    before=$(find "$CASE/root" -mindepth 1 -print | sort)
+    check_ok "uninstall dry-run exits zero" run_installer --uninstall --dry-run
+    after=$(find "$CASE/root" -mindepth 1 -print | sort)
+    check_eq "uninstall dry-run leaves test root unchanged" "$before" "$after"
+}
+
+test_post_swap_smoke_rollback() {
+    setup_case post-swap
+    check_ok "seed install for post-swap rollback" run_installer --version v0.1.0-test
+    sha_before=$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')
+    shim_before=$(readlink "$CASE/root/bin/tuitube")
+    rm -rf "$CASE/src-v0.2.0-test"
+    mkdir -p "$CASE/src-v0.2.0-test/tuitube-linux-x64"
+    cat > "$CASE/src-v0.2.0-test/tuitube-linux-x64/tuitube" <<'BIN'
+#!/bin/sh
+case "$(pwd)" in
+    *.staging.*) exit 0 ;;
+esac
+exit 1
+BIN
+    chmod 0755 "$CASE/src-v0.2.0-test/tuitube-linux-x64/tuitube"
+    printf 'plugin
+' > "$CASE/src-v0.2.0-test/tuitube-linux-x64/tuitube.so"
+    printf '{}
+' > "$CASE/src-v0.2.0-test/tuitube-linux-x64/tuitube.json"
+    ( cd "$CASE/src-v0.2.0-test" && tar -czf "$CASE/release/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
+    ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+    check_fails "post-swap smoke failure exits 8" 8 run_installer --version v0.2.0-test
+    check_eq "post-swap smoke failure restores app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+    check_eq "post-swap smoke failure preserves shim" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
+    check_eq "post-swap smoke failure restores manifest version" v0.1.0-test "$(jq -r .version "$CASE/root/data/tuitube/.tuitube-install.json")"
+    backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
+    check_eq "post-swap rollback removes backup" 0 "$backups"
+}
+
+test_same_version_preserves_ownership() {
+    setup_case same-version
+    check_ok "install before same-version repair" run_installer --version v0.1.0-test
+    check_eq "initial yt-dlp is managed" true "$(jq -r .ytdlp_managed "$CASE/root/data/tuitube/.tuitube-install.json")"
+    check_ok "same-version repair exits zero" run_installer --version v0.1.0-test
+    check_eq "same-version repair preserves yt-dlp ownership" true "$(jq -r .ytdlp_managed "$CASE/root/data/tuitube/.tuitube-install.json")"
+    check_eq "same-version repair preserves yt-dlp path" "$CASE/root/config/tuitube/yt-dlp" "$(jq -r .ytdlp_path "$CASE/root/data/tuitube/.tuitube-install.json")"
+}
+
+test_uninstall_preserves_unrelated_shim() {
+    setup_case unrelated-shim
+    check_ok "install before unrelated-shim test" run_installer --version v0.1.0-test
+    rm -f "$CASE/root/bin/tuitube"
+    ln -s /bin/true "$CASE/root/bin/tuitube"
+    check_ok "uninstall with unrelated shim exits zero" run_installer --uninstall
+    check "uninstall preserves unrelated shim" test -L "$CASE/root/bin/tuitube"
+    check_eq "unrelated shim target unchanged" /bin/true "$(readlink "$CASE/root/bin/tuitube")"
+}
+
+test_uninstall_preserves_user_data() {
+    setup_case uninstall
+    check_ok "install before uninstall" run_installer --version v0.1.0-test
+    printf '{"user":true}\n' > "$CASE/root/config/tuitube/tuitube.json"
+    printf 'fav\n' > "$CASE/root/config/tuitube/favlist.json"
+    printf 'hist\n' > "$CASE/root/config/tuitube/history.json"
+    printf 'media\n' > "$CASE/root/config/tuitube/downloads.txt"
+    check_ok "uninstall exits zero" run_installer --uninstall
+    check "app directory removed" test ! -e "$CASE/root/data/tuitube"
+    check "PATH shim removed" test ! -L "$CASE/root/bin/tuitube"
+    check_eq "uninstall preserves config" '{"user":true}' "$(cat "$CASE/root/config/tuitube/tuitube.json")"
+    check_eq "uninstall preserves favorites" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
+    check_eq "uninstall preserves history" hist "$(cat "$CASE/root/config/tuitube/history.json")"
+    check "uninstall removes managed yt-dlp" test ! -e "$CASE/root/config/tuitube/yt-dlp"
+}
+
+test_uninstall_unmanaged_files_preserved() {
+    setup_case uninstall-unmanaged
+    check_ok "install before unmanaged preservation" run_installer --version v0.1.0-test
+    printf 'user file\n' > "$CASE/root/data/tuitube/notes.txt"
+    check_ok "uninstall with unmanaged file exits zero" run_installer --uninstall
+    preserved=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.preserved.*' -print | head -n 1)
+    check "unmanaged install moved to preserved directory" test -n "$preserved"
+    check_eq "unmanaged file survives uninstall" 'user file' "$(cat "$preserved/notes.txt")"
+}
+
+test_plugin_install_and_uninstall() {
+    setup_case plugin
+    check_ok "plugin install exits zero" run_installer --version v0.1.0-test --install-plugin
+    check "plugin copied to mpv scripts" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
+    check_ok "plugin uninstall exits zero" run_installer --uninstall
+    check "managed plugin removed" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+}
+
+test_manifest_special_paths() {
+    setup_case special-paths
+    special="$CASE/root/data/with space \"quote\" ü"
+    check_ok "special-character install path exits zero" run_installer --version v0.1.0-test --install-dir "$special"
+    check "manifest exists under special path" test -f "$special/.tuitube-install.json"
+    if command -v jq >/dev/null 2>&1; then
+        check_eq "manifest preserves special install path" "$special" "$(jq -r .install_dir "$special/.tuitube-install.json")"
+    fi
+}
+
+test_checksum_formats() {
+    setup_case checksum-format
+    make_release v0.1.0-test "$CASE/release"
+    hash=$(sha256sum "$CASE/release/tuitube-linux-x64.tar.gz" | awk '{print $1}')
+    printf '%s *tuitube-linux-x64.tar.gz\r\n' "$hash" > "$CASE/release/SHA256SUMS.txt"
+    check_ok "one-space asterisk CRLF checksum accepted" run_installer --version v0.1.0-test
+}
+
+test_duplicate_checksum() {
+    setup_case duplicate-checksum
+    check_ok "seed install for duplicate checksum" run_installer --version v0.1.0-test
+    make_release v0.2.0-test "$CASE/release"
+    hash=$(sha256sum "$CASE/release/tuitube-linux-x64.tar.gz" | awk '{print $1}')
+    printf '%s  tuitube-linux-x64.tar.gz\n%s  tuitube-linux-x64.tar.gz\n' "$hash" "$hash" > "$CASE/release/SHA256SUMS.txt"
+    check_fails "duplicate checksum exits 6" 6 run_installer --version v0.2.0-test
+}
+
+test_archive_traversal() {
+    setup_case traversal
+    mkdir -p "$CASE/evil/tuitube-linux-x64"
+    printf 'bad\n' > "$CASE/evil/tuitube-linux-x64/../escape"
+    ( cd "$CASE/evil/tuitube-linux-x64" && tar -czf "$CASE/release/tuitube-linux-x64.tar.gz" --transform='s|^\.\./escape|../escape|' ../escape )
+    ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+    check_fails "archive traversal exits 7" 7 run_installer --version v0.1.0-test
+}
+
+test_manifest_missing_refuses_uninstall() {
+    setup_case missing-manifest
+    check_ok "install for missing-manifest test" run_installer --version v0.1.0-test
+    rm -f "$CASE/root/data/tuitube/.tuitube-install.json"
+    check_fails "uninstall without manifest exits 9" 9 run_installer --uninstall
+    check "uninstall without manifest preserves app" test -x "$CASE/root/data/tuitube/tuitube"
+}
+
+test_api_resolution_without_jq() {
+    setup_case no-jq
+    make_tool_bin "$CASE/jqless-bin"
+    ln -sf "$CASE/fakebin/mpv" "$CASE/jqless-bin/mpv"
+    PATH=$CASE/jqless-bin HOME=$CASE/home sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err" || {
+        not_ok "API resolution without jq exits zero"
+        sed -n '1,80p' "$CASE/out" >&2
+        sed -n '1,80p' "$CASE/err" >&2
+        return 0
+    }
+    ok "API resolution without jq exits zero"
+    if grep -q 'v0.1.0-test installed' "$CASE/out"; then
+        ok "API resolver picks newest eligible release without jq"
+    else
+        not_ok "API resolver picks newest eligible release without jq"
+    fi
+}
+
+test_atom_fallback() {
+    setup_case atom-fallback
+    rm -f "$CASE/releases.json"
+    if make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_FALLBACK_TAG= sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err"; then
+        ok "Atom fallback exits zero"
+        if grep -q 'v0.1.0-test installed' "$CASE/out"; then
+            ok "Atom fallback selects valid tag"
+        else
+            not_ok "Atom fallback selects valid tag"
+        fi
+    else
+        not_ok "Atom fallback exits zero"
+        sed -n '1,80p' "$CASE/out" >&2
+        sed -n '1,80p' "$CASE/err" >&2
+    fi
+}
+
+test_embedded_fallback() {
+    setup_case embedded-fallback
+    rm -f "$CASE/releases.json" "$CASE/releases.atom"
+    if make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_FALLBACK_TAG=v0.1.0-test sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err"; then
+        ok "embedded fallback exits zero"
+        if grep -q 'v0.1.0-test installed' "$CASE/out"; then
+            ok "embedded fallback selects valid tag"
+        else
+            not_ok "embedded fallback selects valid tag"
+        fi
+    else
+        not_ok "embedded fallback exits zero"
+        sed -n '1,80p' "$CASE/out" >&2
+        sed -n '1,80p' "$CASE/err" >&2
+    fi
+}
+
+test_unsafe_archive_paths() {
+    setup_case unsafe-archive
+    mkdir -p "$CASE/unsafe/tuitube-linux-x64"
+    printf 'exe\n' > "$CASE/unsafe/tuitube-linux-x64/tuitube"
+    printf 'plugin\n' > "$CASE/unsafe/tuitube-linux-x64/tuitube.so"
+    printf '{}\n' > "$CASE/unsafe/tuitube-linux-x64/tuitube.json"
+    printf 'evil\n' > "$CASE/unsafe/evil"
+    ( cd "$CASE/unsafe" && tar -czf "$CASE/release/tuitube-linux-x64.tar.gz" --transform='s|^evil$|tuitube-linux-x64/../../evil|' evil tuitube-linux-x64 )
+    ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+    check_fails "archive path traversal exits 7" 7 run_installer --version v0.1.0-test
+}
+
+test_ytdlp_checksum_mismatch() {
+    setup_case ytdlp-checksum
+    printf '0000000000000000000000000000000000000000000000000000000000000000  yt-dlp_linux\n' > "$CASE/release-ytdlp/SHA2-256SUMS"
+    check_fails "yt-dlp checksum mismatch exits 6" 6 run_installer --version v0.1.0-test
+    check "yt-dlp checksum failure installs no app" test ! -e "$CASE/root/data/tuitube"
+}
+
+test_path_conflict() {
+    setup_case path-conflict
+    write_executable "$CASE/fakebin/tuitube" '#!/bin/sh
+exit 0'
+    check_fails "unrelated PATH tuitube conflict exits 4" 4 run_installer --version v0.1.0-test
+    check "PATH conflict creates no install dir" test ! -e "$CASE/root/data/tuitube"
+}
+
+cleanup_root() {
+    rm -rf "$ROOT"
+}
+
+trap cleanup_root EXIT
+say "TAP version 13"
+test_help
+test_unsupported_arch
+test_color_modes
+test_dry_run_no_write
+test_happy_path_and_idempotency
+test_upgrade_preserves_user_files
+test_checksum_mismatch
+test_missing_archive
+test_corrupt_archive
+test_missing_mpv
+test_no_ytdlp
+test_smoke_failure_rolls_back
+test_uninstall_dry_run_no_write
+test_post_swap_smoke_rollback
+test_same_version_preserves_ownership
+test_uninstall_preserves_unrelated_shim
+test_uninstall_preserves_user_data
+test_uninstall_unmanaged_files_preserved
+test_plugin_install_and_uninstall
+test_manifest_special_paths
+test_checksum_formats
+test_duplicate_checksum
+test_archive_traversal
+test_manifest_missing_refuses_uninstall
+test_api_resolution_without_jq
+test_atom_fallback
+test_embedded_fallback
+test_unsafe_archive_paths
+test_ytdlp_checksum_mismatch
+test_path_conflict
+say ""
+say "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

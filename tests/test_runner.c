@@ -330,11 +330,15 @@ static void test_innertube_search_browse_next_json(void) {
     assert(ml.items[0].kind == ITEM_VIDEO && strcmp(ml.items[0].id, "vid00000001") == 0);
     assert(strcmp(ml.items[0].title, "Legacy Video") == 0);
     assert(strcmp(ml.items[0].author_id, "UC111") == 0);
+    assert(ml.items[0].view_count_text && strcmp(ml.items[0].view_count_text, "10K views") == 0);
+    assert(ml.items[0].published_text && strcmp(ml.items[0].published_text, "2 days ago") == 0);
     assert(ml.items[0].is_live == true);
 
     assert(ml.items[1].kind == ITEM_CHANNEL && strcmp(ml.items[1].id, "UC2222222222") == 0);
     assert(ml.items[2].kind == ITEM_PLAYLIST && strcmp(ml.items[2].id, "PL999888") == 0);
     assert(strcmp(ml.items[2].title, "Modern Playlist Lockup") == 0);
+    assert(ml.items[2].author && strcmp(ml.items[2].author, "Creator X") == 0);
+    assert(ml.items[2].view_count_text && strcmp(ml.items[2].view_count_text, "25 videos") == 0);
     assert(strcmp(ml.items[2].thumbnail_url, "https://i.ytimg.com/vi/abc/mqdefault.jpg") == 0);
     assert(ml.continuation_token && strcmp(ml.continuation_token, "CONT_TOK_1") == 0);
     media_list_free(&ml);
@@ -888,6 +892,69 @@ static void test_live_shelf_lockup_engagement_and_members_only(void) {
     assert(ml.items[0].is_members_only == true);
     assert(ml.items[1].is_members_only == false && ml.items[1].is_live == true);
     assert(ml.items[1].duration_text && strcmp(ml.items[1].duration_text, "LIVE") == 0);
+    media_list_free(&ml);
+}
+
+static void test_lockup_relative_publish_classification(void) {
+    const char *search_json =
+        "{"
+        "  \"contents\": {\"twoColumnSearchResultsRenderer\": {\"primaryContents\": {\"sectionListRenderer\": {\"contents\": ["
+        "    {\"itemSectionRenderer\": {\"contents\": ["
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relOnly01\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Relative Only\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"Creator\"}}, {\"text\": {\"content\": \"3 days ago\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }},"
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relViews02\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Views And Age\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"Creator\"}}, {\"text\": {\"content\": \"12K views\"}}, {\"text\": {\"content\": \"4 hours ago\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }},"
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"relVi03\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_VIDEO\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Tieng Viet\"},"
+        "          \"metadata\": {\"contentMetadataViewModel\": {\"metadataRows\": ["
+        "            {\"metadataParts\": [{\"text\": {\"content\": \"K\\u00eanh\"}}, {\"text\": {\"content\": \"3 ng\\u00e0y tr\\u01b0\\u1edbc\"}}]}"
+        "          ]}}"
+        "        }}"
+        "      }}"
+        "    ]}}"
+        "  ]}}}}"
+        "}";
+
+    MediaList ml;
+    media_list_init(&ml);
+    char err[128] = {0};
+    assert(innertube_parse_search_json(search_json, strlen(search_json), &ml, err, sizeof(err)));
+    assert(ml.count == 3);
+
+    assert(strcmp(ml.items[0].id, "relOnly01") == 0);
+    assert(ml.items[0].author && strcmp(ml.items[0].author, "Creator") == 0);
+    assert(ml.items[0].published_text && strcmp(ml.items[0].published_text, "3 days ago") == 0);
+    assert(ml.items[0].view_count_text == NULL);
+
+    assert(strcmp(ml.items[1].id, "relViews02") == 0);
+    assert(ml.items[1].author && strcmp(ml.items[1].author, "Creator") == 0);
+    assert(ml.items[1].view_count_text && strcmp(ml.items[1].view_count_text, "12K views") == 0);
+    assert(ml.items[1].published_text && strcmp(ml.items[1].published_text, "4 hours ago") == 0);
+
+    assert(strcmp(ml.items[2].id, "relVi03") == 0);
+    assert(ml.items[2].author && strcmp(ml.items[2].author, "K\xC3\xAA" "nh") == 0);
+    assert(ml.items[2].published_text &&
+           strcmp(ml.items[2].published_text, "3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c") == 0);
+    assert(ml.items[2].view_count_text == NULL);
     media_list_free(&ml);
 }
 
@@ -1987,6 +2054,97 @@ static void test_background_title_patch_is_field_only(void) {
     media_item_free_fields(&incoming);
 }
 
+static void test_detail_merge_preserves_relative_publish_text(void) {
+    MediaItem row = {0};
+    row.kind = ITEM_VIDEO;
+    snprintf(row.id, sizeof(row.id), "ageVid01");
+    row.title = tt_strdup("Old row title");
+    row.published_text = tt_strdup("3 days ago");
+    row.published_epoch = 123;
+
+    MediaItem pane;
+    assert(media_item_copy(&pane, &row));
+
+    MediaItem detail = {0};
+    detail.kind = ITEM_VIDEO;
+    snprintf(detail.id, sizeof(detail.id), "ageVid01");
+    detail.title = tt_strdup("New detail title");
+    detail.description = tt_strdup("New detail description");
+    detail.published_text = tt_strdup("Nov 26, 2026");
+    detail.published_epoch = 456;
+    detail.details_loaded = true;
+
+    assert(media_item_apply_detail_merge(&row, &pane, true, &detail));
+    assert(row.published_text && strcmp(row.published_text, "3 days ago") == 0);
+    assert(pane.published_text && strcmp(pane.published_text, "Nov 26, 2026") == 0);
+    assert(detail.published_text && strcmp(detail.published_text, "Nov 26, 2026") == 0);
+    assert(strcmp(row.title, "New detail title") == 0);
+    assert(strcmp(row.description, "New detail description") == 0);
+
+    MediaItem fresh_pane;
+    assert(media_item_copy(&fresh_pane, &row));
+    MediaItem other_detail = {0};
+    other_detail.kind = ITEM_VIDEO;
+    snprintf(other_detail.id, sizeof(other_detail.id), "otherVid02");
+    other_detail.title = tt_strdup("Other detail title");
+    other_detail.published_text = tt_strdup("Nov 27, 2026");
+    other_detail.published_epoch = 789;
+    other_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&row, &fresh_pane, true, &other_detail));
+    assert(row.published_text && strcmp(row.published_text, "3 days ago") == 0);
+    assert(fresh_pane.published_text && strcmp(fresh_pane.published_text, "Nov 27, 2026") == 0);
+
+    MediaItem row_without_age = {0};
+    row_without_age.kind = ITEM_VIDEO;
+    snprintf(row_without_age.id, sizeof(row_without_age.id), "ageVid03");
+    row_without_age.title = tt_strdup("No age row");
+    MediaItem pane_without_age;
+    assert(media_item_copy(&pane_without_age, &row_without_age));
+    MediaItem dated_detail = {0};
+    dated_detail.kind = ITEM_VIDEO;
+    snprintf(dated_detail.id, sizeof(dated_detail.id), "ageVid03");
+    dated_detail.title = tt_strdup("Dated detail");
+    dated_detail.published_text = tt_strdup("Nov 28, 2026");
+    dated_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&row_without_age, &pane_without_age, true, &dated_detail));
+    assert(row_without_age.published_text &&
+           strcmp(row_without_age.published_text, "Nov 28, 2026") == 0);
+    assert(pane_without_age.published_text &&
+           strcmp(pane_without_age.published_text, "Nov 28, 2026") == 0);
+
+    MediaItem whitespace_row = {0};
+    whitespace_row.kind = ITEM_VIDEO;
+    snprintf(whitespace_row.id, sizeof(whitespace_row.id), "ageVid04");
+    whitespace_row.title = tt_strdup("Whitespace row");
+    whitespace_row.published_text = tt_strdup("   ");
+    MediaItem whitespace_pane;
+    assert(media_item_copy(&whitespace_pane, &whitespace_row));
+    MediaItem whitespace_detail = {0};
+    whitespace_detail.kind = ITEM_VIDEO;
+    snprintf(whitespace_detail.id, sizeof(whitespace_detail.id), "ageVid04");
+    whitespace_detail.title = tt_strdup("Whitespace detail");
+    whitespace_detail.published_text = tt_strdup("Nov 29, 2026");
+    whitespace_detail.details_loaded = true;
+    assert(media_item_apply_detail_merge(&whitespace_row, &whitespace_pane, true,
+                                         &whitespace_detail));
+    assert(whitespace_row.published_text &&
+           strcmp(whitespace_row.published_text, "Nov 29, 2026") == 0);
+    assert(whitespace_pane.published_text &&
+           strcmp(whitespace_pane.published_text, "Nov 29, 2026") == 0);
+
+    media_item_free_fields(&row);
+    media_item_free_fields(&pane);
+    media_item_free_fields(&detail);
+    media_item_free_fields(&fresh_pane);
+    media_item_free_fields(&other_detail);
+    media_item_free_fields(&row_without_age);
+    media_item_free_fields(&pane_without_age);
+    media_item_free_fields(&dated_detail);
+    media_item_free_fields(&whitespace_row);
+    media_item_free_fields(&whitespace_pane);
+    media_item_free_fields(&whitespace_detail);
+}
+
 static void test_copy_description_gating_and_player_opt_out(void) {
     MediaItem item = {0};
     item.kind = ITEM_VIDEO;
@@ -2811,6 +2969,7 @@ int main(void) {
     RUN_TEST(test_new_keybindings_and_formatting);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);
     RUN_TEST(test_live_shelf_lockup_engagement_and_members_only);
+    RUN_TEST(test_lockup_relative_publish_classification);
     RUN_TEST(test_http_pool_detail_gen_independence);
     RUN_TEST(test_config_members_only_and_download);
     RUN_TEST(test_wayland_shm_sizing_and_scaling);
@@ -2830,6 +2989,7 @@ int main(void) {
     RUN_TEST(test_url_scan_long_token);
     RUN_TEST(test_original_opt_out_display_and_merge);
     RUN_TEST(test_background_title_patch_is_field_only);
+    RUN_TEST(test_detail_merge_preserves_relative_publish_text);
     RUN_TEST(test_copy_description_gating_and_player_opt_out);
     RUN_TEST(test_player_view_hides_resolved_original);
     RUN_TEST(test_desc_link_hit_translation_and_clipping);

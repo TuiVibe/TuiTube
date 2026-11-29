@@ -760,31 +760,50 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
                         free(it.author_id);
                         it.author_id = tt_strdup(part_bid);
                     } else {
-                        bool looks_metric =
+                        const char *nonblank = txt;
+                        while (*nonblank && isspace((unsigned char)*nonblank)) nonblank++;
+                        if (!*nonblank) {
+                            free(txt);
+                            continue;
+                        }
+                        bool has_author = it.author && it.author[0];
+                        bool looks_view_count =
                             tt_strcasestr(txt, "views") != NULL ||
                             tt_strcasestr(txt, "watching") != NULL ||
                             tt_strcasestr(txt, "waiting") != NULL ||
+                            tt_strcasestr(txt, "lượt xem") != NULL ||
+                            tt_strcasestr(txt, "đang xem") != NULL;
+                        bool looks_published =
                             tt_strcasestr(txt, "ago") != NULL ||
                             tt_strcasestr(txt, "streamed") != NULL ||
                             tt_strcasestr(txt, "scheduled") != NULL ||
                             tt_strcasestr(txt, "premiere") != NULL ||
-                            tt_strcasestr(txt, "lượt xem") != NULL ||
-                            tt_strcasestr(txt, "đang xem") != NULL ||
                             tt_strcasestr(txt, "trước") != NULL ||
                             tt_strcasestr(txt, "công chiếu") != NULL;
                         bool treat_as_metric =
-                            looks_metric ||
+                            looks_view_count || looks_published ||
                             (it.kind == ITEM_VIDEO &&
                              (ridx > 0 || pmax > 1 || (rmax == 1 && !it.author_id)));
-                        if (!it.author && !treat_as_metric) {
+                        if (looks_published) {
+                            if (!it.published_text) it.published_text = txt;
+                            else free(txt);
+                        } else if (looks_view_count) {
+                            if (!it.view_count_text) {
+                                it.view_count_text = txt;
+                                if ((tt_strcasestr(txt, "watching") != NULL ||
+                                     tt_strcasestr(txt, "đang xem") != NULL) &&
+                                    !it.duration_text) {
+                                    it.is_live = true;
+                                }
+                            } else {
+                                free(txt);
+                            }
+                        } else if (!has_author && pidx == 0 && pmax > 1) {
+                            it.author = txt;
+                        } else if (!has_author && !treat_as_metric) {
                             it.author = txt;
                         } else if (!it.view_count_text) {
                             it.view_count_text = txt;
-                            if ((tt_strcasestr(txt, "watching") != NULL ||
-                                 tt_strcasestr(txt, "đang xem") != NULL) &&
-                                !it.duration_text) {
-                                it.is_live = true;
-                            }
                         } else if (!it.published_text) {
                             it.published_text = txt;
                         } else {

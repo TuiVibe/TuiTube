@@ -1,6 +1,7 @@
 #include "model.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,10 +114,23 @@ bool media_item_apply_detail_merge(MediaItem *selected, MediaItem *detail_item,
                                    bool has_detail_item, const MediaItem *detail) {
     if (!detail_item || !detail) return has_detail_item;
     if (selected) {
+        char *row_published = selected->published_text;
+        selected->published_text = NULL;
         media_item_merge_details(selected, detail);
+        const char *row_published_text = row_published;
+        while (row_published_text && isspace((unsigned char)*row_published_text)) {
+            row_published_text++;
+        }
+        if (row_published_text && row_published_text[0]) {
+            free(selected->published_text);
+            selected->published_text = row_published;
+        } else {
+            free(row_published);
+        }
         if (!has_detail_item || strcmp(detail_item->id, detail->id) != 0) {
             media_item_free_fields(detail_item);
             media_item_copy(detail_item, selected);
+            replace_if_nonempty(&detail_item->published_text, detail->published_text);
         } else {
             media_item_merge_details(detail_item, detail);
         }
