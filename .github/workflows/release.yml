@@ -254,12 +254,25 @@ jobs:
           fi
 
           cat > release-notes.md << 'EOF'
-          Lightweight, pure-C17 YouTube client for **Linux (Wayland)** and **Windows (Win32)** — available as both a standalone desktop application and a native `mpv` C plugin.
+          Lightweight, pure-C17 YouTube client for **Linux (Wayland)** and **Windows (Win32)** — available as both a standalone desktop application (`tuitube` / `tuitube.exe`) and a native `mpv` C plugin (`tuitube.so` / `tuitube.dll`).
 
-          ### What's New
-          - **Original titles and descriptions:** `original_titles` (default `true`) restores the uploader's original title **and** the selected video's description from neutral `youtubei/v1/player` metadata, with locale-translated text kept as a silent fallback. Setting it to `false` suppresses originals everywhere, including after detail refresh and in History/Favorites.
-          - **Clickable description links:** plain HTTP(S), `www.`, and conservative bare-domain URLs in the detail description are underlined; clicking one opens the default browser. Bare domains are limited to a curated set of common TLDs, and unbroken tokens longer than 2048 bytes are not linkified. Unsupported schemes and truncated `...` links are ignored.
-          - **Copy Description** copies the description exactly as displayed (original when available, otherwise localized), and description scrolling/link hit-testing stays aligned.
+          ### One-Line Install
+          **Linux / WSL (`x86_64`):**
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+          ```
+          **Windows 10/11 (`x86_64` PowerShell):**
+          ```powershell
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+          ```
+          Both installers verify `SHA256SUMS.txt`, support `--install-plugin` / `-InstallPlugin` and `--uninstall` / `-Uninstall`, and preserve user config/state with atomic rollback on failure (see `docs/INSTALLER.md`).
+
+          ### Highlights & What's New
+          - **Dual Native Targets & `mpv` C Plugin:** Pure-C17 Cairo/PangoCairo UI for Linux Wayland (`wl_shm`, fractional HiDPI scaling, `text-input-v3` IME) and Windows Win32 (`DIBSection`, Per-Monitor-DPI-v2, IMM32 IME), plus a single-file `mpv` OSD C plugin (`tuitube.so` / `tuitube.dll`, toggled with `F12` and zero `libmpv` build/runtime dependency).
+          - **Original Titles & Descriptions (`original_titles`, default `true`):** Restores uploader-original titles and selected video descriptions via neutral `youtubei/v1/player` and `/oembed` lookups with race-free caching, 3-tier `HttpPool` job priority (interactive requests ahead of background original-title jobs and thumbnails), and detail-request cancellation. Set `"original_titles": false` to opt back into localized text everywhere (lists, detail pane, History/Favorites, and player titles).
+          - **Clickable Description Links & Copy Description:** Plain HTTP(S), `www.`, and conservative bare-domain URLs in the detail description are underlined with cached layout hit-testing and open in your default browser on click; truncated `...` tokens and oversized (>2048-byte) tokens are ignored. **Copy Description** copies the exact description displayed.
+          - **Relative Publish Age & Channel Pill Polish:** Video rows show YouTube's localized relative publish age (e.g. `"20 minutes ago"`, `"3 days ago"`) right-aligned beside the channel name while keeping full absolute publish dates in the detail pane, and long channel names truncate cleanly with ellipsis inside the clickable author pill.
+          - **Search, Feeds, History & Downloads:** InnerTube v1 search/browse with sort/type/live filters, Channel **Videos**/**Live** tabs, direct URL & `@handle` resolution, Atom RSS (or InnerTube) Subscription Feed, Favorites (`favlist.json`), Watch History (`history.json`), `"hide_members_only"` filtering, and non-blocking `yt-dlp` downloads (`Ctrl+S`).
 
           > [!NOTE]
           > **Which Windows Archive Should You Download?**
@@ -284,7 +297,7 @@ jobs:
           ### Quick Start & Customization
           - **Standalone:** Run `./tuitube` (Linux) or `tuitube.exe` (Windows).
           - **`mpv` Plugin:** Copy `tuitube.so` to `~/.config/mpv/scripts/` (Linux) or `tuitube.dll` (+ runtime DLLs) to `%APPDATA%\mpv\scripts\` (Windows), then press `F12` inside `mpv`. You can place `tuitube.json` directly in `mpv/script-opts/tuitube.json` or share `~/.config/tuitube/tuitube.json` (`%APPDATA%\tuitube\tuitube.json`).
-          - **Configuration:** Edit the included `tuitube.json` (for example `"language": "auto"` or `"en"` / `"vi"`, `"ytdlp_path"`, `"theme"`, `"download_dir"`, etc.) — see `docs/CONFIGURATION.md` for all 27 options, `yt-dlp` placement rules, custom themes, and keybindings.
+          - **Configuration:** Edit the included `tuitube.json` (for example `"language": "auto"` or `"en"` / `"vi"`, `"ytdlp_path"`, `"theme"`, `"download_dir"`, etc.) — see `docs/CONFIGURATION.md` for all 28 options, `yt-dlp` placement rules, custom themes, and keybindings.
 
           > **Windows Security Note (Unsigned Binaries):** Release executables and DLLs are unsigned open-source builds.
           > - **Microsoft Defender SmartScreen:** Click *More info -> Run anyway*, or run `Unblock-File .\tuitube-windows-x64*.zip` before extracting.

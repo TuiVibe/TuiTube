@@ -91,7 +91,7 @@ sh install.sh
 sh install.sh
 
 # Pin a release tag
-sh install.sh --version v0.1.0-beta.11
+sh install.sh --version v0.1.0
 
 # Custom app/shim directories (absolute paths)
 sh install.sh --install-dir "$HOME/apps/tuitube" --bin-dir "$HOME/bin"
@@ -105,7 +105,7 @@ sh install.sh --uninstall
 
 ```powershell
 # Re-run the same one-liner to update, or use a local copy with flags:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.0-beta.11
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.0
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallPlugin
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 ```
