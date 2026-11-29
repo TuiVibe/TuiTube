@@ -153,8 +153,6 @@ make test      # Run offline unit tests + plugin symbol/linkage checks
 make lint      # Strict -Wall -Wextra -Wpedantic -Werror syntax check
 ```
 
-Prebuilt binaries (`tuitube-windows-x64.zip` with MSYS2 UCRT64 runtime DLLs, `tuitube-linux-x64.tar.gz`, and `SHA256SUMS.txt`) are published on the [GitHub Releases](https://github.com/TuiVibe/TuiTube/releases) page (served via direct CDN downloads without requiring a GitHub login).
-
 ---
 
 ## Usage
@@ -316,9 +314,11 @@ TuiTube/
 │   ├── util.{h,c}                  # Path/UTF-8/Win32 helpers, StrBuf & process spawning
 │   └── tt_keysyms.h                # Cross-platform XKB keysym constants
 ├── tests/
-│   └── test_runner.c               # Offline unit test suite (ASan + UBSan)
+│   ├── test_runner.c               # Offline unit test suite (ASan + UBSan)
+│   └── install/                    # POSIX sh & PowerShell installer test suites + fixtures
 ├── docs/
 │   ├── CONFIGURATION.md            # Binary placement matrix, 28 config keys, themes & keys
+│   ├── INSTALLER.md                # Installer usage, safety boundaries & troubleshooting
 │   ├── ARCHITECTURE.md             # Module map and concurrency model
 │   └── UPSTREAM_MAINTENANCE.md     # Guide for fixing YouTube / yt-dlp / mpv changes
 ├── examples/
@@ -327,6 +327,8 @@ TuiTube/
 ├── .github/workflows/
 │   ├── ci.yml                      # Linux & Windows CI build, lint, and test workflow
 │   └── release.yml                 # Prebuilt release archive & checksum workflow
+├── install.sh                      # One-line Linux/WSL installer & uninstaller
+├── install.ps1                     # One-line Windows PowerShell installer & uninstaller
 ├── Makefile                        # Auto-detects Linux vs Windows (MSYS2 UCRT64)
 ├── CONTRIBUTING.md
 ├── LICENSE
@@ -338,6 +340,7 @@ TuiTube/
 ## Documentation & Maintenance
 
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Config lookup order, portable mode, all `tuitube.json` keys, custom themes, and keybindings.
+- [docs/INSTALLER.md](docs/INSTALLER.md) — Installer options, safety boundaries, plugin/uninstall behavior, and troubleshooting.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map and concurrency model.
 - [docs/UPSTREAM_MAINTENANCE.md](docs/UPSTREAM_MAINTENANCE.md) — Guide for fixing YouTube / `yt-dlp` / `mpv` upstream changes.
 

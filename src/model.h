@@ -102,6 +102,7 @@ const char *media_item_display_title_for(const MediaItem *it, bool use_original)
 const char *media_item_display_description(const MediaItem *it);
 const char *media_item_display_description_for(const MediaItem *it, bool use_original);
 bool media_item_has_description_for(const MediaItem *it, bool use_original);
+const char *media_item_row_freshness_text(const MediaItem *it);
 bool media_item_set_original_title(MediaItem *it, const char *title);
 void media_item_merge_details(MediaItem *dst, const MediaItem *src);
 bool media_item_apply_detail_merge(MediaItem *selected, MediaItem *detail_item,

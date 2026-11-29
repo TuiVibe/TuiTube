@@ -2112,21 +2112,36 @@ static bool url_ascii_label(const char *s, size_t len) {
 }
 
 static bool url_tld_ok(const char *s, size_t len) {
-    static const char *const tlds[] = {
-        "com", "org", "net", "edu", "gov", "mil", "int",
-        "io", "dev", "app", "ai", "co", "me", "tv",
-        "info", "biz", "xyz", "online", "site", "store",
-        "blog", "cloud", "tech", "news", "live", "link",
-        "be", "ly", "us", "uk", "de", "fr", "es", "it",
-        "nl", "se", "no", "fi", "dk", "pl", "cz", "at",
-        "ch", "ie", "pt", "gr", "ro", "hu", "ca", "au",
-        "nz", "jp", "kr", "cn", "tw", "hk", "sg", "my",
-        "id", "th", "vn", "ph", "in", "ru", "ua", "tr",
-        "il", "ae", "sa", "za", "br", "mx", "ar", "cl",
+#define TLD_ENTRY(str) { (str), sizeof(str) - 1 }
+    static const struct {
+        const char *tld;
+        size_t len;
+    } tlds[] = {
+        TLD_ENTRY("com"), TLD_ENTRY("org"), TLD_ENTRY("net"), TLD_ENTRY("edu"),
+        TLD_ENTRY("gov"), TLD_ENTRY("mil"), TLD_ENTRY("int"),
+        TLD_ENTRY("io"), TLD_ENTRY("dev"), TLD_ENTRY("app"), TLD_ENTRY("ai"),
+        TLD_ENTRY("co"), TLD_ENTRY("me"), TLD_ENTRY("tv"),
+        TLD_ENTRY("info"), TLD_ENTRY("biz"), TLD_ENTRY("xyz"), TLD_ENTRY("online"),
+        TLD_ENTRY("site"), TLD_ENTRY("store"),
+        TLD_ENTRY("blog"), TLD_ENTRY("cloud"), TLD_ENTRY("tech"), TLD_ENTRY("news"),
+        TLD_ENTRY("live"), TLD_ENTRY("link"),
+        TLD_ENTRY("be"), TLD_ENTRY("ly"), TLD_ENTRY("us"), TLD_ENTRY("uk"),
+        TLD_ENTRY("de"), TLD_ENTRY("fr"), TLD_ENTRY("es"), TLD_ENTRY("it"),
+        TLD_ENTRY("nl"), TLD_ENTRY("se"), TLD_ENTRY("no"), TLD_ENTRY("fi"),
+        TLD_ENTRY("dk"), TLD_ENTRY("pl"), TLD_ENTRY("cz"), TLD_ENTRY("at"),
+        TLD_ENTRY("ch"), TLD_ENTRY("ie"), TLD_ENTRY("pt"), TLD_ENTRY("gr"),
+        TLD_ENTRY("ro"), TLD_ENTRY("hu"), TLD_ENTRY("ca"), TLD_ENTRY("au"),
+        TLD_ENTRY("nz"), TLD_ENTRY("jp"), TLD_ENTRY("kr"), TLD_ENTRY("cn"),
+        TLD_ENTRY("tw"), TLD_ENTRY("hk"), TLD_ENTRY("sg"), TLD_ENTRY("my"),
+        TLD_ENTRY("id"), TLD_ENTRY("th"), TLD_ENTRY("vn"), TLD_ENTRY("ph"),
+        TLD_ENTRY("in"), TLD_ENTRY("ru"), TLD_ENTRY("ua"), TLD_ENTRY("tr"),
+        TLD_ENTRY("il"), TLD_ENTRY("ae"), TLD_ENTRY("sa"), TLD_ENTRY("za"),
+        TLD_ENTRY("br"), TLD_ENTRY("mx"), TLD_ENTRY("ar"), TLD_ENTRY("cl"),
     };
+#undef TLD_ENTRY
     if (len < 2 || len > 24) return false;
     for (size_t i = 0; i < sizeof(tlds) / sizeof(tlds[0]); i++) {
-        if (strlen(tlds[i]) == len && tt_strncasecmp(s, tlds[i], len) == 0) {
+        if (tlds[i].len == len && tt_strncasecmp(s, tlds[i].tld, len) == 0) {
             return true;
         }
     }
@@ -2176,10 +2191,6 @@ static bool url_validate_token(const char *text, size_t start, size_t end, bool 
         }
     }
 
-    for (size_t i = host_start; i < host_end; i++) {
-        unsigned char c = (unsigned char)text[i];
-        if (url_char_is_space_or_control(c)) return false;
-    }
     if (explicit_scheme) return true;
 
     size_t check_end = host_end;
@@ -2264,7 +2275,10 @@ size_t tt_find_url_spans(const char *text, TtTextSpan *out, size_t max) {
             i = end - 1;
             continue;
         }
-        if (url_token_is_truncated(text, i, end)) continue;
+        if (url_token_is_truncated(text, i, end)) {
+            i = end - 1;
+            continue;
+        }
         end = url_trim_end(text, i, end);
         if (end > i && url_validate_token(text, i, end, explicit_scheme)) {
             out[count++] = (TtTextSpan){i, end};

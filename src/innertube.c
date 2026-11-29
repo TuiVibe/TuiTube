@@ -647,6 +647,93 @@ static void process_lockup_overlay_badges(yyjson_val *badges, MediaItem *it) {
     }
 }
 
+static const char *lockup_part_browse_id(yyjson_val *ptxt_obj) {
+    if (!ptxt_obj || !yyjson_is_obj(ptxt_obj)) return NULL;
+    yyjson_val *cruns = yyjson_obj_get(ptxt_obj, "commandRuns");
+    yyjson_val *cr0 = (cruns && yyjson_is_arr(cruns)) ? yyjson_arr_get(cruns, 0) : NULL;
+    yyjson_val *pontap = cr0 ? yyjson_obj_get(cr0, "onTap") : NULL;
+    yyjson_val *pic = pontap ? yyjson_obj_get(pontap, "innertubeCommand") : NULL;
+    yyjson_val *pbe = pic ? yyjson_obj_get(pic, "browseEndpoint") : NULL;
+    yyjson_val *pbid = pbe ? yyjson_obj_get(pbe, "browseId") : NULL;
+    if (pbid && yyjson_is_str(pbid) && strncmp(yyjson_get_str(pbid), "UC", 2) == 0) {
+        return yyjson_get_str(pbid);
+    }
+    return NULL;
+}
+
+static bool contains_any_ci(const char *haystack, const char *const *needles, size_t n) {
+    if (!haystack) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (tt_strcasestr(haystack, needles[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static void classify_lockup_metadata_part(MediaItem *it, char *txt, const char *part_bid,
+                                          size_t ridx, size_t rmax,
+                                          size_t pidx, size_t pmax) {
+    static const char *const view_markers[] = {
+        "views", "watching", "waiting", "lượt xem", "đang xem"
+    };
+    static const char *const live_view_markers[] = {
+        "watching", "đang xem"
+    };
+    static const char *const published_markers[] = {
+        "ago", "streamed", "scheduled", "premiere", "trước", "công chiếu"
+    };
+
+    if (part_bid) {
+        free(it->author);
+        it->author = txt;
+        free(it->author_id);
+        it->author_id = tt_strdup(part_bid);
+        return;
+    }
+
+    const char *nonblank = txt;
+    while (*nonblank && isspace((unsigned char)*nonblank)) nonblank++;
+    if (!*nonblank) {
+        free(txt);
+        return;
+    }
+
+    bool has_author = it->author && it->author[0];
+    bool looks_view_count = contains_any_ci(txt, view_markers,
+                                            sizeof(view_markers) / sizeof(view_markers[0]));
+    bool looks_published = contains_any_ci(txt, published_markers,
+                                           sizeof(published_markers) / sizeof(published_markers[0]));
+    bool treat_as_metric =
+        looks_view_count || looks_published ||
+        (it->kind == ITEM_VIDEO &&
+         (ridx > 0 || pmax > 1 || (rmax == 1 && !it->author_id)));
+
+    if (looks_published) {
+        if (!it->published_text) it->published_text = txt;
+        else free(txt);
+    } else if (looks_view_count) {
+        if (!it->view_count_text) {
+            it->view_count_text = txt;
+            if (contains_any_ci(txt, live_view_markers,
+                                sizeof(live_view_markers) / sizeof(live_view_markers[0])) &&
+                !it->duration_text) {
+                it->is_live = true;
+            }
+        } else {
+            free(txt);
+        }
+    } else if (!has_author && pidx == 0 && pmax > 1) {
+        it->author = txt;
+    } else if (!has_author && !treat_as_metric) {
+        it->author = txt;
+    } else if (!it->view_count_text) {
+        it->view_count_text = txt;
+    } else if (!it->published_text) {
+        it->published_text = txt;
+    } else {
+        free(txt);
+    }
+}
+
 static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
     if (!lvm || !yyjson_is_obj(lvm)) return;
 
@@ -741,75 +828,8 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
                     char *txt = extract_text(ptxt_obj);
                     if (!txt) continue;
 
-                    const char *part_bid = NULL;
-                    if (ptxt_obj && yyjson_is_obj(ptxt_obj)) {
-                        yyjson_val *cruns = yyjson_obj_get(ptxt_obj, "commandRuns");
-                        yyjson_val *cr0 = (cruns && yyjson_is_arr(cruns)) ? yyjson_arr_get(cruns, 0) : NULL;
-                        yyjson_val *pontap = cr0 ? yyjson_obj_get(cr0, "onTap") : NULL;
-                        yyjson_val *pic = pontap ? yyjson_obj_get(pontap, "innertubeCommand") : NULL;
-                        yyjson_val *pbe = pic ? yyjson_obj_get(pic, "browseEndpoint") : NULL;
-                        yyjson_val *pbid = pbe ? yyjson_obj_get(pbe, "browseId") : NULL;
-                        if (pbid && yyjson_is_str(pbid) && strncmp(yyjson_get_str(pbid), "UC", 2) == 0) {
-                            part_bid = yyjson_get_str(pbid);
-                        }
-                    }
-
-                    if (part_bid) {
-                        free(it.author);
-                        it.author = txt;
-                        free(it.author_id);
-                        it.author_id = tt_strdup(part_bid);
-                    } else {
-                        const char *nonblank = txt;
-                        while (*nonblank && isspace((unsigned char)*nonblank)) nonblank++;
-                        if (!*nonblank) {
-                            free(txt);
-                            continue;
-                        }
-                        bool has_author = it.author && it.author[0];
-                        bool looks_view_count =
-                            tt_strcasestr(txt, "views") != NULL ||
-                            tt_strcasestr(txt, "watching") != NULL ||
-                            tt_strcasestr(txt, "waiting") != NULL ||
-                            tt_strcasestr(txt, "lượt xem") != NULL ||
-                            tt_strcasestr(txt, "đang xem") != NULL;
-                        bool looks_published =
-                            tt_strcasestr(txt, "ago") != NULL ||
-                            tt_strcasestr(txt, "streamed") != NULL ||
-                            tt_strcasestr(txt, "scheduled") != NULL ||
-                            tt_strcasestr(txt, "premiere") != NULL ||
-                            tt_strcasestr(txt, "trước") != NULL ||
-                            tt_strcasestr(txt, "công chiếu") != NULL;
-                        bool treat_as_metric =
-                            looks_view_count || looks_published ||
-                            (it.kind == ITEM_VIDEO &&
-                             (ridx > 0 || pmax > 1 || (rmax == 1 && !it.author_id)));
-                        if (looks_published) {
-                            if (!it.published_text) it.published_text = txt;
-                            else free(txt);
-                        } else if (looks_view_count) {
-                            if (!it.view_count_text) {
-                                it.view_count_text = txt;
-                                if ((tt_strcasestr(txt, "watching") != NULL ||
-                                     tt_strcasestr(txt, "đang xem") != NULL) &&
-                                    !it.duration_text) {
-                                    it.is_live = true;
-                                }
-                            } else {
-                                free(txt);
-                            }
-                        } else if (!has_author && pidx == 0 && pmax > 1) {
-                            it.author = txt;
-                        } else if (!has_author && !treat_as_metric) {
-                            it.author = txt;
-                        } else if (!it.view_count_text) {
-                            it.view_count_text = txt;
-                        } else if (!it.published_text) {
-                            it.published_text = txt;
-                        } else {
-                            free(txt);
-                        }
-                    }
+                    const char *part_bid = lockup_part_browse_id(ptxt_obj);
+                    classify_lockup_metadata_part(&it, txt, part_bid, ridx, rmax, pidx, pmax);
                 }
             }
         }
@@ -1426,36 +1446,49 @@ bool innertube_parse_oembed_json(const char *json, size_t len, char *out, size_t
     return ok;
 }
 
-bool innertube_parse_player_title_json(const char *json, size_t len, char *out, size_t out_cap) {
-    if (out && out_cap > 0) out[0] = '\0';
-    if (!json || len == 0 || !out || out_cap == 0) return false;
-
-    yyjson_read_flag flags = YYJSON_READ_ALLOW_TRAILING_COMMAS | YYJSON_READ_ALLOW_COMMENTS;
-    yyjson_doc *doc = yyjson_read_opts((char *)json, len, flags, NULL, NULL);
-    if (!doc) return false;
-
-    bool ok = false;
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    yyjson_val *details = yyjson_is_obj(root) ? yyjson_obj_get(root, "videoDetails") : NULL;
-    yyjson_val *title = (details && yyjson_is_obj(details))
-                            ? yyjson_obj_get(details, "title")
-                            : NULL;
-    if (title && yyjson_is_str(title)) {
-        const char *s = yyjson_get_str(title);
-        if (s && s[0]) {
-            snprintf(out, out_cap, "%s", s);
-            ok = true;
+static bool orig_cache_lookup(const char *video_id, char *out, size_t out_cap) {
+    if (!video_id || !video_id[0] || !out || out_cap == 0) return false;
+    bool found = false;
+    orig_cache_lock();
+    for (size_t i = 0; i < g_orig_cache_count; i++) {
+        if (strcmp(g_orig_cache[i].video_id, video_id) == 0) {
+            snprintf(out, out_cap, "%s", g_orig_cache[i].title);
+            found = out[0] != '\0';
+            break;
         }
     }
-    yyjson_doc_free(doc);
-    return ok;
+    orig_cache_unlock();
+    return found;
 }
 
-bool innertube_parse_player_metadata_json(const char *json, size_t len, char *out_title,
-                                          size_t title_cap, char **out_description) {
+static void orig_cache_store(const char *video_id, const char *title) {
+    if (!video_id || !video_id[0] || !title || !title[0]) return;
+    orig_cache_lock();
+    size_t slot = ORIGINAL_TITLE_CACHE_SIZE;
+    for (size_t i = 0; i < g_orig_cache_count; i++) {
+        if (strcmp(g_orig_cache[i].video_id, video_id) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == ORIGINAL_TITLE_CACHE_SIZE) {
+        if (g_orig_cache_count < ORIGINAL_TITLE_CACHE_SIZE) {
+            slot = g_orig_cache_count++;
+        } else {
+            slot = g_orig_cache_next++ % ORIGINAL_TITLE_CACHE_SIZE;
+        }
+        snprintf(g_orig_cache[slot].video_id, sizeof(g_orig_cache[slot].video_id), "%s", video_id);
+    }
+    snprintf(g_orig_cache[slot].title, sizeof(g_orig_cache[slot].title), "%s", title);
+    orig_cache_unlock();
+}
+
+static bool parse_player_video_details_json(const char *json, size_t len,
+                                          char *out_title, size_t title_cap,
+                                          char **out_description) {
     if (out_title && title_cap > 0) out_title[0] = '\0';
     if (out_description) *out_description = NULL;
-    if (!json || len == 0 || !out_title || title_cap == 0 || !out_description) return false;
+    if (!json || len == 0 || !out_title || title_cap == 0) return false;
 
     yyjson_read_flag flags = YYJSON_READ_ALLOW_TRAILING_COMMAS | YYJSON_READ_ALLOW_COMMENTS;
     yyjson_doc *doc = yyjson_read_opts((char *)json, len, flags, NULL, NULL);
@@ -1474,27 +1507,41 @@ bool innertube_parse_player_metadata_json(const char *json, size_t len, char *ou
             }
         }
 
-        yyjson_val *desc = yyjson_obj_get(details, "shortDescription");
-        if (desc && yyjson_is_str(desc)) {
-            const char *s = yyjson_get_str(desc);
-            if (s && s[0]) {
-                size_t desc_len = strlen(s);
-                size_t cap = 64u * 1024u;
-                if (desc_len > cap) desc_len = utf8_clamp_pos(s, cap, desc_len);
-                char *copy = tt_strndup(s, desc_len);
-                if (copy) {
-                    *out_description = copy;
-                    ok = true;
+        if (out_description) {
+            yyjson_val *desc = yyjson_obj_get(details, "shortDescription");
+            if (desc && yyjson_is_str(desc)) {
+                const char *s = yyjson_get_str(desc);
+                if (s && s[0]) {
+                    size_t desc_len = strlen(s);
+                    size_t cap = 64u * 1024u;
+                    if (desc_len > cap) desc_len = utf8_clamp_pos(s, cap, desc_len);
+                    char *copy = tt_strndup(s, desc_len);
+                    if (copy) {
+                        *out_description = copy;
+                        ok = true;
+                    }
                 }
             }
         }
     }
     yyjson_doc_free(doc);
-    if (!ok) {
+    if (!ok && out_description) {
         free(*out_description);
         *out_description = NULL;
     }
     return ok;
+}
+
+bool innertube_parse_player_title_json(const char *json, size_t len, char *out, size_t out_cap) {
+    return parse_player_video_details_json(json, len, out, out_cap, NULL);
+}
+
+bool innertube_parse_player_metadata_json(const char *json, size_t len, char *out_title,
+                                          size_t title_cap, char **out_description) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_description) *out_description = NULL;
+    if (!out_description) return false;
+    return parse_player_video_details_json(json, len, out_title, title_cap, out_description);
 }
 
 bool innertube_parse_original_title_fallback(const char *oembed_json, size_t oembed_len,
@@ -1562,20 +1609,10 @@ static bool fetch_player_metadata_json(CURL *curl, const char *video_id,
     return ok;
 }
 
-bool innertube_resolve_original_title(CURL *curl, const char *video_id, char *out, size_t out_cap) {
-    if (out && out_cap > 0) out[0] = '\0';
-    if (!is_valid_video_id(video_id) || !out || out_cap == 0) return false;
-
-    orig_cache_lock();
-    for (size_t i = 0; i < g_orig_cache_count; i++) {
-        if (strcmp(g_orig_cache[i].video_id, video_id) == 0) {
-            snprintf(out, out_cap, "%s", g_orig_cache[i].title);
-            orig_cache_unlock();
-            return out[0] != '\0';
-        }
-    }
-    orig_cache_unlock();
-
+static bool fetch_oembed_original_title(CURL *curl, const char *video_id,
+                                      char *out, size_t out_cap) {
+    if (!curl || !video_id || !out || out_cap == 0) return false;
+    out[0] = '\0';
     char url[256];
     snprintf(url, sizeof(url),
              "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=%s&format=json",
@@ -1588,35 +1625,33 @@ bool innertube_resolve_original_title(CURL *curl, const char *video_id, char *ou
         oembed_http_ok = oembed_resp.status_code >= 200 && oembed_resp.status_code < 300 &&
                          oembed_resp.data;
     }
-
     bool ok = oembed_http_ok &&
               innertube_parse_oembed_json(oembed_resp.data, oembed_resp.len, out, out_cap);
+    http_response_free(&oembed_resp);
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+
+bool innertube_resolve_original_title(CURL *curl, const char *video_id, char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (!is_valid_video_id(video_id) || !out || out_cap == 0) return false;
+
+    if (orig_cache_lookup(video_id, out, out_cap)) return true;
+
+    bool ok = fetch_oembed_original_title(curl, video_id, out, out_cap);
     if (!ok) {
         HttpResponse player_resp;
         memset(&player_resp, 0, sizeof(player_resp));
         bool player_http_ok = fetch_player_metadata_json(curl, video_id, &player_resp);
-        ok = innertube_parse_original_title_fallback(oembed_resp.data, oembed_resp.len,
-                                                     oembed_http_ok,
-                                                     player_resp.data, player_resp.len,
-                                                     player_http_ok, out, out_cap);
+        ok = player_http_ok &&
+             innertube_parse_player_title_json(player_resp.data, player_resp.len, out, out_cap);
         http_response_free(&player_resp);
     }
-    http_response_free(&oembed_resp);
-    if (!ok) {
-        if (out_cap > 0) out[0] = '\0';
+    if (!ok || !out[0]) {
+        out[0] = '\0';
         return false;
     }
-
-    orig_cache_lock();
-    size_t slot;
-    if (g_orig_cache_count < ORIGINAL_TITLE_CACHE_SIZE) {
-        slot = g_orig_cache_count++;
-    } else {
-        slot = g_orig_cache_next++ % ORIGINAL_TITLE_CACHE_SIZE;
-    }
-    snprintf(g_orig_cache[slot].video_id, sizeof(g_orig_cache[slot].video_id), "%s", video_id);
-    snprintf(g_orig_cache[slot].title, sizeof(g_orig_cache[slot].title), "%s", out);
-    orig_cache_unlock();
+    orig_cache_store(video_id, out);
     return true;
 }
 
@@ -1631,18 +1666,28 @@ bool innertube_resolve_original_metadata(CURL *curl, const char *video_id, char 
     HttpResponse player_resp;
     memset(&player_resp, 0, sizeof(player_resp));
     bool player_http_ok = fetch_player_metadata_json(curl, video_id, &player_resp);
-    bool ok = player_http_ok && innertube_parse_player_metadata_json(
-                                    player_resp.data, player_resp.len,
-                                    out_title, title_cap, out_description);
+    if (player_http_ok) {
+        innertube_parse_player_metadata_json(player_resp.data, player_resp.len,
+                                             out_title, title_cap, out_description);
+    }
     http_response_free(&player_resp);
-    if (!ok) {
-        if (out_title && title_cap > 0) out_title[0] = '\0';
-        if (out_description) {
-            free(*out_description);
-            *out_description = NULL;
+
+    if (out_title[0]) {
+        orig_cache_store(video_id, out_title);
+    } else if (!orig_cache_lookup(video_id, out_title, title_cap)) {
+        if (fetch_oembed_original_title(curl, video_id, out_title, title_cap) && out_title[0]) {
+            orig_cache_store(video_id, out_title);
         }
     }
-    return ok;
+
+    bool has_desc = *out_description && (*out_description)[0];
+    if (out_title[0] || has_desc) {
+        return true;
+    }
+    out_title[0] = '\0';
+    free(*out_description);
+    *out_description = NULL;
+    return false;
 }
 
 static char *extract_xml_tag_text(const char *block, const char *block_end, const char *tag) {

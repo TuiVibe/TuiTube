@@ -965,6 +965,10 @@ static void test_http_pool_detail_gen_independence(void) {
     http_pool_set_active_gen(pool, 10);
     http_pool_set_active_detail_gen(pool, 1);
 
+    assert(http_pool_should_cancel_detail(pool, 0));
+    assert(!http_pool_should_cancel_detail(pool, 1));
+    assert(!http_pool_should_cancel_detail(NULL, 0));
+
     int ran_stale_search = 0;
     int ran_stale_detail = 0;
     int ran_valid_detail = 0;
@@ -2194,38 +2198,82 @@ static void test_copy_description_gating_and_player_opt_out(void) {
     media_item_free_fields(&item);
 }
 
-static void test_player_view_hides_resolved_original(void) {
+static void test_row_freshness_text_filtering(void) {
+    assert(media_item_row_freshness_text(NULL) == NULL);
+
+    MediaItem it = {0};
+    it.kind = ITEM_VIDEO;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    it.published_text = tt_strdup("");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("   \t ");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("Nov 26, 2026");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("2026-07-08");
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("3 days ago");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("  20 minutes ago");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    free(it.published_text);
+    it.published_text = tt_strdup("3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c");
+    assert(media_item_row_freshness_text(&it) == it.published_text);
+
+    it.kind = ITEM_CHANNEL;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    it.kind = ITEM_PLAYLIST;
+    assert(media_item_row_freshness_text(&it) == NULL);
+
+    media_item_free_fields(&it);
+}
+
+static void test_player_title_selection_opt_out(void) {
     MediaItem row = {0};
     row.kind = ITEM_VIDEO;
     snprintf(row.id, sizeof(row.id), "viewVid01");
     row.title = tt_strdup("Localized view title");
     row.original_title = tt_strdup("Original view title");
 
-    /* The production helper hands play hooks a shallow view whose `title` is
-       the displayed title and whose original field is cleared, so an untouched
-       consumer that reads `video->title` still honours the opt-out. */
-    MediaItem view;
-    player_make_play_view(&row, false, &view);
-    assert(view.title == row.title);
-    assert(view.original_title == NULL);
-    assert(strcmp(view.title, "Localized view title") == 0);
-    assert(strcmp(player_video_title(&view), "Localized view title") == 0);
-    assert(strcmp(row.original_title, "Original view title") == 0);
+    assert(strcmp(player_video_title_for(&row, false), "Localized view title") == 0);
+    assert(strcmp(player_video_title_for(&row, true), "Original view title") == 0);
 
-    player_make_play_view(&row, true, &view);
-    assert(view.title == row.original_title);
-    assert(view.original_title == NULL);
-    assert(strcmp(view.title, "Original view title") == 0);
-    assert(strcmp(player_video_title(&view), "Original view title") == 0);
-    assert(strcmp(row.original_title, "Original view title") == 0);
+    char *mpv_arg = NULL;
+    char *vlc_arg = NULL;
+    assert(player_build_title_args_for(&row, false, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Localized view title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Localized view title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
 
-    memset(&view, 0x7f, sizeof(view));
-    player_make_play_view(NULL, true, &view);
-    assert(view.kind == ITEM_VIDEO);
-    assert(view.id[0] == '\0');
-    assert(view.title == NULL);
-    assert(view.original_title == NULL);
-    player_make_play_view(&row, true, NULL);
+    assert(player_build_title_args_for(&row, true, &mpv_arg, &vlc_arg));
+    assert(strcmp(mpv_arg, "--force-media-title=Original view title") == 0);
+    assert(strcmp(vlc_arg, "--meta-title=Original view title") == 0);
+    free(mpv_arg);
+    free(vlc_arg);
+
+    free(row.title);
+    row.title = NULL;
+    assert(strcmp(player_video_title_for(&row, false), "viewVid01") == 0);
+    assert(strcmp(player_video_title_for(&row, true), "Original view title") == 0);
+
+    assert(player_video_title_for(NULL, true) == NULL);
+    assert(player_video_title_for(NULL, false) == NULL);
+    assert(!player_build_title_args_for(NULL, true, &mpv_arg, &vlc_arg));
+    assert(mpv_arg == NULL && vlc_arg == NULL);
 
     media_item_free_fields(&row);
 }
@@ -2426,6 +2474,14 @@ static void test_url_scan_long_token(void) {
     at_cap[CAP_BYTES] = '\0';
     assert(tt_find_url_spans(at_cap, spans, 4) == 1);
     free(at_cap);
+
+    assert(tt_find_url_spans("https://example.com/path?u=other.com...", spans, 4) == 0);
+    n = tt_find_url_spans("https://example.com/path?u=other.com... https://good.example/ok",
+                          spans, 4);
+    assert(n == 1);
+    assert(tt_url_from_span("https://example.com/path?u=other.com... https://good.example/ok",
+                            spans[0], url, sizeof(url)));
+    assert(strcmp(url, "https://good.example/ok") == 0);
 }
 
 static void test_url_link_rect_geometry(void) {
@@ -2990,8 +3046,9 @@ int main(void) {
     RUN_TEST(test_original_opt_out_display_and_merge);
     RUN_TEST(test_background_title_patch_is_field_only);
     RUN_TEST(test_detail_merge_preserves_relative_publish_text);
+    RUN_TEST(test_row_freshness_text_filtering);
     RUN_TEST(test_copy_description_gating_and_player_opt_out);
-    RUN_TEST(test_player_view_hides_resolved_original);
+    RUN_TEST(test_player_title_selection_opt_out);
     RUN_TEST(test_desc_link_hit_translation_and_clipping);
     RUN_TEST(test_url_link_rect_geometry);
     RUN_TEST(test_history_original_title_roundtrip);

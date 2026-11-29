@@ -185,7 +185,6 @@ static void free_next_res(void *p) {
 }
 
 static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
-    (void)gen; (void)pool;
     NextJobReq *req = arg;
     NextJobRes *res = calloc(1, sizeof(NextJobRes));
     if (!res) return NULL;
@@ -197,7 +196,9 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
                              req->continuation ? NULL : &res->details,
                              req->load_list ? &res->recommended : NULL,
                              res->error, sizeof(res->error));
-    if (res->ok && req->original_titles && res->details.id[0]) {
+    if (res->ok && req->original_titles && res->details.id[0] &&
+        !(req->load_list ? http_pool_should_cancel(pool, gen)
+                         : http_pool_should_cancel_detail(pool, gen))) {
         char orig[512];
         char *orig_desc = NULL;
         if (innertube_resolve_original_metadata(curl, res->details.id, orig, sizeof(orig),
@@ -211,14 +212,6 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
                 res->details.original_description = orig_desc;
             } else {
                 free(orig_desc);
-            }
-        }
-        if (!res->details.original_title || !res->details.original_title[0]) {
-            char fallback[512];
-            if (innertube_resolve_original_title(curl, res->details.id, fallback,
-                                                 sizeof(fallback))) {
-                free(res->details.original_title);
-                res->details.original_title = tt_strdup(fallback);
             }
         }
     }
@@ -745,10 +738,8 @@ static void cb_activate_item(void *ctx, size_t index) {
     MediaItem *it = &ml->items[index];
 
     if (it->kind == ITEM_VIDEO) {
-        MediaItem playback;
-        player_make_play_view(it, app->cfg.original_titles, &playback);
         char err[256] = {0};
-        if (app->play_fn && app->play_fn(app->play_ctx, &app->cfg, &playback, err, sizeof(err))) {
+        if (app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err))) {
             const char *pname = app->player_label[0]
                                     ? app->player_label
                                     : (app->cfg.player_path ? app->cfg.player_path : "mpv");
@@ -1109,6 +1100,151 @@ void *app_notify_handle(const AppState *app) {
     return http_pool_notify_handle(app->pool);
 }
 
+static void handle_list_job_result(AppState *app, const HttpResult *res) {
+    if (res->request_gen != app->list_gen || !res->data) return;
+    ListJobRes *lr = res->data;
+    ui_set_busy(app->ui, false);
+    if (lr->ok) {
+        ui_set_error(app->ui, NULL);
+        size_t title_start = 0;
+        if (lr->append) {
+            MediaList *cur = ui_get_list(app->ui);
+            if (cur) title_start = cur->count;
+        }
+        ui_set_list(app->ui, &lr->list, lr->append);
+        if (!lr->append) {
+            sync_selected_item_details(app);
+        }
+        enqueue_original_title_jobs_from(app, title_start);
+        ui_set_status(app->ui, "Loaded %zu items", ui_get_list(app->ui)->count);
+    } else {
+        const char *emsg = lr->error[0] ? lr->error : "Request failed";
+        ui_set_loading_more(app->ui, false);
+        if (!lr->append) {
+            MediaList empty;
+            media_list_init(&empty);
+            empty.heading = tt_strdup(app->last_heading ? app->last_heading : "Error");
+            ui_set_list(app->ui, &empty, false);
+            sync_selected_item_details(app);
+            ui_set_error(app->ui, emsg);
+        }
+        ui_set_status(app->ui, "%s", emsg);
+    }
+}
+
+static void handle_original_title_result(AppState *app, const HttpResult *res,
+                                         bool *history_dirty) {
+    OriginalTitleJobRes *ot = res->data;
+    if (!ot || !ot->ok || res->request_gen != app->list_gen ||
+        !ot->video_id[0] || !ot->title[0]) {
+        return;
+    }
+    bool applied = false;
+    MediaList *list = ui_get_list(app->ui);
+    if (list) {
+        for (size_t i = 0; i < list->count; i++) {
+            MediaItem *it = &list->items[i];
+            if (it->kind == ITEM_VIDEO && strcmp(it->id, ot->video_id) == 0) {
+                if (media_item_set_original_title(it, ot->title)) {
+                    applied = true;
+                }
+                break;
+            }
+        }
+    }
+    if (ui_set_detail_original_title(app->ui, ot->video_id, ot->title)) {
+        applied = true;
+    }
+    for (size_t i = 0; i < app->history.count; i++) {
+        HistoryEntry *h = &app->history.items[i];
+        if (strcmp(h->video_id, ot->video_id) == 0 &&
+            (!h->original_title || !h->original_title[0])) {
+            free(h->original_title);
+            h->original_title = tt_strdup(ot->title);
+            *history_dirty = true;
+            break;
+        }
+    }
+    if (applied) wayland_request_redraw(app->wl);
+}
+
+static void handle_next_job_result(AppState *app, const HttpResult *res) {
+    NextJobRes *nr = res->data;
+    if (!nr) return;
+    if (nr->load_list && res->request_gen == app->list_gen) {
+        ui_set_busy(app->ui, false);
+        if (nr->ok) {
+            ui_set_error(app->ui, NULL);
+            size_t title_start = 0;
+            if (nr->append) {
+                MediaList *cur = ui_get_list(app->ui);
+                if (cur) title_start = cur->count;
+            }
+            ui_set_list(app->ui, &nr->recommended, nr->append);
+            if (!nr->append && nr->details.id[0]) {
+                ui_set_detail_item(app->ui, &nr->details);
+            }
+            enqueue_original_title_jobs_from(app, title_start);
+            ui_set_status(app->ui, "Loaded %zu recommended videos",
+                          ui_get_list(app->ui)->count);
+        } else {
+            const char *emsg = nr->error[0] ? nr->error : "Failed loading video";
+            ui_set_loading_more(app->ui, false);
+            if (!nr->append) {
+                MediaList empty;
+                media_list_init(&empty);
+                empty.heading = tt_strdup("Recommended");
+                ui_set_list(app->ui, &empty, false);
+                sync_selected_item_details(app);
+                ui_set_error(app->ui, emsg);
+            }
+            ui_set_status(app->ui, "%s", emsg);
+        }
+    } else if (!nr->load_list && res->request_gen == app->detail_gen) {
+        if (nr->ok && nr->details.id[0]) {
+            ui_set_detail_item(app->ui, &nr->details);
+        }
+    }
+}
+
+static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
+    ResolveJobRes *rr = res->data;
+    if (res->request_gen != app->list_gen || !rr) return;
+    if (rr->ok) {
+        if (rr->parsed.kind == URL_VIDEO) {
+            submit_next(app, rr->parsed.id, NULL, true, false, false);
+        } else {
+            ui_set_busy(app->ui, false);
+            ui_set_error(app->ui, NULL);
+            app->view_mode = MODE_BROWSE;
+            app->has_view = true;
+            free(app->last_browse_id);
+            app->last_browse_id = tt_strdup(rr->parsed.id);
+            free(app->last_browse_params);
+            app->last_browse_params = (rr->parsed.kind == URL_CHANNEL)
+                                          ? tt_strdup(rr->parsed.prefer_live_tab
+                                                          ? INNERTUBE_CHAN_STREAMS_PARAMS
+                                                          : INNERTUBE_CHAN_VIDEOS_PARAMS)
+                                          : NULL;
+            ui_set_list(app->ui, &rr->list, false);
+            sync_ui_nav(app);
+            sync_selected_item_details(app);
+            enqueue_original_title_jobs_from(app, 0);
+            ui_set_status(app->ui, "Loaded %zu items", ui_get_list(app->ui)->count);
+        }
+    } else {
+        const char *emsg = rr->error[0] ? rr->error : "URL resolve failed";
+        ui_set_busy(app->ui, false);
+        MediaList empty;
+        media_list_init(&empty);
+        empty.heading = tt_strdup(app->last_heading ? app->last_heading : "Error");
+        ui_set_list(app->ui, &empty, false);
+        sync_selected_item_details(app);
+        ui_set_error(app->ui, emsg);
+        ui_set_status(app->ui, "%s", emsg);
+    }
+}
+
 void app_process_async_results(AppState *app) {
     if (!app || !app->pool || !app->ui) return;
     http_pool_drain_notify(app->pool);
@@ -1123,157 +1259,31 @@ void app_process_async_results(AppState *app) {
             continue;
         }
 
-        if (res.job_type == JOB_THUMBNAIL) {
-            ThumbJobRes *tr = res.data;
-            if (tr && tr->key) {
-                cairo_surface_t *surf = tr->ok ? image_buffer_to_cairo(&tr->img) : NULL;
-                ui_on_thumb_loaded(app->ui, tr->key, surf);
-                if (surf) cairo_surface_destroy(surf);
-            }
-        } else if (res.job_type == JOB_SEARCH || res.job_type == JOB_BROWSE || res.job_type == JOB_FEED) {
-            if (res.request_gen == app->list_gen && res.data) {
-                ListJobRes *lr = res.data;
-                ui_set_busy(app->ui, false);
-                if (lr->ok) {
-                    ui_set_error(app->ui, NULL);
-                    size_t title_start = 0;
-                    if (lr->append) {
-                        MediaList *cur = ui_get_list(app->ui);
-                        if (cur) title_start = cur->count;
-                    }
-                    ui_set_list(app->ui, &lr->list, lr->append);
-                    if (!lr->append) {
-                        sync_selected_item_details(app);
-                    }
-                    enqueue_original_title_jobs_from(app, title_start);
-                    ui_set_status(app->ui, "Loaded %zu items", ui_get_list(app->ui)->count);
-                } else {
-                    const char *emsg = lr->error[0] ? lr->error : "Request failed";
-                    ui_set_loading_more(app->ui, false);
-                    if (!lr->append) {
-                        MediaList empty;
-                        media_list_init(&empty);
-                        empty.heading = tt_strdup(app->last_heading ? app->last_heading : "Error");
-                        ui_set_list(app->ui, &empty, false);
-                        sync_selected_item_details(app);
-                        ui_set_error(app->ui, emsg);
-                    }
-                    ui_set_status(app->ui, "%s", emsg);
+        switch (res.job_type) {
+            case JOB_THUMBNAIL: {
+                ThumbJobRes *tr = res.data;
+                if (tr && tr->key) {
+                    cairo_surface_t *surf = tr->ok ? image_buffer_to_cairo(&tr->img) : NULL;
+                    ui_on_thumb_loaded(app->ui, tr->key, surf);
+                    if (surf) cairo_surface_destroy(surf);
                 }
+                break;
             }
-        } else if (res.job_type == JOB_DETAIL) {
-            NextJobRes *nr = res.data;
-            if (nr && res.request_gen == app->detail_gen && nr->ok && nr->details.id[0]) {
-                ui_set_detail_item(app->ui, &nr->details);
-            }
-        } else if (res.job_type == JOB_ORIGINAL_TITLE) {
-            OriginalTitleJobRes *ot = res.data;
-            if (ot && ot->ok && res.request_gen == app->list_gen && ot->video_id[0] && ot->title[0]) {
-                bool applied = false;
-                MediaList *list = ui_get_list(app->ui);
-                if (list) {
-                    for (size_t i = 0; i < list->count; i++) {
-                        MediaItem *it = &list->items[i];
-                        if (it->kind == ITEM_VIDEO && strcmp(it->id, ot->video_id) == 0) {
-                            if (!it->original_title || !it->original_title[0]) {
-                                free(it->original_title);
-                                it->original_title = tt_strdup(ot->title);
-                                applied = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if (ui_set_detail_original_title(app->ui, ot->video_id, ot->title)) {
-                    applied = true;
-                }
-                for (size_t i = 0; i < app->history.count; i++) {
-                    HistoryEntry *h = &app->history.items[i];
-                    if (strcmp(h->video_id, ot->video_id) == 0 &&
-                        (!h->original_title || !h->original_title[0])) {
-                        free(h->original_title);
-                        h->original_title = tt_strdup(ot->title);
-                        history_dirty = true;
-                        break;
-                    }
-                }
-                if (applied) wayland_request_redraw(app->wl);
-            }
-        } else if (res.job_type == JOB_NEXT) {
-            NextJobRes *nr = res.data;
-            if (nr) {
-                if (nr->load_list && res.request_gen == app->list_gen) {
-                    ui_set_busy(app->ui, false);
-                    if (nr->ok) {
-                        ui_set_error(app->ui, NULL);
-                        size_t title_start = 0;
-                        if (nr->append) {
-                            MediaList *cur = ui_get_list(app->ui);
-                            if (cur) title_start = cur->count;
-                        }
-                        ui_set_list(app->ui, &nr->recommended, nr->append);
-                        if (!nr->append && nr->details.id[0]) {
-                            ui_set_detail_item(app->ui, &nr->details);
-                        }
-                        enqueue_original_title_jobs_from(app, title_start);
-                        ui_set_status(app->ui, "Loaded %zu recommended videos",
-                                      ui_get_list(app->ui)->count);
-                    } else {
-                        const char *emsg = nr->error[0] ? nr->error : "Failed loading video";
-                        ui_set_loading_more(app->ui, false);
-                        if (!nr->append) {
-                            MediaList empty;
-                            media_list_init(&empty);
-                            empty.heading = tt_strdup("Recommended");
-                            ui_set_list(app->ui, &empty, false);
-                            sync_selected_item_details(app);
-                            ui_set_error(app->ui, emsg);
-                        }
-                        ui_set_status(app->ui, "%s", emsg);
-                    }
-                } else if (!nr->load_list && res.request_gen == app->detail_gen) {
-                    if (nr->ok && nr->details.id[0]) {
-                        ui_set_detail_item(app->ui, &nr->details);
-                    }
-                }
-            }
-        } else if (res.job_type == JOB_RESOLVE_URL) {
-            ResolveJobRes *rr = res.data;
-            if (res.request_gen == app->list_gen && rr) {
-                if (rr->ok) {
-                    if (rr->parsed.kind == URL_VIDEO) {
-                        submit_next(app, rr->parsed.id, NULL, true, false, false);
-                    } else {
-                        ui_set_busy(app->ui, false);
-                        ui_set_error(app->ui, NULL);
-                        app->view_mode = MODE_BROWSE;
-                        app->has_view = true;
-                        free(app->last_browse_id);
-                        app->last_browse_id = tt_strdup(rr->parsed.id);
-                        free(app->last_browse_params);
-                        app->last_browse_params = (rr->parsed.kind == URL_CHANNEL)
-                                                      ? tt_strdup(rr->parsed.prefer_live_tab
-                                                                      ? INNERTUBE_CHAN_STREAMS_PARAMS
-                                                                      : INNERTUBE_CHAN_VIDEOS_PARAMS)
-                                                      : NULL;
-                        ui_set_list(app->ui, &rr->list, false);
-                        sync_ui_nav(app);
-                        sync_selected_item_details(app);
-                        enqueue_original_title_jobs_from(app, 0);
-                        ui_set_status(app->ui, "Loaded %zu items", ui_get_list(app->ui)->count);
-                    }
-                } else {
-                    const char *emsg = rr->error[0] ? rr->error : "URL resolve failed";
-                    ui_set_busy(app->ui, false);
-                    MediaList empty;
-                    media_list_init(&empty);
-                    empty.heading = tt_strdup(app->last_heading ? app->last_heading : "Error");
-                    ui_set_list(app->ui, &empty, false);
-                    sync_selected_item_details(app);
-                    ui_set_error(app->ui, emsg);
-                    ui_set_status(app->ui, "%s", emsg);
-                }
-            }
+            case JOB_SEARCH:
+            case JOB_BROWSE:
+            case JOB_FEED:
+                handle_list_job_result(app, &res);
+                break;
+            case JOB_DETAIL:
+            case JOB_NEXT:
+                handle_next_job_result(app, &res);
+                break;
+            case JOB_ORIGINAL_TITLE:
+                handle_original_title_result(app, &res, &history_dirty);
+                break;
+            case JOB_RESOLVE_URL:
+                handle_resolve_job_result(app, &res);
+                break;
         }
         http_result_free(&res);
     }

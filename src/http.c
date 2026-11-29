@@ -305,17 +305,26 @@ static void worker_main_impl(HttpPool *pool) {
             break;
         }
 
-        /* Priority: pick earliest non-thumbnail job first, else earliest job */
+        /* Priority: interactive > background original-title > thumbnail */
         size_t pick = 0;
-        bool found_interactive = false;
+        size_t title_pick = 0;
+        bool has_title = false;
+        bool has_interactive = false;
         for (size_t i = 0; i < pool->job_count; i++) {
-            if (pool->jobs[i].type != JOB_THUMBNAIL) {
+            HttpJobType t = pool->jobs[i].type;
+            if (t != JOB_ORIGINAL_TITLE && t != JOB_THUMBNAIL) {
                 pick = i;
-                found_interactive = true;
+                has_interactive = true;
                 break;
             }
+            if (!has_title && t == JOB_ORIGINAL_TITLE) {
+                title_pick = i;
+                has_title = true;
+            }
         }
-        (void)found_interactive;
+        if (!has_interactive && has_title) {
+            pick = title_pick;
+        }
 
         QueuedJob job = pool->jobs[pick];
         if (pick + 1 < pool->job_count) {
@@ -507,6 +516,39 @@ void http_pool_drain_notify(HttpPool *pool) {
 #endif
 }
 
+static void remove_queued_job_locked(HttpPool *pool, size_t idx) {
+    if (pool->jobs[idx].free_arg) pool->jobs[idx].free_arg(pool->jobs[idx].arg);
+    if (idx + 1 < pool->job_count) {
+        memmove(&pool->jobs[idx], &pool->jobs[idx + 1],
+                (pool->job_count - idx - 1) * sizeof(QueuedJob));
+    }
+    pool->job_count--;
+}
+
+static bool evict_one_job_locked(HttpPool *pool) {
+    for (size_t i = 0; i < pool->job_count; i++) {
+        if (pool->jobs[i].type == JOB_THUMBNAIL) {
+            remove_queued_job_locked(pool, i);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < pool->job_count; i++) {
+        if (pool->jobs[i].type == JOB_DETAIL &&
+            pool->jobs[i].request_gen < pool->active_detail_gen) {
+            remove_queued_job_locked(pool, i);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < pool->job_count; i++) {
+        if (pool->jobs[i].type == JOB_ORIGINAL_TITLE &&
+            pool->jobs[i].request_gen < pool->active_gen) {
+            remove_queued_job_locked(pool, i);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
                       void *arg, HttpWorkFn work_fn,
                       HttpFreeFn free_arg, HttpFreeFn free_res) {
@@ -522,41 +564,10 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
         return false;
     }
 
-    if (pool->job_count >= HTTP_JOB_QUEUE_CAP) {
-        /* Evict oldest thumbnail job to make room */
-        bool evicted = false;
-        for (size_t i = 0; i < pool->job_count; i++) {
-            if (pool->jobs[i].type == JOB_THUMBNAIL) {
-                if (pool->jobs[i].free_arg) pool->jobs[i].free_arg(pool->jobs[i].arg);
-                if (i + 1 < pool->job_count) {
-                    memmove(&pool->jobs[i], &pool->jobs[i + 1],
-                            (pool->job_count - i - 1) * sizeof(QueuedJob));
-                }
-                pool->job_count--;
-                evicted = true;
-                break;
-            }
-        }
-        if (!evicted) {
-            for (size_t i = 0; i < pool->job_count; i++) {
-                if (pool->jobs[i].type == JOB_DETAIL &&
-                    pool->jobs[i].request_gen < pool->active_detail_gen) {
-                    if (pool->jobs[i].free_arg) pool->jobs[i].free_arg(pool->jobs[i].arg);
-                    if (i + 1 < pool->job_count) {
-                        memmove(&pool->jobs[i], &pool->jobs[i + 1],
-                                (pool->job_count - i - 1) * sizeof(QueuedJob));
-                    }
-                    pool->job_count--;
-                    evicted = true;
-                    break;
-                }
-            }
-        }
-        if (!evicted) {
-            pool_unlock(pool);
-            if (free_arg && arg) free_arg(arg);
-            return false;
-        }
+    if (pool->job_count >= HTTP_JOB_QUEUE_CAP && !evict_one_job_locked(pool)) {
+        pool_unlock(pool);
+        if (free_arg && arg) free_arg(arg);
+        return false;
     }
 
     pool->jobs[pool->job_count++] = (QueuedJob){
@@ -606,6 +617,14 @@ bool http_pool_should_cancel(HttpPool *pool, uint64_t request_gen) {
     if (!pool) return false;
     pool_lock(pool);
     bool cancel = pool->stop || (request_gen < pool->active_gen);
+    pool_unlock(pool);
+    return cancel;
+}
+
+bool http_pool_should_cancel_detail(HttpPool *pool, uint64_t detail_gen) {
+    if (!pool) return false;
+    pool_lock(pool);
+    bool cancel = pool->stop || (detail_gen < pool->active_detail_gen);
     pool_unlock(pool);
     return cancel;
 }

@@ -72,12 +72,36 @@ bool media_item_has_description_for(const MediaItem *it, bool use_original) {
     return desc && desc[0];
 }
 
+const char *media_item_row_freshness_text(const MediaItem *it) {
+    if (!it || it->kind != ITEM_VIDEO || !it->published_text || !it->published_text[0]) {
+        return NULL;
+    }
+    const char *p = it->published_text;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') return NULL;
+    for (const char *q = p; q[0] && q[1] && q[2] && q[3]; q++) {
+        if (isdigit((unsigned char)q[0]) &&
+            isdigit((unsigned char)q[1]) &&
+            isdigit((unsigned char)q[2]) &&
+            isdigit((unsigned char)q[3])) {
+            return NULL;
+        }
+    }
+    return it->published_text;
+}
+
 bool media_item_set_original_title(MediaItem *it, const char *title) {
     if (!it || !title || !title[0]) return false;
     if (it->original_title && it->original_title[0]) return false;
     free(it->original_title);
     it->original_title = tt_strdup(title);
     return it->original_title != NULL;
+}
+
+static bool is_nonblank_str(const char *s) {
+    if (!s) return false;
+    while (*s && isspace((unsigned char)*s)) s++;
+    return *s != '\0';
 }
 
 static void replace_if_nonempty(char **dst, const char *src) {
@@ -87,7 +111,20 @@ static void replace_if_nonempty(char **dst, const char *src) {
     }
 }
 
-void media_item_merge_details(MediaItem *dst, const MediaItem *src) {
+static void set_if_empty(char **dst, const char *src) {
+    if ((!(*dst) || !(*dst)[0]) && src && src[0]) {
+        free(*dst);
+        *dst = tt_strdup(src);
+    }
+}
+
+static void sync_nonempty_pair(char **a, char **b) {
+    set_if_empty(a, *b);
+    set_if_empty(b, *a);
+}
+
+static void merge_media_details_internal(MediaItem *dst, const MediaItem *src,
+                                         bool preserve_nonblank_published) {
     if (!dst || !src) return;
     replace_if_nonempty(&dst->title, src->title);
     replace_if_nonempty(&dst->original_title, src->original_title);
@@ -95,73 +132,40 @@ void media_item_merge_details(MediaItem *dst, const MediaItem *src) {
     replace_if_nonempty(&dst->author, src->author);
     replace_if_nonempty(&dst->author_id, src->author_id);
     replace_if_nonempty(&dst->view_count_text, src->view_count_text);
-    replace_if_nonempty(&dst->published_text, src->published_text);
+    if (!preserve_nonblank_published || !is_nonblank_str(dst->published_text)) {
+        replace_if_nonempty(&dst->published_text, src->published_text);
+    }
     replace_if_nonempty(&dst->description, src->description);
-    if ((!dst->duration_text || !dst->duration_text[0]) && src->duration_text && src->duration_text[0]) {
-        free(dst->duration_text);
-        dst->duration_text = tt_strdup(src->duration_text);
-    }
-    if ((!dst->thumbnail_url || !dst->thumbnail_url[0]) && src->thumbnail_url && src->thumbnail_url[0]) {
-        free(dst->thumbnail_url);
-        dst->thumbnail_url = tt_strdup(src->thumbnail_url);
-    }
+    set_if_empty(&dst->duration_text, src->duration_text);
+    set_if_empty(&dst->thumbnail_url, src->thumbnail_url);
     dst->is_live = dst->is_live || src->is_live;
     dst->is_members_only = dst->is_members_only || src->is_members_only;
     dst->details_loaded = dst->details_loaded || src->details_loaded;
+}
+
+void media_item_merge_details(MediaItem *dst, const MediaItem *src) {
+    merge_media_details_internal(dst, src, false);
 }
 
 bool media_item_apply_detail_merge(MediaItem *selected, MediaItem *detail_item,
                                    bool has_detail_item, const MediaItem *detail) {
     if (!detail_item || !detail) return has_detail_item;
     if (selected) {
-        char *row_published = selected->published_text;
-        selected->published_text = NULL;
-        media_item_merge_details(selected, detail);
-        const char *row_published_text = row_published;
-        while (row_published_text && isspace((unsigned char)*row_published_text)) {
-            row_published_text++;
-        }
-        if (row_published_text && row_published_text[0]) {
-            free(selected->published_text);
-            selected->published_text = row_published;
-        } else {
-            free(row_published);
-        }
-        if (!has_detail_item || strcmp(detail_item->id, detail->id) != 0) {
-            media_item_free_fields(detail_item);
-            media_item_copy(detail_item, selected);
+        merge_media_details_internal(selected, detail, true);
+    }
+    if (!has_detail_item || strcmp(detail_item->id, detail->id) != 0) {
+        media_item_free_fields(detail_item);
+        media_item_copy(detail_item, selected ? selected : detail);
+        if (selected) {
             replace_if_nonempty(&detail_item->published_text, detail->published_text);
-        } else {
-            media_item_merge_details(detail_item, detail);
         }
     } else {
-        if (!has_detail_item || strcmp(detail_item->id, detail->id) != 0) {
-            media_item_free_fields(detail_item);
-            media_item_copy(detail_item, detail);
-        } else {
-            media_item_merge_details(detail_item, detail);
-        }
-        detail_item->details_loaded = true;
+        media_item_merge_details(detail_item, detail);
     }
+    detail_item->details_loaded = true;
     if (selected) {
-        if ((!selected->original_title || !selected->original_title[0]) &&
-            detail_item->original_title && detail_item->original_title[0]) {
-            free(selected->original_title);
-            selected->original_title = tt_strdup(detail_item->original_title);
-        } else if ((!detail_item->original_title || !detail_item->original_title[0]) &&
-                   selected->original_title && selected->original_title[0]) {
-            free(detail_item->original_title);
-            detail_item->original_title = tt_strdup(selected->original_title);
-        }
-        if ((!selected->original_description || !selected->original_description[0]) &&
-            detail_item->original_description && detail_item->original_description[0]) {
-            free(selected->original_description);
-            selected->original_description = tt_strdup(detail_item->original_description);
-        } else if ((!detail_item->original_description || !detail_item->original_description[0]) &&
-                   selected->original_description && selected->original_description[0]) {
-            free(detail_item->original_description);
-            detail_item->original_description = tt_strdup(selected->original_description);
-        }
+        sync_nonempty_pair(&selected->original_title, &detail_item->original_title);
+        sync_nonempty_pair(&selected->original_description, &detail_item->original_description);
     }
     return true;
 }
