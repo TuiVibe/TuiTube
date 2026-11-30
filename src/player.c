@@ -1270,7 +1270,7 @@ void player_map_download_format(const char *video_format, bool allow_hdr, bool a
     if (end == fmt || h <= 0 || h > 8640) {
         h = 1080;
     }
-    snprintf(out, out_cap, "best[height<=%ld]/best", h);
+    snprintf(out, out_cap, "best[height<=%ld][ext=mp4]/best[height<=%ld]/best", h, h);
 }
 
 const char *player_video_title(const MediaItem *video) {
@@ -1981,8 +1981,10 @@ bool player_poll_download_progress(void) {
 
 bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
                            char *out_dir_buf, size_t out_dir_cap,
+                           bool *out_ffmpeg_present,
                            char *err_buf, size_t err_cap) {
     if (out_dir_buf && out_dir_cap > 0) out_dir_buf[0] = '\0';
+    if (out_ffmpeg_present) *out_ffmpeg_present = false;
     if (!cfg || !video || video->kind != ITEM_VIDEO || !video->id[0]) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
         return false;
@@ -2072,6 +2074,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     char ytdl_fmt[512];
     player_map_download_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
                                ffmpeg_dir != NULL, ytdl_fmt, sizeof(ytdl_fmt));
+    if (out_ffmpeg_present) *out_ffmpeg_present = (ffmpeg_dir != NULL);
 
 #ifdef _WIN32
     if (resolved_ytdlp) {

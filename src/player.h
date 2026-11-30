@@ -56,6 +56,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
 
 bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
                            char *out_dir_buf, size_t out_dir_cap,
+                           bool *out_ffmpeg_present,
                            char *err_buf, size_t err_cap);
 bool player_is_downloading(const char *video_id);
 bool player_get_download_progress(const char *video_id, double *out_progress);

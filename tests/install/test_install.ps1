@@ -12,6 +12,7 @@ $script:Fail = 0
 $script:Case = $null
 $script:LastOut = $null
 $script:LastErr = $null
+$script:OriginalPath = $env:PATH
 
 function Write-Ok([string]$Label) {
     $script:Pass++
@@ -103,6 +104,7 @@ function New-Release([string]$Version, [string]$Dir) {
         'LICENSE' = 'MIT'
         'docs/CONFIGURATION.md' = '# config'
         'examples/tuitube.json' = '{}'
+        'tuitube.ico' = 'fixture ico'
     }
     if ($script:ArchiveKind -eq 'bundled') {
         $entries['mpv.exe'] = 'fixture mpv'
@@ -192,6 +194,10 @@ function Setup-Case([string]$Name) {
     $script:Case = $case
     Set-TestEnv $case
     $script:ArchiveKind = 'bundled'
+    $fakeBin = Join-Path $case 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'ffmpeg.cmd'), "@exit /b 0`r`n")
+    $env:PATH = $fakeBin + ';' + $script:OriginalPath
     New-Release 'v0.1.0-test' (Join-Path $case 'release')
     $releases = @(
         [ordered]@{
@@ -232,6 +238,7 @@ function Test-HappyPath {
     $case = Setup-Case 'happy'
     Assert-Exit 'happy path exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     Assert-True 'app exe installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+    Assert-True 'icon installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.ico') -PathType Leaf)
     Assert-True 'shim created' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd'))
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'Start Menu shortcut created' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
@@ -240,6 +247,7 @@ function Test-HappyPath {
     $sc = $shell.CreateShortcut($launcherLnk)
     Assert-Equal 'Start Menu shortcut target' $expectedTarget $sc.TargetPath
     Assert-Equal 'Start Menu shortcut workdir' (Join-Path $case 'root\AppData\Local\TuiTube') $sc.WorkingDirectory
+    Assert-Equal 'Start Menu shortcut icon' ((Join-Path $case 'root\AppData\Local\TuiTube\tuitube.ico') + ',0') $sc.IconLocation
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sc)
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
@@ -326,6 +334,24 @@ function Test-PromptInvalidThenValid {
     Assert-True 'invalid then valid installs app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
 }
 
+function Test-FfmpegPromptDefaultYes {
+    $case = Setup-Case 'ffmpeg-default'
+    Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd') -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $case 'fakebin\winget.cmd'), "@echo off`r`necho %*>>`"$case\winget.log`"`r`nexit /b 0`r`n")
+    Assert-Exit 'ffmpeg default prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'ffmpeg default prompt shown' ($out -like '*Install ffmpeg for higher-quality*')
+    Assert-True 'ffmpeg default invokes package manager' ((Test-Path -LiteralPath (Join-Path $case 'winget.log') -PathType Leaf) -or ((Test-Path -LiteralPath $script:LastOut) -and ([IO.File]::ReadAllText($script:LastOut) -like '*Installing ffmpeg with*')))
+}
+
+function Test-FfmpegPromptNo {
+    $case = Setup-Case 'ffmpeg-no'
+    Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd') -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText((Join-Path $case 'fakebin\winget.cmd'), "@echo off`r`necho %*>>`"$case\winget.log`"`r`nexit /b 0`r`n")
+    Assert-Exit 'ffmpeg No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','','') }
+    Assert-True 'ffmpeg No skips package manager' (-not (Test-Path -LiteralPath (Join-Path $case 'winget.log')))
+}
+
 function Test-PromptFallbackWithoutInput {
     $case = Setup-Case 'prompt-fallback'
     $missingInput = Join-Path $case 'missing-prompt-input.txt'
@@ -407,6 +433,7 @@ function Test-UninstallPreservesData {
     Assert-True 'shim removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'Start Menu shortcut removed on uninstall' (-not (Test-Path -LiteralPath $launcherLnk))
+    Assert-True 'managed icon removed on uninstall' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.ico')))
     Assert-Equal 'config preserved' '{"user":true}' ([IO.File]::ReadAllText((Join-Path $config 'tuitube.json')))
     Assert-Equal 'favorites preserved' 'fav' ([IO.File]::ReadAllText((Join-Path $config 'favlist.json')))
     Assert-Equal 'history preserved' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
@@ -554,6 +581,30 @@ function Test-ReinstallPreservesYtdlpOwnership {
     }
 }
 
+function Test-UpdateDoesNotInvokePackageManager {
+    $case = Setup-Case 'update-no-pm'
+    $fakeBin = Join-Path $case 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'winget.cmd'), "@echo off`r`necho %*>>`"$case\winget.log`"`r`nexit /b 0`r`n")
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'scoop.cmd'), "@echo off`r`necho %*>>`"$case\scoop.log`"`r`nexit /b 0`r`n")
+    $oldPath = $env:PATH
+    $env:PATH = $fakeBin + ';' + $oldPath
+    try {
+        Assert-Exit 'seed install for update no-pm' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        Assert-Exit 'update does not invoke package manager' 0 { Invoke-Installer @('-Update','-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'update made no winget call' (-not (Test-Path -LiteralPath (Join-Path $case 'winget.log')))
+    Assert-True 'update made no scoop call' (-not (Test-Path -LiteralPath (Join-Path $case 'scoop.log')))
+}
+
+function Test-UpdateRejectsInstallFlags {
+    Setup-Case 'update-flags' | Out-Null
+    Assert-Exit 'update with install-ffmpeg exits 2' 2 { Invoke-Installer @('-Update','-InstallFfmpeg','-Yes') }
+    Assert-Exit 'update with no-ytdlp exits 2' 2 { Invoke-Installer @('-Update','-NoYtdlp') }
+}
+
 function Add-FakeYtdlp([string]$CaseDir) {
     $fakeBin = Join-Path $CaseDir 'fakebin'
     New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
@@ -569,6 +620,8 @@ function Get-ScrubbedPath([string]$CaseDir, [string]$PrefixDir) {
         (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0')
     )
     $parts = @()
+    $caseFakeBin = Join-Path $CaseDir 'fakebin'
+    if (Test-Path -LiteralPath $caseFakeBin -PathType Container) { $parts += $caseFakeBin }
     if (-not [string]::IsNullOrEmpty($PrefixDir)) { $parts += $PrefixDir }
     $parts += $kept
     return ($parts -join ';')
@@ -807,6 +860,8 @@ try {
     Test-PromptCancelProceedNoChanges
     Test-PromptYesSkipsPrompts
     Test-PromptInvalidThenValid
+    Test-FfmpegPromptDefaultYes
+    Test-FfmpegPromptNo
     Test-PromptFallbackWithoutInput
     Test-PromptReinstallDeclineLauncherPreserves
     Test-ChecksumMismatch
@@ -821,6 +876,8 @@ try {
     Test-UninstallUnmanagedPreserved
     Test-ManifestMissingRefusesUninstall
     Test-ReinstallPreservesYtdlpOwnership
+    Test-UpdateDoesNotInvokePackageManager
+    Test-UpdateRejectsInstallFlags
     Test-PathYtdlpReusedNotDuplicated
     Test-NoPathYtdlpKeepsManagedBehavior
     Test-ManagedUpgradeKeepsManagedWithPathYtdlp

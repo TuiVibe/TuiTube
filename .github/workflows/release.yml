@@ -55,6 +55,7 @@ jobs:
         run: |
           mkdir -p dist/tuitube-linux-x64/docs dist/tuitube-linux-x64/examples
           cp tuitube tuitube.so README.md LICENSE dist/tuitube-linux-x64/
+          cp assets/tuitube-256.png dist/tuitube-linux-x64/tuitube.png
           cp examples/tuitube.json dist/tuitube-linux-x64/tuitube.json
           cp docs/CONFIGURATION.md dist/tuitube-linux-x64/docs/CONFIGURATION.md
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-linux-x64/examples/
@@ -105,6 +106,7 @@ jobs:
         run: |
           mkdir -p dist/tuitube-windows-x64/docs dist/tuitube-windows-x64/examples
           cp tuitube.exe tuitube.dll README.md LICENSE dist/tuitube-windows-x64/
+          cp assets/tuitube.ico dist/tuitube-windows-x64/tuitube.ico
           cp examples/tuitube.json dist/tuitube-windows-x64/tuitube.json
           cp docs/CONFIGURATION.md dist/tuitube-windows-x64/docs/CONFIGURATION.md
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-windows-x64/examples/

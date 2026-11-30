@@ -104,6 +104,7 @@ case "${1:-}" in
 esac
 exit 0'
     printf 'plugin-%s\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.so"
+    cp "$REPO_ROOT/assets/tuitube-256.png" "$_mr_src/tuitube-linux-x64/tuitube.png"
     printf '{"fixture":"%s"}\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.json"
     printf '# fixture docs\n' > "$_mr_src/tuitube-linux-x64/docs/CONFIGURATION.md"
     printf '{}\n' > "$_mr_src/tuitube-linux-x64/examples/tuitube.json"
@@ -127,6 +128,8 @@ setup_case() {
     export TUITUBE_RELEASES_API_URL TUITUBE_RELEASES_ATOM_URL
     make_release v0.1.0-test "$CASE/release"
     write_executable "$CASE/fakebin/mpv" '#!/bin/sh
+exit 0'
+    write_executable "$CASE/fakebin/ffmpeg" '#!/bin/sh
 exit 0'
     write_executable "$CASE/release-ytdlp/yt-dlp_linux" '#!/bin/sh
 [ "${1:-}" = "--version" ] && printf "2026.01.01\n"
@@ -295,6 +298,8 @@ test_happy_path_and_idempotency() {
     check "PATH shim created" test -L "$CASE/root/bin/tuitube"
     check_eq "PATH shim target" "$CASE/root/data/tuitube/tuitube" "$(readlink "$CASE/root/bin/tuitube")"
     check "managed yt-dlp installed" test -x "$CASE/root/config/tuitube/yt-dlp"
+    check "desktop icon installed" test -f "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
+    check "desktop icon matches shipped asset" cmp -s "$REPO_ROOT/assets/tuitube-256.png" "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
     check "desktop launcher created" test -f "$CASE/root/data/applications/tuitube.desktop"
     sed "s|__EXEC__|$CASE/root/data/tuitube/tuitube|" "$TEST_DIR/fixtures/tuitube.desktop.expected" > "$CASE/expected.desktop"
     check "desktop launcher content matches fixture" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
@@ -307,6 +312,8 @@ test_happy_path_and_idempotency() {
     backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
     check_eq "no nested backups after idempotent reinstall" 0 "$backups"
     check "desktop launcher unchanged after reinstall" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
+    check_ok "uninstall after icon test exits zero" run_installer --uninstall
+    check "managed desktop icon removed" test ! -e "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
 }
 
 test_prompt_defaults_enter() {
@@ -596,6 +603,39 @@ test_same_version_preserves_ownership() {
     check_eq "same-version repair preserves yt-dlp path" "$CASE/root/config/tuitube/yt-dlp" "$(jq -r .ytdlp_path "$CASE/root/data/tuitube/.tuitube-install.json")"
 }
 
+test_update_skips_external_ytdlp() {
+    setup_case update-external
+    check_ok "seed install for external yt-dlp" run_installer --version v0.1.0-test
+    write_executable "$CASE/fakebin/yt-dlp" '#!/bin/sh
+[ "${1:-}" = "--version" ] && printf "external-2026\n"
+exit 0'
+    if jq -e '.ytdlp_managed = false | .ytdlp_path = "'"$CASE"'/fakebin/yt-dlp"' \
+        "$CASE/root/data/tuitube/.tuitube-install.json" > "$CASE/manifest.json"; then
+        cp "$CASE/manifest.json" "$CASE/root/data/tuitube/.tuitube-install.json"
+    fi
+    check_ok "update with external yt-dlp exits zero" run_installer --update --version v0.1.0-test
+    grep -q 'external copy left unchanged' "$CASE/out" || { not_ok "update reports external yt-dlp"; return 1; }
+    ok "update reports external yt-dlp"
+}
+
+test_update_never_invokes_package_manager() {
+    setup_case update-no-pm
+    rm -f "$CASE/fakebin/ffmpeg"
+    write_executable "$CASE/fakebin/pacman" '#!/bin/sh
+printf "%s\n" "$*" >> "'"$CASE"'/pacman.log"'
+    write_executable "$CASE/fakebin/sudo" '#!/bin/sh
+exec "$@"'
+    check_ok "seed install for update no-pm" run_installer --version v0.1.0-test
+    check_ok "update never invokes package manager" run_installer --update --version v0.1.0-test
+    check "update made no package-manager call" test ! -s "$CASE/pacman.log"
+}
+
+test_update_rejects_install_flags() {
+    setup_case update-flags
+    check_fails "update with install-ffmpeg exits 2" 2 run_installer --update --install-ffmpeg --yes
+    check_fails "update with no-ytdlp exits 2" 2 run_installer --update --no-ytdlp
+}
+
 test_uninstall_preserves_unrelated_shim() {
     setup_case unrelated-shim
     check_ok "install before unrelated-shim test" run_installer --version v0.1.0-test
@@ -836,6 +876,61 @@ exit 0'
     check "PATH conflict creates no install dir" test ! -e "$CASE/root/data/tuitube"
 }
 
+test_icon_preserved_when_modified() {
+    setup_case icon-modified
+    check_ok "icon install exits zero" run_installer --version v0.1.0-test
+    printf 'custom icon\n' > "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
+    check_ok "uninstall with modified icon exits zero" run_installer --uninstall
+    check_eq "modified icon preserved" 'custom icon' "$(cat "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png")"
+}
+
+test_iconless_release_compatible() {
+    setup_case iconless
+    rm -f "$CASE/src-v0.1.0-test/tuitube-linux-x64/tuitube.png"
+    ( cd "$CASE/src-v0.1.0-test" && tar -czf "$CASE/release/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
+    ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+    check_ok "icon-less release install exits zero" run_installer --version v0.1.0-test
+    check "icon-less release installs app" test -x "$CASE/root/data/tuitube/tuitube"
+    check "icon-less release creates launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
+    if grep -q '^Icon=' "$CASE/root/data/applications/tuitube.desktop"; then
+        not_ok "icon-less launcher omits Icon key"
+    else
+        ok "icon-less launcher omits Icon key"
+    fi
+}
+
+test_ffmpeg_prompt_default_yes() {
+    setup_case ffmpeg-default
+    rm -f "$CASE/fakebin/ffmpeg"
+    write_executable "$CASE/fakebin/sudo" '#!/bin/sh
+exec "$@"'
+    write_executable "$CASE/fakebin/pacman" "#!/bin/sh
+printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
+    write_prompt_input '
+
+
+'
+    check_ok "ffmpeg default prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    check "ffmpeg prompt shown" grep -q 'Install ffmpeg for higher-quality' "$CASE/out"
+    check "ffmpeg install invoked" test -s "$CASE/pacman.log"
+}
+
+test_ffmpeg_prompt_no_and_yes_flag() {
+    setup_case ffmpeg-no
+    rm -f "$CASE/fakebin/ffmpeg"
+    write_executable "$CASE/fakebin/sudo" '#!/bin/sh
+exec "$@"'
+    write_executable "$CASE/fakebin/pacman" "#!/bin/sh
+printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
+    write_prompt_input '2
+
+
+'
+    check_ok "ffmpeg No prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    check "ffmpeg No skips package manager" test ! -s "$CASE/pacman.log"
+    check_fails "install-ffmpeg without yes exits 2" 2 run_installer --install-ffmpeg
+}
+
 cleanup_root() {
     rm -rf "$ROOT"
 }
@@ -868,6 +963,9 @@ test_smoke_failure_rolls_back
 test_uninstall_dry_run_no_write
 test_post_swap_smoke_rollback
 test_same_version_preserves_ownership
+test_update_skips_external_ytdlp
+test_update_never_invokes_package_manager
+test_update_rejects_install_flags
 test_uninstall_preserves_unrelated_shim
 test_uninstall_preserves_user_data
 test_uninstall_unmanaged_files_preserved
@@ -889,6 +987,10 @@ test_embedded_fallback
 test_unsafe_archive_paths
 test_ytdlp_checksum_mismatch
 test_path_conflict
+test_icon_preserved_when_modified
+test_iconless_release_compatible
+test_ffmpeg_prompt_default_yes
+test_ffmpeg_prompt_no_and_yes_flag
 say ""
 say "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -22,6 +22,8 @@ BIN_DIR_OPT=
 WITH_YTDLP=0
 NO_YTDLP=0
 INSTALL_MPV=0
+INSTALL_FFMPEG=0
+UPDATE_MODE=0
 INSTALL_PLUGIN=0
 UNINSTALL=0
 DRY_RUN=0
@@ -51,6 +53,14 @@ SHIM_PATH=
 PLUGIN_DIR=
 PLUGIN_TARGET=
 PLUGIN_SOURCE=
+ICON_DIR=
+ICON_PATH=
+ICON_SOURCE=
+ICON_MANAGED=0
+ICON_CHANGED=0
+ICON_EXISTED=0
+ICON_BACKUP=
+ICON_NEW_INSTALLED=0
 YTDLP_TARGET=
 TEST_ROOT=
 HAVE_JQ=0
@@ -105,12 +115,15 @@ PLUGIN_EXISTED=0
 PLUGIN_BACKUP=
 MANIFEST_WRITTEN=0
 MPV_INSTALLED_BY_INSTALLER=0
+FFMPEG_INSTALLED_BY_INSTALLER=0
 PRESERVED_STAGED_FILES=
 
 YTDLP_MANAGED=0
 YTDLP_PATH=
 YTDLP_NEED_INSTALL=0
 YTDLP_SOURCE=
+YTDLP_READY=0
+YTDLP_FORCE_REPLACE=0
 PLUGIN_MANAGED=0
 PLUGIN_PATHS_FILE=
 MANAGED_FILES_FILE=
@@ -129,6 +142,8 @@ Options:
   --with-ytdlp          Compatibility no-op; yt-dlp is installed by default when absent
   --no-ytdlp            Do not download yt-dlp; warn when it is absent
   --install-mpv         Install mpv with the system package manager when missing
+  --install-ffmpeg      Install ffmpeg with the system package manager when missing
+  --update              Refresh TuiTube-managed dependencies and app files
   --install-plugin      Copy tuitube.so into the user's mpv/scripts directory
   --uninstall           Remove installer-managed files and the PATH shim
   --dry-run             Print planned actions without changing files or PATH
@@ -273,6 +288,9 @@ print_welcome() {
     prompt_print ''
     prompt_print "This will install TuiTube to $INSTALL_DIR and add a 'tuitube' command."
     prompt_print "$_pw_ytdlp An app menu entry may be created. Press Enter for defaults; q cancels."
+    if [ "$UPDATE_MODE" -eq 1 ]; then
+        prompt_print 'Update mode: TuiTube-managed dependencies may be refreshed after confirmation.'
+    fi
 }
 
 ask_choice() {
@@ -464,6 +482,8 @@ parse_args() {
             --with-ytdlp) WITH_YTDLP=1; shift ;;
             --no-ytdlp) NO_YTDLP=1; shift ;;
             --install-mpv) INSTALL_MPV=1; shift ;;
+            --install-ffmpeg) INSTALL_FFMPEG=1; shift ;;
+            --update) UPDATE_MODE=1; shift ;;
             --install-plugin) INSTALL_PLUGIN=1; shift ;;
             --uninstall) UNINSTALL=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
@@ -479,11 +499,25 @@ parse_args() {
         usage_error "--with-ytdlp and --no-ytdlp cannot be combined"
     [ "$INSTALL_MPV" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] &&
         usage_error "--install-mpv requires --yes to consent to package-manager installation"
+    [ "$INSTALL_FFMPEG" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] &&
+        usage_error "--install-ffmpeg requires --yes to consent to package-manager installation"
+    if [ "$UPDATE_MODE" -eq 1 ]; then
+        [ "$INSTALL_MPV" -eq 0 ] ||
+            usage_error "--update cannot be combined with --install-mpv"
+        [ "$INSTALL_FFMPEG" -eq 0 ] ||
+            usage_error "--update cannot be combined with --install-ffmpeg"
+        [ "$NO_YTDLP" -eq 0 ] ||
+            usage_error "--update cannot be combined with --no-ytdlp"
+    fi
     if [ "$UNINSTALL" -eq 1 ]; then
         [ "$INSTALL_PLUGIN" -eq 0 ] ||
             usage_error "--uninstall cannot be combined with --install-plugin"
         [ "$INSTALL_MPV" -eq 0 ] ||
             usage_error "--uninstall cannot be combined with --install-mpv"
+        [ "$INSTALL_FFMPEG" -eq 0 ] ||
+            usage_error "--uninstall cannot be combined with --install-ffmpeg"
+        [ "$UPDATE_MODE" -eq 0 ] ||
+            usage_error "--uninstall cannot be combined with --update"
         [ "$NO_YTDLP" -eq 0 ] ||
             usage_error "--uninstall cannot be combined with --no-ytdlp"
     fi
@@ -535,6 +569,7 @@ setup_paths() {
         BIN_DIR=$TEST_ROOT/bin
         PLUGIN_DIR=$CONFIG_HOME/mpv/scripts
         LAUNCHER_DIR=$TEST_ROOT/data/applications
+        ICON_DIR=$TEST_ROOT/data/icons/hicolor/256x256/apps
     else
         HOME_DIR=${HOME:-}
         [ -n "$HOME_DIR" ] ||
@@ -562,6 +597,7 @@ setup_paths() {
         BIN_DIR=$(normalize_path "$BIN_DIR")
         PLUGIN_DIR=$CONFIG_HOME/mpv/scripts
         LAUNCHER_DIR=$DATA_HOME/applications
+        ICON_DIR=$DATA_HOME/icons/hicolor/256x256/apps
     fi
 
     if [ -n "$INSTALL_DIR_OPT" ]; then
@@ -610,6 +646,7 @@ setup_paths() {
     SHIM_PATH=$BIN_DIR/tuitube
     LAUNCHER_PATH=$LAUNCHER_DIR/tuitube.desktop
     PLUGIN_TARGET=$PLUGIN_DIR/tuitube.so
+    ICON_PATH=$ICON_DIR/tuitube.png
     YTDLP_TARGET=$CONFIG_DIR/yt-dlp
 }
 
@@ -1490,6 +1527,204 @@ detect_mpv_initial() {
     fail 4 "Missing mpv" "Install mpv with the command above, then re-run the installer."
 }
 
+ffmpeg_package_manager() {
+    _fpm_manager=
+    for _fpm_candidate in pacman apt-get dnf zypper; do
+        if command -v "$_fpm_candidate" >/dev/null 2>&1; then
+            _fpm_manager=$_fpm_candidate
+            break
+        fi
+    done
+    printf '%s' "$_fpm_manager"
+}
+
+ffmpeg_manual_command() {
+    _fmc_manager=$1
+    case $_fmc_manager in
+        pacman) printf '%s' 'sudo pacman -S ffmpeg' ;;
+        apt-get) printf '%s' 'sudo apt install ffmpeg' ;;
+        dnf) printf '%s' 'sudo dnf install ffmpeg' ;;
+        zypper) printf '%s' 'sudo zypper install ffmpeg' ;;
+        *) printf '%s' 'install ffmpeg with your package manager' ;;
+    esac
+}
+
+install_ffmpeg_package() {
+    [ "$INSTALL_FFMPEG" -eq 1 ] || return 0
+    if command -v ffmpeg >/dev/null 2>&1; then
+        log_check "ffmpeg found at $(command -v ffmpeg)"
+        return 0
+    fi
+    _ifp_manager=$(ffmpeg_package_manager)
+    if [ -z "$_ifp_manager" ]; then
+        log_warn "No supported package manager found for ffmpeg; skipping"
+        log_warn "Install it manually, then re-run: $(ffmpeg_manual_command '')"
+        return 0
+    fi
+    _ifp_prefix=
+    _ifp_uid=$(id -u)
+    if [ "$_ifp_uid" -ne 0 ]; then
+        if command -v sudo >/dev/null 2>&1; then
+            _ifp_prefix=sudo
+        else
+            log_warn "Root privileges are required to install ffmpeg and sudo is unavailable; skipping"
+            log_warn "Install it manually: $(ffmpeg_manual_command "$_ifp_manager")"
+            return 0
+        fi
+    fi
+    log_install "Installing ffmpeg with $_ifp_manager (explicit consent)"
+    _ifp_rc=0
+    case $_ifp_manager in
+        pacman)
+            if [ -n "$_ifp_prefix" ]; then
+                "$_ifp_prefix" pacman -S --needed --noconfirm ffmpeg || _ifp_rc=$?
+            else
+                pacman -S --needed --noconfirm ffmpeg || _ifp_rc=$?
+            fi
+            ;;
+        apt-get)
+            if [ -n "$_ifp_prefix" ]; then
+                DEBIAN_FRONTEND=noninteractive "$_ifp_prefix" apt-get update || _ifp_rc=$?
+                if [ "$_ifp_rc" -eq 0 ]; then
+                    DEBIAN_FRONTEND=noninteractive "$_ifp_prefix" apt-get install -y ffmpeg || _ifp_rc=$?
+                fi
+            else
+                DEBIAN_FRONTEND=noninteractive apt-get update || _ifp_rc=$?
+                if [ "$_ifp_rc" -eq 0 ]; then
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg || _ifp_rc=$?
+                fi
+            fi
+            ;;
+        dnf)
+            if [ -n "$_ifp_prefix" ]; then
+                "$_ifp_prefix" dnf install -y ffmpeg || _ifp_rc=$?
+            else
+                dnf install -y ffmpeg || _ifp_rc=$?
+            fi
+            ;;
+        zypper)
+            if [ -n "$_ifp_prefix" ]; then
+                "$_ifp_prefix" zypper --non-interactive install ffmpeg || _ifp_rc=$?
+            else
+                zypper --non-interactive install ffmpeg || _ifp_rc=$?
+            fi
+            ;;
+    esac
+    if [ "$_ifp_rc" -ne 0 ]; then
+        log_warn "ffmpeg installation failed; downloads will use the single-file fallback"
+        log_warn "Install it manually: $(ffmpeg_manual_command "$_ifp_manager")"
+        return 0
+    fi
+    if command -v ffmpeg >/dev/null 2>&1; then
+        FFMPEG_INSTALLED_BY_INSTALLER=1
+        log_install "ffmpeg installed at $(command -v ffmpeg)"
+    else
+        log_warn "ffmpeg is still missing after package installation; downloads will use the single-file fallback"
+    fi
+}
+
+dependency_class_for_path() {
+    _dcp_path=$1
+    _dcp_managed=$2
+    if [ "$_dcp_managed" -eq 1 ]; then
+        printf '%s' tuitube-managed
+        return 0
+    fi
+    if [ -z "$_dcp_path" ] || { [ ! -f "$_dcp_path" ] && [ ! -L "$_dcp_path" ]; }; then
+        printf '%s' missing
+        return 0
+    fi
+    case $_dcp_path in
+        /usr/bin/*|/usr/local/bin/*|/opt/*|/nix/store/*|/snap/*|/var/lib/flatpak/*|/app/*)
+            printf '%s' package-manager-managed
+            ;;
+        *)
+            printf '%s' external
+            ;;
+    esac
+}
+
+update_managed_ytdlp() {
+    [ "$OLD_MANIFEST_OK" -eq 1 ] || return 0
+    _umy_managed=$OLD_YTDLP_MANAGED
+    if [ "$_umy_managed" -eq 1 ] &&
+        [ "$(normalize_path "$OLD_YTDLP_PATH" 2>/dev/null || true)" != "$YTDLP_TARGET" ]; then
+        _umy_managed=0
+    fi
+    _umy_class=$(dependency_class_for_path "$OLD_YTDLP_PATH" "$_umy_managed")
+    case $_umy_class in
+        tuitube-managed)
+            _umy_current=$("$OLD_YTDLP_PATH" --version 2>/dev/null | head -n 1)
+            ytdlp_resolve_urls
+            _umy_latest=${TUITUBE_YTDLP_VERSION:-$(printf '%s\n' "${YTDLP_BASE##*/}")}
+            case $_umy_latest in
+                download) _umy_latest=unknown ;;
+            esac
+            if [ -n "$_umy_current" ] && [ "$_umy_current" = "$_umy_latest" ]; then
+                log_check "yt-dlp is already current ($_umy_current)"
+                return 0
+            fi
+            if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
+                ask_choice "Update TuiTube-managed yt-dlp? ($_umy_current -> $_umy_latest)" \
+                    'Yes  (recommended)' 'No'
+                case $PROMPT_RESULT in
+                    1) ;;
+                    *) log_check "yt-dlp update declined"; return 0 ;;
+                esac
+            else
+                log_check "yt-dlp update skipped in non-interactive mode"
+                return 0
+            fi
+            fetch_required "$YTDLP_BASE/yt-dlp_linux" "$TEMP_DIR/yt-dlp_linux" "yt-dlp" 3
+            fetch_required "$YTDLP_SUMS_URL" "$TEMP_DIR/SHA2-256SUMS" "yt-dlp checksums" 3
+            verify_checksum "$TEMP_DIR/yt-dlp_linux" "$TEMP_DIR/SHA2-256SUMS" "yt-dlp_linux" "yt-dlp"
+            YTDLP_READY=1
+            YTDLP_FORCE_REPLACE=1
+            install_prepared_ytdlp
+            ;;
+        package-manager-managed)
+            _umy_manager=$(ffmpeg_package_manager)
+            case $_umy_manager in
+                pacman) _umy_cmd='sudo pacman -S yt-dlp' ;;
+                apt-get) _umy_cmd='sudo apt install yt-dlp' ;;
+                dnf) _umy_cmd='sudo dnf install yt-dlp' ;;
+                zypper) _umy_cmd='sudo zypper install yt-dlp' ;;
+                *) _umy_cmd='update yt-dlp with your package manager' ;;
+            esac
+            log_check "yt-dlp is managed by the package manager; skipping update. Update it with: $_umy_cmd"
+            ;;
+        external)
+            log_check "yt-dlp: external copy left unchanged at $OLD_YTDLP_PATH"
+            ;;
+        missing)
+            log_warn "yt-dlp is missing; skipping. Run the installer to install it."
+            ;;
+    esac
+}
+
+report_update_dependencies() {
+    _rud_mpv=$(command -v mpv 2>/dev/null || true)
+    if [ -n "$_rud_mpv" ]; then
+        case $_rud_mpv in
+            /usr/bin/*|/usr/local/bin/*|/opt/*|/nix/store/*|/snap/*)
+                log_check "mpv is package-manager-managed; update it with your package manager" ;;
+            *) log_check "mpv: external copy left unchanged at $_rud_mpv" ;;
+        esac
+    else
+        log_warn "mpv is missing; skipping. Run the installer to install it."
+    fi
+    _rud_ffmpeg=$(command -v ffmpeg 2>/dev/null || true)
+    if [ -n "$_rud_ffmpeg" ]; then
+        case $_rud_ffmpeg in
+            /usr/bin/*|/usr/local/bin/*|/opt/*|/nix/store/*|/snap/*)
+                log_check "ffmpeg is package-manager-managed; update it with your package manager" ;;
+            *) log_check "ffmpeg: external copy left unchanged at $_rud_ffmpeg" ;;
+        esac
+    else
+        log_warn "ffmpeg is missing; downloads will use the single-file fallback (often 360p)"
+    fi
+}
+
 install_mpv_package() {
     [ "$MPV_PENDING" -eq 1 ] || return 0
     _imp_manager=
@@ -1575,6 +1810,7 @@ prepare_ytdlp() {
     YTDLP_READY=0
     YTDLP_MANAGED=0
     YTDLP_PATH=
+    YTDLP_FORCE_REPLACE=0
     if [ "$OLD_MANIFEST_OK" -eq 1 ] && [ "$OLD_YTDLP_MANAGED" -eq 1 ] &&
         [ -n "$OLD_YTDLP_PATH" ] &&
         [ "$(normalize_path "$OLD_YTDLP_PATH" 2>/dev/null || true)" = "$YTDLP_TARGET" ] &&
@@ -1585,7 +1821,7 @@ prepare_ytdlp() {
         log_check "Using installer-managed yt-dlp at $YTDLP_TARGET"
         return 0
     fi
-    if [ -e "$YTDLP_TARGET" ] || [ -L "$YTDLP_TARGET" ]; then
+    if { [ -e "$YTDLP_TARGET" ] || [ -L "$YTDLP_TARGET" ]; } && [ "$YTDLP_FORCE_REPLACE" -eq 0 ]; then
         if [ -L "$YTDLP_TARGET" ] || [ ! -f "$YTDLP_TARGET" ] || [ ! -x "$YTDLP_TARGET" ]; then
             fail 4 "Existing yt-dlp is not an executable regular file: $YTDLP_TARGET" \
                 "Remove or fix it explicitly, then re-run."
@@ -2078,6 +2314,70 @@ preserve_failed_launcher_ownership() {
     fi
 }
 
+prepare_icon() {
+    ICON_SOURCE=$STAGED_APP/tuitube.png
+    ICON_MANAGED=0
+    ICON_CHANGED=0
+    ICON_EXISTED=0
+    ICON_NEW_INSTALLED=0
+    ICON_BACKUP=
+    [ -f "$ICON_SOURCE" ] || {
+        log_warn "Release has no tuitube.png; keeping the existing desktop icon"
+        return 0
+    }
+    mkdir -p "$ICON_DIR" 2>/dev/null || {
+        log_warn "Could not create icon directory: $ICON_DIR"
+        return 0
+    }
+    if [ -L "$ICON_PATH" ] || { [ -e "$ICON_PATH" ] && [ ! -f "$ICON_PATH" ]; }; then
+        log_warn "Icon path is not a regular file: $ICON_PATH"
+        return 0
+    fi
+    if [ -f "$ICON_PATH" ] && cmp -s "$ICON_SOURCE" "$ICON_PATH"; then
+        ICON_MANAGED=1
+        log_check "Desktop icon already up to date: $ICON_PATH"
+        return 0
+    fi
+    if [ -f "$ICON_PATH" ]; then
+        _pi_old_managed=0
+        if [ "$OLD_MANIFEST_OK" -eq 1 ]; then
+            _pi_old_managed=$(manifest_get "$MANIFEST_FILE" icon_managed bool 2>/dev/null || true)
+        fi
+        if [ "$_pi_old_managed" != true ] && [ "$FORCE" -eq 0 ]; then
+            log_warn "Existing desktop icon is not installer-managed: $ICON_PATH"
+            log_warn "Re-run with --force to replace it after backup"
+            return 0
+        fi
+        ICON_BACKUP=$TEMP_DIR/tuitube.png.previous
+        cp -p "$ICON_PATH" "$ICON_BACKUP" 2>/dev/null || {
+            log_warn "Could not back up the existing desktop icon: $ICON_PATH"
+            return 0
+        }
+        ICON_EXISTED=1
+    fi
+    _pi_tmp=$ICON_DIR/.tuitube.png.tmp.$$
+    cp "$ICON_SOURCE" "$_pi_tmp" 2>/dev/null || {
+        rm -f "$_pi_tmp"
+        log_warn "Could not stage the desktop icon: $ICON_PATH"
+        return 0
+    }
+    chmod 0644 "$_pi_tmp" 2>/dev/null || :
+    if ! mv -f "$_pi_tmp" "$ICON_PATH" 2>/dev/null; then
+        rm -f "$_pi_tmp"
+        log_warn "Could not install the desktop icon: $ICON_PATH"
+        return 0
+    fi
+    ICON_NEW_INSTALLED=1
+    ICON_CHANGED=1
+    ICON_MANAGED=1
+    log_install "Desktop icon installed at $ICON_PATH"
+}
+
+verify_icon() {
+    [ "$ICON_MANAGED" -eq 1 ] || return 0
+    [ -f "$ICON_PATH" ] || log_warn "Desktop icon verification failed: $ICON_PATH"
+}
+
 create_launcher_entry() {
     if [ -L "$LAUNCHER_PATH" ] || { [ -e "$LAUNCHER_PATH" ] && [ ! -f "$LAUNCHER_PATH" ]; }; then
         log_warn "Desktop launcher path is not a regular file: $LAUNCHER_PATH"
@@ -2105,6 +2405,12 @@ StartupNotify=true
 X-TuiTube-Managed=true
 EOF
 )
+    if [ "$ICON_MANAGED" -eq 1 ]; then
+        _cl_content=$(printf '%s\n' "$_cl_content" | awk '
+            /^Exec=/ { print; print "Icon=tuitube"; next }
+            { print }
+        ')
+    fi
     if [ -f "$LAUNCHER_PATH" ]; then
         _cl_existing=$(cat "$LAUNCHER_PATH" 2>/dev/null || true)
         if [ "$_cl_existing" = "$_cl_content" ]; then
@@ -2147,6 +2453,9 @@ verify_launcher_entry() {
     if ! grep -Fqx "Exec=\"$_vl_exec\"" "$LAUNCHER_PATH" 2>/dev/null; then
         log_warn "Desktop launcher verification failed: $LAUNCHER_PATH"
     fi
+    if [ "$ICON_MANAGED" -eq 1 ] && ! grep -Fqx 'Icon=tuitube' "$LAUNCHER_PATH" 2>/dev/null; then
+        log_warn "Desktop launcher verification failed: $LAUNCHER_PATH"
+    fi
 }
 
 rollback() {
@@ -2168,6 +2477,13 @@ rollback() {
         else
             rm -f "$LAUNCHER_PATH" || _rb_failed=1
         fi
+    fi
+    if [ "$ICON_NEW_INSTALLED" -eq 1 ] && [ -e "$ICON_PATH" ]; then
+        rm -f "$ICON_PATH" || _rb_failed=1
+    fi
+    if [ "$ICON_EXISTED" -eq 1 ] && [ -n "$ICON_BACKUP" ] && [ -f "$ICON_BACKUP" ]; then
+        mkdir -p "$ICON_DIR" 2>/dev/null || :
+        cp -p "$ICON_BACKUP" "$ICON_PATH" || _rb_failed=1
     fi
     if [ "$PLUGIN_NEW_INSTALLED" -eq 1 ] && [ -e "$PLUGIN_TARGET" ]; then
         rm -f "$PLUGIN_TARGET" || _rb_failed=1
@@ -2269,6 +2585,15 @@ write_manifest() {
             printf '  "launcher_managed": false,\n'
             printf '  "launcher_path": "",\n'
         fi
+        if [ "$ICON_MANAGED" -eq 1 ]; then
+            printf '  "icon_managed": true,\n'
+            printf '  "icon_path": "%s",\n' "$(json_escape "$ICON_PATH")"
+            printf '  "icon_sha256": "%s",\n' "$(sha256_file "$ICON_PATH" 2>/dev/null || printf '')"
+        else
+            printf '  "icon_managed": false,\n'
+            printf '  "icon_path": "",\n'
+            printf '  "icon_sha256": "",\n'
+        fi
         printf '  "managed_runtime_dlls": [],\n'
         printf '  "managed_files": %s,\n' "$(json_array_from_file "$MANAGED_FILES_FILE")"
         printf '  "preserved_files": %s\n' "$(json_array_from_file "$PRESERVED_FILES_FILE")"
@@ -2313,12 +2638,19 @@ finalize_success() {
     if [ "$MPV_INSTALLED_BY_INSTALLER" -eq 1 ]; then
         log_warn "System package state changed: mpv was installed and will not be rolled back"
     fi
+    if [ "$FFMPEG_INSTALLED_BY_INSTALLER" -eq 1 ] && [ "$INSTALL_SUCCESS" -ne 1 ]; then
+        log_warn "System package state changed: ffmpeg was installed and will not be rolled back"
+    fi
     if ! path_contains_bin; then
         log_warn "Add the shim directory to PATH for new shells:"
         log_warn "  export PATH=\"$BIN_DIR:\$PATH\""
     fi
     if ! command -v ffmpeg >/dev/null 2>&1; then
-        log_warn "ffmpeg is not installed; it is optional but needed for merging high-resolution downloads"
+        if [ "$INSTALL_FFMPEG" -eq 1 ]; then
+            log_install "ffmpeg installed for merged downloads"
+        else
+            log_warn "ffmpeg is not installed; downloads will use the single-file fallback (often 360p)"
+        fi
     fi
     if [ "$LAUNCHER_MANAGED" -eq 1 ]; then
         log_install "Desktop launcher: $LAUNCHER_PATH"
@@ -2339,6 +2671,9 @@ already_installed() {
     if [ "$MPV_PENDING" -eq 1 ]; then
         install_mpv_package
     fi
+    if [ "$UPDATE_MODE" -eq 1 ]; then
+        log_check "Dependency refresh already completed for this update"
+    fi
     MUTATION_STARTED=1
     if [ "$OLD_YTDLP_MANAGED" -eq 1 ] && [ -n "$OLD_YTDLP_PATH" ]; then
         YTDLP_MANAGED=1
@@ -2351,11 +2686,23 @@ already_installed() {
             cp "$OLD_PLUGIN_PATHS_FILE" "$PLUGIN_PATHS_FILE" 2>/dev/null || :
         fi
     fi
+    if [ "$OLD_MANIFEST_OK" -eq 1 ]; then
+        _ai_old_icon=$(manifest_get "$MANIFEST_FILE" icon_managed bool 2>/dev/null || true)
+        _ai_old_icon_path=$(manifest_get "$MANIFEST_FILE" icon_path string 2>/dev/null || true)
+        if [ "$_ai_old_icon" = true ] && [ -n "$_ai_old_icon_path" ]; then
+            _ai_old_icon_path=$(normalize_path "$_ai_old_icon_path" 2>/dev/null || true)
+            if [ "$_ai_old_icon_path" = "$ICON_PATH" ] && [ -f "$ICON_PATH" ]; then
+                ICON_MANAGED=1
+                log_check "Keeping managed desktop icon: $ICON_PATH"
+            fi
+        fi
+    fi
     create_shim
     verify_shim
     if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
         create_launcher_entry
         verify_launcher_entry
+        verify_icon
     elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
         preserve_failed_launcher_ownership
     fi
@@ -2428,7 +2775,12 @@ print_dry_run() {
         log_warn "The mpv plugin would fail until mpv is present"
     fi
     if ! command -v ffmpeg >/dev/null 2>&1; then
-        log_warn "ffmpeg: missing; optional, needed for merging high-resolution downloads"
+        if [ "$INSTALL_FFMPEG" -eq 1 ]; then
+            log_check "ffmpeg: missing; would install with the system package manager (--install-ffmpeg --yes)"
+        else
+            log_warn "ffmpeg: missing; downloads will use the single-file fallback (often 360p)"
+            log_warn "  Install with --install-ffmpeg --yes or your package manager"
+        fi
     fi
     log_install "Would stage beside $INSTALL_DIR, verify checksums, smoke-test, and swap atomically"
     log_install "Would create/update the PATH shim only after smoke checks pass"
@@ -2505,6 +2857,9 @@ uninstall_main() {
     _um_launcher_managed=$(manifest_get "$MANIFEST_FILE" launcher_managed bool || true)
     _um_launcher=$(manifest_get "$MANIFEST_FILE" launcher_path string || true)
     _um_launcher_install_dir=$(manifest_get "$MANIFEST_FILE" install_dir string || true)
+    _um_icon_managed=$(manifest_get "$MANIFEST_FILE" icon_managed bool || true)
+    _um_icon_path=$(manifest_get "$MANIFEST_FILE" icon_path string || true)
+    _um_icon_sha=$(manifest_get "$MANIFEST_FILE" icon_sha256 string || true)
 
     _um_plugin_managed=$(manifest_get "$MANIFEST_FILE" plugin_managed bool || true)
     if [ "$_um_plugin_managed" = true ]; then
@@ -2613,6 +2968,7 @@ Name=TuiTube
 GenericName=YouTube Client
 Comment=Lightweight native Wayland YouTube client
 Exec="$_um_expected_exec"
+Icon=tuitube
 Terminal=false
 Categories=AudioVideo;Video;
 Keywords=youtube;video;
@@ -2621,12 +2977,37 @@ X-TuiTube-Managed=true
 EOF
 )
             _um_actual=$(cat "$_um_launcher" 2>/dev/null || true)
-            if [ "$_um_actual" = "$_um_expected" ]; then
+            _um_expected_no_icon=$(printf '%s\n' "$_um_expected" | grep -Fvx 'Icon=tuitube' || true)
+            if [ "$_um_actual" = "$_um_expected" ] || [ "$_um_actual" = "$_um_expected_no_icon" ]; then
                 rm -f "$_um_launcher" ||
                     fail 9 "Could not remove the managed desktop launcher"                         "Remove it manually: $_um_launcher"
                 log_install "Removed managed desktop launcher: $_um_launcher"
             else
                 log_warn "Leaving modified desktop launcher: $_um_launcher"
+            fi
+        fi
+    fi
+    if [ "$_um_icon_managed" = true ] && [ -n "$_um_icon_path" ]; then
+        _um_icon_path=$(normalize_path "$_um_icon_path" 2>/dev/null || true)
+        _um_icon_expected=$(normalize_path "$ICON_PATH" 2>/dev/null || true)
+        if [ -z "$_um_icon_path" ]; then
+            log_warn "Manifest icon path is invalid; leaving it in place"
+        elif [ "$_um_icon_path" != "$_um_icon_expected" ]; then
+            log_warn "Leaving desktop icon outside the managed directory: $_um_icon_path"
+        elif [ ! -e "$_um_icon_path" ]; then
+            log_check "Desktop icon already absent: $_um_icon_path"
+        elif [ -L "$_um_icon_path" ] || [ ! -f "$_um_icon_path" ]; then
+            log_warn "Leaving non-regular desktop icon: $_um_icon_path"
+        else
+            _um_icon_actual=$(sha256_file "$_um_icon_path" 2>/dev/null || true)
+            if [ -n "$_um_icon_sha" ] && [ "$_um_icon_actual" = "$_um_icon_sha" ]; then
+                rm -f "$_um_icon_path" ||
+                    fail 9 "Could not remove the managed desktop icon" \
+                        "Remove it manually: $_um_icon_path"
+                log_install "Removed managed desktop icon: $_um_icon_path"
+                rmdir "$ICON_DIR" 2>/dev/null || :
+            else
+                log_warn "Leaving modified desktop icon: $_um_icon_path"
             fi
         fi
     fi
@@ -2650,6 +3031,14 @@ main() {
         setup_paths
         command -v awk >/dev/null 2>&1 ||
             fail 4 "awk is required" "Install awk (usually provided by gawk or mawk) and re-run."
+        if command -v sha256sum >/dev/null 2>&1; then
+            SHA256_TOOL=sha256sum
+        elif command -v shasum >/dev/null 2>&1; then
+            SHA256_TOOL=shasum
+        else
+            fail 4 "No SHA-256 tool is available" \
+                "Install coreutils (sha256sum) or Perl shasum and re-run."
+        fi
         command -v jq >/dev/null 2>&1 && HAVE_JQ=1 || HAVE_JQ=0
         if [ "$DRY_RUN" -eq 1 ]; then
             print_uninstall_dry_run
@@ -2684,6 +3073,14 @@ main() {
     fi
     if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
         print_welcome
+        if [ "$UPDATE_MODE" -eq 0 ] && ! command -v ffmpeg >/dev/null 2>&1 && [ "$INSTALL_FFMPEG" -eq 0 ] && [ -n "$(ffmpeg_package_manager)" ]; then
+            ask_choice 'Install ffmpeg for higher-quality merged downloads? (recommended; runs your system package manager)' \
+                'Yes  (recommended)' 'No'
+            case $PROMPT_RESULT in
+                1) INSTALL_FFMPEG=1 ;;
+                cancel) cancel_install ;;
+            esac
+        fi
         if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ]; then
             ask_choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' \
                 'No  (recommended)' 'Yes'
@@ -2700,12 +3097,25 @@ main() {
         esac
         _mi_entry=Yes
         [ "$LAUNCHER_ENABLED" -eq 1 ] || _mi_entry=No
+        _mi_ffmpeg=
+        if ! command -v ffmpeg >/dev/null 2>&1; then
+            _mi_ffmpeg=No
+            [ "$INSTALL_FFMPEG" -eq 1 ] && _mi_ffmpeg=Yes
+        fi
         if [ "$MPV_PRESENT" -eq 1 ]; then
             _mi_plugin=No
             [ "$INSTALL_PLUGIN" -eq 1 ] && _mi_plugin=Yes
-            _mi_question="Proceed with installation? (plugin: $_mi_plugin, app entry: $_mi_entry)"
+            if [ -n "$_mi_ffmpeg" ]; then
+                _mi_question="Proceed with installation? (ffmpeg: $_mi_ffmpeg, plugin: $_mi_plugin, app entry: $_mi_entry)"
+            else
+                _mi_question="Proceed with installation? (plugin: $_mi_plugin, app entry: $_mi_entry)"
+            fi
         else
-            _mi_question="Proceed with installation? (app entry: $_mi_entry)"
+            if [ -n "$_mi_ffmpeg" ]; then
+                _mi_question="Proceed with installation? (ffmpeg: $_mi_ffmpeg, app entry: $_mi_entry)"
+            else
+                _mi_question="Proceed with installation? (app entry: $_mi_entry)"
+            fi
         fi
         ask_choice "$_mi_question" 'Yes  (recommended)' 'No, cancel'
         case $PROMPT_RESULT in
@@ -2723,6 +3133,11 @@ main() {
     fi
     create_temp
     prepare_manifest_state
+    if [ "$UPDATE_MODE" -eq 1 ]; then
+        INSTALL_FFMPEG=0
+        update_managed_ytdlp
+        report_update_dependencies
+    fi
     resolve_release
     setup_release_urls
     if already_installed; then
@@ -2735,11 +3150,15 @@ main() {
     if [ "$MPV_PENDING" -eq 1 ]; then
         install_mpv_package
     fi
+    if [ "$INSTALL_FFMPEG" -eq 1 ]; then
+        install_ffmpeg_package
+    fi
     create_staging
     validate_archive "$TEMP_DIR/$ARCHIVE_NAME"
     extract_archive "$TEMP_DIR/$ARCHIVE_NAME"
     PLUGIN_SOURCE=$STAGED_APP/tuitube.so
     preserve_install_files
+    prepare_icon
     run_staged_smoke
     prepare_plugin
     install_app_swap
@@ -2750,6 +3169,7 @@ main() {
     if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
         create_launcher_entry
         verify_launcher_entry
+        verify_icon
     elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
         preserve_failed_launcher_ownership
     fi

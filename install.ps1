@@ -8,6 +8,8 @@ param(
     [switch]$WithYtdlp,
     [switch]$NoYtdlp,
     [switch]$InstallMpv,
+    [switch]$InstallFfmpeg,
+    [switch]$Update,
     [switch]$InstallPlugin,
     [switch]$Uninstall,
     [switch]$DryRun,
@@ -46,6 +48,7 @@ $script:InstallDir = $null
 $script:BinDir = $null
 $script:ShimPath = $null
 $script:PluginDir = $null
+$script:IconPath = $null
 $script:YtdlpTarget = $null
 $script:UserPathFile = $null
 $script:TempRoot = $null
@@ -97,8 +100,11 @@ $script:LauncherExisted = $false
 $script:LauncherBackupPath = $null
 $script:LauncherWritten = $false
 $script:LauncherEnabled = $true
+$script:IconCarriedForward = $false
+$script:IconAvailable = $false
 $script:PromptTestReader = $null
 $script:MpvInstalledByInstaller = $false
+$script:FfmpegInstalledByInstaller = $false
 $script:ExitCode = 0
 $script:ColorOut = $false
 $script:ColorErr = $false
@@ -117,6 +123,8 @@ Options:
   -WithYtdlp           Compatibility no-op; a usable yt-dlp on PATH is reused, otherwise the bundled copy is installed
   -NoYtdlp             Use the slim archive and do not install yt-dlp (requires mpv)
   -InstallMpv          Install mpv with winget/scoop when a slim archive needs it
+  -InstallFfmpeg       Install ffmpeg with winget/scoop when missing
+  -Update              Refresh TuiTube-managed dependencies and app files
   -InstallPlugin       Copy tuitube.dll and runtime DLLs into %APPDATA%\mpv\scripts
   -Uninstall           Remove installer-managed files and the PATH entry
   -DryRun              Print planned actions without changing files or PATH
@@ -319,6 +327,9 @@ function Show-Welcome {
     Show-PromptLine ''
     Show-PromptLine "This will install TuiTube to $($script:InstallDir) and add a 'tuitube' command."
     Show-PromptLine "$dependencyLine A Start Menu shortcut may be created. Press Enter for defaults; q cancels."
+    if ($script:Update) {
+        Show-PromptLine 'Update mode: TuiTube-managed dependencies may be refreshed after confirmation.'
+    }
 }
 
 function Test-Tag([string]$Tag) {
@@ -600,6 +611,7 @@ function Resolve-InstallerPaths {
     }
 
     $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
+    $script:IconPath = Join-Path $script:InstallDir 'tuitube.ico'
     $script:YtdlpTarget = Join-Path $script:InstallDir 'yt-dlp.exe'
 }
 
@@ -646,9 +658,19 @@ function Initialize-Arguments {
     if ($script:InstallMpv -and -not $script:Yes) {
         Usage-Error '-InstallMpv requires -Yes to consent to package-manager installation'
     }
+    if ($script:InstallFfmpeg -and -not $script:Yes) {
+        Usage-Error '-InstallFfmpeg requires -Yes to consent to package-manager installation'
+    }
+    if ($script:Update) {
+        if ($script:InstallMpv) { Usage-Error '-Update cannot be combined with -InstallMpv' }
+        if ($script:InstallFfmpeg) { Usage-Error '-Update cannot be combined with -InstallFfmpeg' }
+        if ($script:NoYtdlp) { Usage-Error '-Update cannot be combined with -NoYtdlp' }
+    }
     if ($script:Uninstall) {
         if ($script:InstallPlugin) { Usage-Error '-Uninstall cannot be combined with -InstallPlugin' }
         if ($script:InstallMpv) { Usage-Error '-Uninstall cannot be combined with -InstallMpv' }
+        if ($script:InstallFfmpeg) { Usage-Error '-Uninstall cannot be combined with -InstallFfmpeg' }
+        if ($script:Update) { Usage-Error '-Uninstall cannot be combined with -Update' }
         if ($script:NoYtdlp) { Usage-Error '-Uninstall cannot be combined with -NoYtdlp' }
     }
 }
@@ -662,6 +684,10 @@ function Get-CommandPath([string]$Name) {
 
 function Test-CommandAvailable([string]$Name) {
     return ($null -ne (Get-Command $Name -ErrorAction SilentlyContinue))
+}
+
+function Test-UpdateFlag {
+    return [bool]$script:Update
 }
 
 function Download-Once([string]$Url, [string]$Destination, [switch]$ApiHeaders) {
@@ -915,6 +941,9 @@ function Get-YtdlpUrls {
 }
 
 function New-TempDir {
+    if ([string]::IsNullOrEmpty($script:TempRoot)) {
+        $script:TempRoot = [IO.Path]::GetTempPath()
+    }
     if (-not (Test-Path -LiteralPath $script:TempRoot)) {
         New-Item -ItemType Directory -Path $script:TempRoot -Force | Out-Null
     }
@@ -1101,6 +1130,143 @@ function Install-MpvPackage {
         Fail 4 'mpv is still missing after package installation' 'Check your package manager output, then re-run the installer.'
     }
     Write-Install "mpv installed at $(Get-CommandPath 'mpv')"
+}
+
+function Install-FfmpegPackage {
+    if (-not $script:InstallFfmpeg) { return }
+    if (Test-CommandAvailable 'ffmpeg') {
+        Write-Check "ffmpeg found at $(Get-CommandPath 'ffmpeg')"
+        return
+    }
+    $manager = $null
+    if (Test-CommandAvailable 'winget') { $manager = 'winget' }
+    elseif (Test-CommandAvailable 'scoop') { $manager = 'scoop' }
+    else {
+        Write-Warn 'No supported package manager found for ffmpeg; skipping'
+        Write-Warn 'Install ffmpeg manually with winget or scoop'
+        return
+    }
+    Write-Install "Installing ffmpeg with $manager (explicit consent)"
+    $rc = 0
+    if ($manager -eq 'winget') {
+        & winget install --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements
+        $rc = $LASTEXITCODE
+    } else {
+        & scoop install ffmpeg
+        $rc = $LASTEXITCODE
+    }
+    if ($rc -ne 0) {
+        Write-Warn 'ffmpeg installation failed; downloads will use the single-file fallback'
+        return
+    }
+    if (Test-CommandAvailable 'ffmpeg') {
+        $script:FfmpegInstalledByInstaller = $true
+        Write-Install "ffmpeg installed at $(Get-CommandPath 'ffmpeg')"
+    } else {
+        Write-Warn 'ffmpeg is still missing after package installation; downloads will use the single-file fallback'
+    }
+}
+
+function Get-DependencyClass([string]$Path, [bool]$Managed) {
+    if ($Managed) { return 'tuitube-managed' }
+    if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return 'missing'
+    }
+    $lower = $Path.ToLowerInvariant()
+    if ($lower.Contains('\winget\links\') -or $lower.Contains('\winget\packages\') -or
+        $lower.Contains('\scoop\shims\') -or $lower.Contains('\scoop\apps\') -or
+        $lower.Contains('\chocolatey\bin\')) {
+        return 'package-manager-managed'
+    }
+    return 'external'
+}
+
+function Update-ManagedYtdlp {
+    if (-not $script:OldManifestOk -or $null -eq $script:OldManifest) { return }
+    $path = [string]$script:OldManifest.ytdlp_path
+    $managed = ($script:OldManifest.ytdlp_managed -eq $true) -and
+               -not [string]::IsNullOrEmpty($path) -and
+               (Test-PathEqual $path $script:YtdlpTarget)
+    $class = Get-DependencyClass $path $managed
+    switch ($class) {
+        'tuitube-managed' {
+            $current = ''
+            try { $current = (& $path --version 2>$null | Select-Object -First 1) } catch { $current = '' }
+            $urls = Get-YtdlpUrls
+            $latest = $env:TUITUBE_YTDLP_VERSION
+            if ([string]::IsNullOrEmpty($latest)) { $latest = Split-Path -Leaf $urls.Base }
+            if ($latest -eq 'download') { $latest = 'unknown' }
+            if (-not [string]::IsNullOrEmpty($current) -and $current -eq $latest) {
+                Write-Check "yt-dlp is already current ($current)"
+                return
+            }
+            if (-not (Test-PromptSupported)) {
+                Write-Check 'yt-dlp update skipped in non-interactive mode'
+                return
+            }
+            $choice = Show-Choice "Update TuiTube-managed yt-dlp? ($current -> $latest)" 'Yes  (recommended)' 'No'
+            if ($choice -ne 1) {
+                Write-Check 'yt-dlp update declined'
+                return
+            }
+            $download = Join-Path $script:TempDir 'yt-dlp.exe'
+            $sums = Join-Path $script:TempDir 'SHA2-256SUMS'
+            Download-Required "$($urls.Base)/yt-dlp.exe" $download 'yt-dlp'
+            Download-Required $urls.Sums $sums 'yt-dlp checksums'
+            Verify-Checksum $download $sums 'yt-dlp.exe' 'yt-dlp'
+            $script:YtdlpDownload = $download
+            $script:YtdlpPath = $script:YtdlpTarget
+            $script:YtdlpManaged = $true
+            if (-not (Test-Path -LiteralPath $script:InstallDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $script:InstallDir -Force | Out-Null
+            }
+            $temp = Join-Path $script:InstallDir ('.yt-dlp.download.' + $PID)
+            if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {
+                $script:YtdlpReplacedBackup = Join-Path $script:TempDir 'yt-dlp.previous'
+                Copy-Item -LiteralPath $script:YtdlpTarget -Destination $script:YtdlpReplacedBackup -Force
+                $script:YtdlpReplaced = $true
+            }
+            Copy-Item -LiteralPath $download -Destination $temp -Force
+            Move-Item -LiteralPath $temp -Destination $script:YtdlpTarget -Force
+            $script:YtdlpNewInstalled = $true
+            [void](Test-StagedExecutable $script:YtdlpTarget '--version' 'Updated yt-dlp')
+            Write-Install "yt-dlp updated at $($script:YtdlpTarget)"
+        }
+        'package-manager-managed' {
+            Write-Check 'yt-dlp is managed by the package manager; skipping update. Update it with: winget upgrade --id yt-dlp.yt-dlp (or scoop update yt-dlp)'
+        }
+        'external' {
+            Write-Check "yt-dlp: external copy left unchanged at $path"
+        }
+        default {
+            Write-Warn 'yt-dlp is missing; skipping. Run the installer to install it.'
+        }
+    }
+}
+
+function Report-UpdateDependencies {
+    $mpv = Get-CommandPath 'mpv'
+    if ([string]::IsNullOrEmpty($mpv)) {
+        $bundledMpv = Join-Path $script:InstallDir 'mpv.exe'
+        $managedFiles = if ($script:OldManifestOk -and $null -ne $script:OldManifest) { Get-ManifestArray $script:OldManifest 'managed_files' } else { @() }
+        if ((Test-Path -LiteralPath $bundledMpv -PathType Leaf) -and ($managedFiles -contains 'mpv.exe')) {
+            Write-Check "bundled mpv is current with TuiTube $($script:ResolvedVersion)"
+        } else {
+            Write-Warn 'mpv is missing; skipping. Run the installer to install it.'
+        }
+    } elseif ((Get-DependencyClass $mpv $false) -eq 'package-manager-managed') {
+        Write-Check 'mpv is package-manager-managed; update it with your package manager'
+    } else {
+        Write-Check "mpv: external copy left unchanged at $mpv"
+    }
+    $ffmpeg = Get-CommandPath 'ffmpeg'
+    if ([string]::IsNullOrEmpty($ffmpeg)) {
+        Write-Warn 'ffmpeg is missing; downloads will use the single-file fallback (often 360p)'
+    } elseif ((Get-DependencyClass $ffmpeg $false) -eq 'package-manager-managed') {
+        Write-Check 'ffmpeg is package-manager-managed; update it with your package manager'
+    } else {
+        Write-Check "ffmpeg: external copy left unchanged at $ffmpeg"
+    }
 }
 
 function Invoke-TestProcess([string]$Path, [string]$Arguments, [string]$WorkingDirectory) {
@@ -1534,6 +1700,26 @@ function Install-PreparedYtdlp {
     Write-Install "yt-dlp installed at $($script:YtdlpTarget)"
 }
 
+function Install-StagedIcon {
+    if (-not $script:IconAvailable) { return }
+    $target = Join-Path $script:InstallDir 'tuitube.ico'
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        Write-Warn "Desktop icon missing after app swap: $target"
+        $script:IconAvailable = $false
+        return
+    }
+    if ($script:OldManifestOk -and $null -ne $script:OldManifest -and
+        $script:OldManifest.icon_managed -eq $true -and
+        -not [string]::IsNullOrEmpty([string]$script:OldManifest.icon_sha256)) {
+        $newHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($newHash -ne [string]$script:OldManifest.icon_sha256) {
+            Write-Install "Desktop icon updated at $target"
+            return
+        }
+    }
+    Write-Check "Desktop icon already up to date: $target"
+}
+
 function Write-Shim {
     $content = '"' + (Join-Path $script:InstallDir 'tuitube.exe') + '" %*'
     $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -1589,6 +1775,7 @@ function Write-LauncherEntry {
     if (Test-Path -LiteralPath $script:LauncherPath -PathType Leaf) {
         $existingTarget = $null
         $existingWorkDir = $null
+        $existingIcon = $null
         $readShell = $null
         $readShortcut = $null
         $readOk = $false
@@ -1597,6 +1784,7 @@ function Write-LauncherEntry {
             $readShortcut = $readShell.CreateShortcut($script:LauncherPath)
             $existingTarget = $readShortcut.TargetPath
             $existingWorkDir = $readShortcut.WorkingDirectory
+            $existingIcon = $readShortcut.IconLocation
             $readOk = $true
         } catch {
             $readOk = $false
@@ -1604,9 +1792,11 @@ function Write-LauncherEntry {
             try { if ($null -ne $readShortcut) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($readShortcut) } } catch { }
             try { if ($null -ne $readShell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($readShell) } } catch { }
         }
+        $expectedIcon = if ($script:IconAvailable) { (Join-Path $script:InstallDir 'tuitube.ico') + ',0' } else { "$target,0" }
         if ($readOk -and
             [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingTarget, $target) -and
-            [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingWorkDir, $script:InstallDir)) {
+            [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingWorkDir, $script:InstallDir) -and
+            [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingIcon, $expectedIcon)) {
             $script:LauncherManaged = $true
             $script:LauncherWritten = $true
             Write-Check "Start Menu shortcut already up to date: $($script:LauncherPath)"
@@ -1637,7 +1827,11 @@ function Write-LauncherEntry {
         $shortcut.TargetPath = $target
         $shortcut.WorkingDirectory = $script:InstallDir
         $shortcut.Description = 'TuiTube - Lightweight native YouTube client'
-        $shortcut.IconLocation = "$target,0"
+        if ($script:IconAvailable) {
+            $shortcut.IconLocation = (Join-Path $script:InstallDir 'tuitube.ico') + ',0'
+        } else {
+            $shortcut.IconLocation = "$target,0"
+        }
         $shortcut.Save()
     } catch {
         if (Test-Path -LiteralPath $script:LauncherPath) {
@@ -1677,6 +1871,12 @@ function Test-LauncherEntry {
         $shortcut = $shell.CreateShortcut($script:LauncherPath)
         if (-not [StringComparer]::OrdinalIgnoreCase.Equals([string]$shortcut.TargetPath, $target)) {
             Write-Warn "Start Menu shortcut target mismatch: $($script:LauncherPath)"
+        }
+        if ($script:IconAvailable) {
+            $expectedIcon = (Join-Path $script:InstallDir 'tuitube.ico') + ',0'
+            if (-not [StringComparer]::OrdinalIgnoreCase.Equals([string]$shortcut.IconLocation, $expectedIcon)) {
+                Write-Warn "Start Menu shortcut icon mismatch: $($script:LauncherPath)"
+            }
         }
     } catch {
         Write-Warn "Start Menu shortcut verification failed: $($_.Exception.Message)"
@@ -1818,6 +2018,9 @@ function Cleanup {
     if (-not $script:InstallSuccess -and $script:MpvInstalledByInstaller) {
         Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
     }
+    if (-not $script:InstallSuccess -and $script:FfmpegInstalledByInstaller) {
+        Write-Warn 'System package state changed: ffmpeg was installed and will not be rolled back'
+    }
     if ($script:StagingDir -and (Test-Path -LiteralPath $script:StagingDir)) {
         try { Remove-Item -LiteralPath $script:StagingDir -Recurse -Force } catch { }
     }
@@ -1859,6 +2062,9 @@ function Write-Manifest {
         plugin_paths = @($script:PluginPaths)
         launcher_managed = [bool]$script:LauncherManaged
         launcher_path = $(if ($script:LauncherManaged) { [string]$script:LauncherPath } else { '' })
+        icon_managed = [bool]$script:IconAvailable
+        icon_path = $(if ($script:IconAvailable) { [string]$script:IconPath } else { '' })
+        icon_sha256 = $(if ($script:IconAvailable -and (Test-Path -LiteralPath $script:IconPath -PathType Leaf)) { (Get-FileHash -LiteralPath $script:IconPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' })
         managed_runtime_dlls = @($managedDllNames | Sort-Object -Unique)
         managed_files = @($managed | Sort-Object)
         preserved_files = @($script:PreservedFiles)
@@ -1899,6 +2105,12 @@ function Complete-Install {
     }
     if ($script:MpvInstalledByInstaller) {
         Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+    }
+    if ($script:FfmpegInstalledByInstaller) {
+        Write-Warn 'System package state changed: ffmpeg was installed and will not be rolled back'
+    }
+    if (-not (Test-CommandAvailable 'ffmpeg')) {
+        Write-Warn 'ffmpeg is not installed; downloads will use the single-file fallback (often 360p)'
     }
     if ($script:LauncherManaged) {
         Write-Install "Start Menu shortcut: $($script:LauncherPath)"
@@ -2051,6 +2263,24 @@ function Invoke-Uninstall {
             }
         }
     }
+    if ($manifest.icon_managed -eq $true) {
+        $ip = [string]$manifest.icon_path
+        if ([string]::IsNullOrEmpty($ip)) { $ip = $script:IconPath }
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals($ip, $script:IconPath)) {
+            Write-Warn "Leaving desktop icon outside the managed directory: $ip"
+        } elseif (-not (Test-Path -LiteralPath $ip -PathType Leaf)) {
+            Write-Check "Desktop icon already absent: $ip"
+        } else {
+            $actualHash = (Get-FileHash -LiteralPath $ip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not [string]::IsNullOrEmpty([string]$manifest.icon_sha256) -and
+                $actualHash -eq [string]$manifest.icon_sha256) {
+                Remove-Item -LiteralPath $ip -Force
+                Write-Install "Removed managed desktop icon: $ip"
+            } else {
+                Write-Warn "Leaving modified desktop icon: $ip"
+            }
+        }
+    }
     Write-Install 'Uninstall complete. User config/state and downloads were preserved.'
 }
 
@@ -2093,8 +2323,10 @@ function Invoke-DryRun {
     }
     if (Test-CommandAvailable 'ffmpeg') {
         Write-Check "ffmpeg: present at $(Get-CommandPath 'ffmpeg')"
+    } elseif ($script:InstallFfmpeg) {
+        Write-Check 'ffmpeg: missing; would install with winget/scoop (-InstallFfmpeg -Yes)'
     } else {
-        Write-Warn 'ffmpeg: missing; optional, needed for merging high-resolution downloads'
+        Write-Warn 'ffmpeg: missing; downloads will use the single-file fallback (often 360p)'
     }
     Write-Install "Would stage beside $($script:InstallDir), verify checksums, smoke-test, and swap atomically"
     Write-Install 'Would update the user PATH only after the app swap and smoke checks pass'
@@ -2106,6 +2338,14 @@ function Invoke-Install {
     Prepare-ManifestState
     Resolve-Release
     Set-ReleaseUrls
+    if ($script:Update) {
+        if ([string]::IsNullOrEmpty($script:TempDir)) {
+            New-TempDir
+        }
+        $script:InstallFfmpeg = $false
+        Update-ManagedYtdlp
+        Report-UpdateDependencies
+    }
     if ($script:OldManifestOk -and $script:OldManifest.version -eq $script:ResolvedVersion -and -not $script:Force) {
         $script:YtdlpManaged = [bool]($script:OldManifest.ytdlp_managed -eq $true)
         $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
@@ -2136,6 +2376,7 @@ function Invoke-Install {
                 }
             }
             Verify-Shim
+            $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.ico') -PathType Leaf
             if ($script:LauncherEnabled) {
                 Write-LauncherEntry
                 Test-LauncherEntry
@@ -2221,10 +2462,23 @@ function Invoke-Install {
         $script:MpvPending = $true
         Install-MpvPackage
     }
+    if (-not $script:Update) {
+        Install-FfmpegPackage
+    }
     Prepare-Staging
     Test-Archive $zip
     Expand-ArchiveSafe $zip $script:StagingDir
     Preserve-InstallFiles
+    if (-not (Test-Path -LiteralPath (Join-Path $script:StagedApp 'tuitube.ico') -PathType Leaf)) {
+        $oldIcon = Join-Path $script:InstallDir 'tuitube.ico'
+        if ($script:OldManifestOk -and $null -ne $script:OldManifest -and
+            (Get-ManifestArray $script:OldManifest 'managed_files') -contains 'tuitube.ico' -and
+            (Test-Path -LiteralPath $oldIcon -PathType Leaf)) {
+            Copy-Item -LiteralPath $oldIcon -Destination (Join-Path $script:StagedApp 'tuitube.ico') -Force
+            $script:IconCarriedForward = $true
+        }
+    }
+    $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:StagedApp 'tuitube.ico') -PathType Leaf
     Prepare-Ytdlp
     Test-StagedSmoke
     Prepare-Plugin
@@ -2233,6 +2487,8 @@ function Invoke-Install {
     }
     Install-AppSwap
     Install-PreparedYtdlp
+    Install-StagedIcon
+    $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.ico') -PathType Leaf
     Test-InstalledSmoke
     Write-Shim
     $script:PathOldRaw = Get-UserPathRaw
@@ -2315,6 +2571,15 @@ function Invoke-Main {
         Test-DestinationPreflight
         if (Test-PromptSupported) {
             Show-Welcome
+            if (-not $script:Update -and -not (Test-CommandAvailable 'ffmpeg') -and -not $script:InstallFfmpeg -and
+                ((Test-CommandAvailable 'winget') -or (Test-CommandAvailable 'scoop'))) {
+                $ffmpegChoice = Show-Choice 'Install ffmpeg for higher-quality merged downloads? (recommended; runs your system package manager)' 'Yes  (recommended)' 'No'
+                if ($null -eq $ffmpegChoice) {
+                    Write-Log 'Installation cancelled; nothing was changed.'
+                    return
+                }
+                if ($ffmpegChoice -eq 1) { $script:InstallFfmpeg = $true }
+            }
             $mpvAvailableBeforeInstall = Test-CommandAvailable 'mpv'
             if ($mpvAvailableBeforeInstall -and -not $script:InstallPlugin) {
                 $pluginChoice = Show-Choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' 'No  (recommended)' 'Yes'
@@ -2331,11 +2596,23 @@ function Invoke-Main {
             }
             if ($launcherChoice -eq 2) { $script:LauncherEnabled = $false }
             $entrySummary = if ($script:LauncherEnabled) { 'Yes' } else { 'No' }
+            $ffmpegSummary = $null
+            if (-not (Test-CommandAvailable 'ffmpeg')) {
+                $ffmpegSummary = if ($script:InstallFfmpeg) { 'Yes' } else { 'No' }
+            }
             if ($mpvAvailableBeforeInstall) {
                 $pluginSummary = if ($script:InstallPlugin) { 'Yes' } else { 'No' }
-                $proceedQuestion = "Proceed with installation? (plugin: $pluginSummary, app entry: $entrySummary)"
+                if ($null -ne $ffmpegSummary) {
+                    $proceedQuestion = "Proceed with installation? (ffmpeg: $ffmpegSummary, plugin: $pluginSummary, app entry: $entrySummary)"
+                } else {
+                    $proceedQuestion = "Proceed with installation? (plugin: $pluginSummary, app entry: $entrySummary)"
+                }
             } else {
-                $proceedQuestion = "Proceed with installation? (app entry: $entrySummary)"
+                if ($null -ne $ffmpegSummary) {
+                    $proceedQuestion = "Proceed with installation? (ffmpeg: $ffmpegSummary, app entry: $entrySummary)"
+                } else {
+                    $proceedQuestion = "Proceed with installation? (app entry: $entrySummary)"
+                }
             }
             $proceedChoice = Show-Choice $proceedQuestion 'Yes  (recommended)' 'No, cancel'
             if ($proceedChoice -ne 1) {

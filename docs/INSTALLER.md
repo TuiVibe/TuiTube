@@ -56,6 +56,8 @@ PATH, never the machine PATH, and broadcasts `WM_SETTINGCHANGE`; open a new shel
 | `--with-ytdlp` | `-WithYtdlp` | Compatibility no-op; yt-dlp is installed when absent. |
 | `--no-ytdlp` | `-NoYtdlp` | Skip yt-dlp. Windows selects the slim archive and requires mpv on PATH. |
 | `--install-mpv` | `-InstallMpv` | Opt into package-manager mpv installation; Linux also requires `--yes`. |
+| `--install-ffmpeg` | `-InstallFfmpeg` | Opt into package-manager ffmpeg installation; requires `--yes` / `-Yes`. |
+| `--update` | `-Update` | Refresh TuiTube-managed dependencies and app files; never installs or upgrades system packages. |
 | `--install-plugin` | `-InstallPlugin` | Copy the plugin into the user's mpv scripts directory. |
 | `--uninstall` | `-Uninstall` | Remove installer-managed app/shim/PATH state. |
 | `--dry-run` | `-DryRun` | Print planned actions without downloading archives or mutating files. |
@@ -81,15 +83,18 @@ Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)
 Choose [1-2, Enter=1]:
 ```
 
-The installer asks at most three questions:
+The installer asks at most four questions:
 
-1. **mpv plugin**: only when `mpv` is already on PATH before installation. Default is
+1. **ffmpeg**: only when `ffmpeg` is missing and a supported package manager is available.
+   Default is **Yes** because merged downloads need it. Choosing Yes is explicit consent
+   to run the package manager; choosing No continues without ffmpeg.
+2. **mpv plugin**: only when `mpv` is already on PATH before installation. Default is
    **No** because the plugin is optional. `--install-plugin` / `-InstallPlugin` skips
    this question and means Yes.
-2. **App entry**: Linux asks about the desktop app-menu entry; Windows asks about the
+3. **App entry**: Linux asks about the desktop app-menu entry; Windows asks about the
    Start Menu shortcut. Default is **Yes**. Choosing No skips creation or updating, but
    does not remove an existing managed entry and does not drop manifest ownership of it.
-3. **Proceed confirmation**: repeats the effective choices and defaults to **Yes**.
+4. **Proceed confirmation**: repeats the effective choices and defaults to **Yes**.
    Choosing No or cancel exits 0 before downloads, temp directories, manifest work, or
    installation changes.
 
@@ -100,10 +105,11 @@ POSIX interrupt path and exits 130 without applying partial choices.
 Prompting is skipped in explicit non-interactive modes: `--yes` / `-Yes`, `--dry-run` /
 `-DryRun`, `--uninstall` / `-Uninstall`, and `--help` / `-Help`. `--yes` / `-Yes` means
 "skip prompts and accept recommended defaults" and is also the consent flag required by
-`--install-mpv` / `-InstallMpv`; it does not enable the mpv plugin unless the plugin flag
-is also passed. When no prompt channel is available, the installer prints
-`Non-interactive input; using recommended defaults.` once and continues with plugin off,
-app entry on, and proceed yes.
+`--install-mpv` / `-InstallMpv` and `--install-ffmpeg` / `-InstallFfmpeg`; it does not
+install either package without its explicit flag, and does not enable the mpv plugin
+unless the plugin flag is also passed. When no prompt channel is available, the installer
+prints `Non-interactive input; using recommended defaults.` once and continues with ffmpeg
+off, plugin off, app entry on, and proceed yes.
 
 Linux prompts use `/dev/tty`, not stdin, so `curl ... | bash` can still prompt when run
 from a terminal. If `/dev/tty` is unavailable or neither stdout nor stderr is a terminal,
@@ -123,14 +129,17 @@ download `install.ps1` and run it from a PowerShell console to answer prompts.
   on PATH. A PATH copy is reused in place and never replaced or duplicated; when it is
   reused, the bundled `yt-dlp.exe` is dropped from the staged archive so no second copy
   lands beside `tuitube.exe` (the bundled `mpv.exe` is always installed).
-- `ffmpeg`: optional, never installed automatically. The installer warns when absent.
+- `ffmpeg`: optional; the interactive installer asks before installing it, defaulting to
+  Yes. `--install-ffmpeg --yes` / `-InstallFfmpeg -Yes` is the non-interactive opt-in.
+  A failed ffmpeg install warns but does not fail the TuiTube install.
   When ffmpeg is discoverable, TuiTube passes `--ffmpeg-location` to yt-dlp so
   high-resolution downloads are merged into one file; without ffmpeg, downloads fall back
   to a single muxed (lower-quality) stream instead of leaving unmerged `.f*` fragments.
 
-The installer does not update an existing managed `yt-dlp` on reinstall. Use the
-underlying tool's updater (`yt-dlp -U` / package manager), or remove the managed copy and
-re-run the installer when no PATH copy shadows it.
+Plain reinstall does not update dependencies. `tuitube --update` is ownership-aware:
+it prompts before updating a TuiTube-managed yt-dlp, prints a skip line and command for
+package-manager-managed yt-dlp, and leaves external copies untouched. It never invokes a
+package manager or requires root.
 
 ## Transaction and Safety
 
@@ -176,6 +185,11 @@ re-invokes the platform installer. `tuitube --uninstall` does the same for remov
 need network access on first use. The installer resolves the newest release by default;
 `--version` pins one. A same-version re-run repairs the shim and preserves manifest
 ownership without creating a second backup.
+
+`tuitube --update` additionally checks dependency ownership. A TuiTube-managed yt-dlp is
+prompted for update when upstream changed (default Yes); a package-manager-managed copy is
+reported with the command to run and is never modified; external copies are left alone.
+Update mode never installs or upgrades system packages, including missing dependencies.
 
 The hard-coded fallback tag (`v0.1.1`) is used only when both the releases API and
 Atom feed fail. Maintainers should update it at release time. Normal resolution does not
@@ -277,7 +291,8 @@ declined launcher ownership preservation, invalid input, and non-interactive fal
   prompt path deliberately uses `/dev/tty` so stdin remains the script stream for
   `curl | bash`. No public non-interactive launcher opt-out is added.
 - Both installers create a desktop application entry by default (Linux `.desktop`,
-  Windows Start Menu `.lnk`); interactive users may decline it. No icon assets are
-  shipped yet, so entries use a generic icon.
+  Windows Start Menu `.lnk`); interactive users may decline it. New releases ship a PNG
+  icon for Linux and an ICO for Windows shortcuts; older icon-less archives fall back to
+  the previous generic icon behavior without failing.
 - Out of scope: macOS/BSD/ARM/32-bit, package-manager distribution, GUI installer,
   auto-update daemon, and `--update-deps`.

@@ -5,6 +5,7 @@ Name=TuiTube
 GenericName=YouTube Client
 Comment=Lightweight native Wayland YouTube client
 Exec="__EXEC__"
+Icon=tuitube
 Terminal=false
 Categories=AudioVideo;Video;
 Keywords=youtube;video;

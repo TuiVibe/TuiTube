@@ -38,7 +38,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Open a new terminal afterwards and run `tuitube`.
 
-**Requirements:** on Windows, nothing — mpv and yt-dlp are bundled. On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`); yt-dlp is fetched automatically. `ffmpeg` is optional — install it for best-quality downloads.
+**Requirements:** on Windows, nothing — mpv and yt-dlp are bundled. On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`); yt-dlp is fetched automatically. `ffmpeg` is optional; the installer offers to install it for merged high-resolution downloads.
 
 **Update or remove:**
 
@@ -61,6 +61,7 @@ Installer flags:
 ```bash
 sh install.sh --version v0.1.1      # pin a specific release
 sh install.sh --install-plugin      # also install the mpv plugin
+sh install.sh --install-ffmpeg --yes # install ffmpeg non-interactively
 sh install.sh --yes                 # skip all prompts, accept defaults
 ```
 
@@ -88,7 +89,7 @@ Launch `tuitube` (or find it in your app menu), type a search, press `Enter` to 
 | `Ctrl+Q` | Quit |
 | `F1` or `?` | Full shortcut list |
 
-Downloads merge to a single file automatically when `ffmpeg` is installed; without it you still get one playable file at muxed quality.
+Downloads merge to a single file automatically when `ffmpeg` is installed; without it you still get one playable file from YouTube's muxed formats, commonly 360p.
 
 ### The mpv plugin
 

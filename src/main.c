@@ -12,6 +12,20 @@
 #ifdef _WIN32
 #include <windows.h>
 
+typedef enum {
+    INSTALLER_MODE_INSTALL = 0,
+    INSTALLER_MODE_UPDATE,
+    INSTALLER_MODE_UNINSTALL
+} InstallerMode;
+
+static const char *installer_flag_for_mode(InstallerMode mode) {
+    switch (mode) {
+        case INSTALLER_MODE_UPDATE: return "--update";
+        case INSTALLER_MODE_UNINSTALL: return "--uninstall";
+        default: return "";
+    }
+}
+
 static void attach_parent_console(void) {
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         (void)freopen("CONOUT$", "w", stdout);
@@ -40,7 +54,7 @@ static wchar_t *win32_quote_arg(const wchar_t *arg) {
     return out;
 }
 
-static int run_installer_passthrough(bool uninstall) {
+static int run_installer_passthrough(InstallerMode mode) {
     attach_parent_console();
 
     char exe_dir[PATH_MAX];
@@ -84,7 +98,9 @@ static int run_installer_passthrough(bool uninstall) {
         wchar_t *qscript = win32_quote_arg(wscript);
         wchar_t *qps = win32_quote_arg(wps);
         if (qscript && qps) {
-            const wchar_t *extra = uninstall ? L" -Uninstall" : L"";
+            const wchar_t *extra = mode == INSTALLER_MODE_UNINSTALL ? L" -Uninstall"
+                                  : mode == INSTALLER_MODE_UPDATE ? L" -Update"
+                                                                  : L"";
             size_t clen = wcslen(qps) + wcslen(L" -NoProfile -ExecutionPolicy Bypass -File ") +
                           wcslen(qscript) + wcslen(extra) + 1;
             cmdline = malloc(clen * sizeof(wchar_t));
@@ -100,24 +116,26 @@ static int run_installer_passthrough(bool uninstall) {
     } else {
         wchar_t *qps = win32_quote_arg(wps);
         if (qps) {
-            const wchar_t *uninstall_expr = uninstall ? L"$true" : L"$false";
+            const wchar_t *mode_expr = mode == INSTALLER_MODE_UNINSTALL ? L"'Uninstall'"
+                                      : mode == INSTALLER_MODE_UPDATE ? L"'Update'"
+                                                                      : L"'Install'";
             const wchar_t *boot =
                 L" -NoProfile -ExecutionPolicy Bypass -Command \""
                 L"$ErrorActionPreference='Stop';"
                 L"$tmp=Join-Path $env:TEMP ('tuitube-install-'+[Guid]::NewGuid().ToString('N')+'.ps1');"
                 L"try {"
                 L"Invoke-WebRequest -Uri '" TT_INSTALLER_PS1_URL_W L"' -UseBasicParsing -OutFile $tmp;"
-                L"if ("
+                L"$__tt_mode="
                 ;
             const wchar_t *boot_mid =
-                L") { & $tmp -Uninstall } else { & $tmp }"
+                L"; if ($__tt_mode -eq 'Uninstall') { & $tmp -Uninstall } elseif ($__tt_mode -eq 'Update') { & $tmp -Update } else { & $tmp }"
                 L"} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }\"";
-            size_t clen = wcslen(qps) + wcslen(boot) + wcslen(uninstall_expr) + wcslen(boot_mid) + 1;
+            size_t clen = wcslen(qps) + wcslen(boot) + wcslen(mode_expr) + wcslen(boot_mid) + 1;
             cmdline = malloc(clen * sizeof(wchar_t));
             if (cmdline) {
                 wcscpy(cmdline, qps);
                 wcscat(cmdline, boot);
-                wcscat(cmdline, uninstall_expr);
+                wcscat(cmdline, mode_expr);
                 wcscat(cmdline, boot_mid);
             }
         }
@@ -158,9 +176,23 @@ static int run_installer_passthrough(bool uninstall) {
 #include <sys/wait.h>
 #include <unistd.h>
 
+typedef enum {
+    INSTALLER_MODE_INSTALL = 0,
+    INSTALLER_MODE_UPDATE,
+    INSTALLER_MODE_UNINSTALL
+} InstallerMode;
+
+static const char *installer_flag_for_mode(InstallerMode mode) {
+    switch (mode) {
+        case INSTALLER_MODE_UPDATE: return "--update";
+        case INSTALLER_MODE_UNINSTALL: return "--uninstall";
+        default: return "";
+    }
+}
+
 #define TT_INSTALLER_SH_URL "https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh"
 
-static int run_installer_passthrough(bool uninstall) {
+static int run_installer_passthrough(InstallerMode mode) {
     char exe_dir[PATH_MAX];
     char *local = NULL;
     if (tt_get_exe_dir(exe_dir, sizeof(exe_dir))) {
@@ -179,8 +211,8 @@ static int run_installer_passthrough(bool uninstall) {
     }
     if (pid == 0) {
         if (local) {
-            const char *flag = uninstall ? "--uninstall" : NULL;
-            if (flag) {
+            const char *flag = installer_flag_for_mode(mode);
+            if (flag[0]) {
                 execl("/bin/sh", "sh", local, flag, (char *)NULL);
             } else {
                 execl("/bin/sh", "sh", local, (char *)NULL);
@@ -191,13 +223,16 @@ static int run_installer_passthrough(bool uninstall) {
                 "tmp=\"${TMPDIR:-/tmp}/tuitube-install.$$.sh\"\n"
                 "trap 'rm -f \"$tmp\"' EXIT\n"
                 "curl -fsSL \"$TTURL\" -o \"$tmp\"\n"
-                "if [ \"$TTUNINSTALL\" = 1 ]; then\n"
+                "if [ \"$TTMODE\" = uninstall ]; then\n"
                 "  sh \"$tmp\" --uninstall\n"
+                "elif [ \"$TTMODE\" = update ]; then\n"
+                "  sh \"$tmp\" --update\n"
                 "else\n"
                 "  sh \"$tmp\"\n"
                 "fi\n";
             setenv("TTURL", TT_INSTALLER_SH_URL, 1);
-            setenv("TTUNINSTALL", uninstall ? "1" : "0", 1);
+            setenv("TTMODE", mode == INSTALLER_MODE_UNINSTALL ? "uninstall"
+                           : mode == INSTALLER_MODE_UPDATE ? "update" : "install", 1);
             execl("/bin/sh", "sh", "-c", script, (char *)NULL);
         }
         _exit(127);
@@ -305,9 +340,9 @@ int main(int argc, char **argv) {
             }
             cli_config_dir = argv[++i];
         } else if (strcmp(argv[i], "--update") == 0) {
-            return run_installer_passthrough(false);
+            return run_installer_passthrough(INSTALLER_MODE_UPDATE);
         } else if (strcmp(argv[i], "--uninstall") == 0) {
-            return run_installer_passthrough(true);
+            return run_installer_passthrough(INSTALLER_MODE_UNINSTALL);
         } else {
 #ifdef _WIN32
             attach_parent_console();

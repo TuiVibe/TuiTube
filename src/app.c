@@ -792,9 +792,15 @@ static void cb_download_video(void *ctx) {
     }
     char dir[PATH_MAX] = {0};
     char err[256] = {0};
-    if (player_download_start(&app->cfg, it, dir, sizeof(dir), err, sizeof(err))) {
-        ui_set_status(app->ui, "Downloading to %s: %s",
-                      dir, player_video_title_for(it, app->cfg.original_titles));
+    bool ffmpeg_present = false;
+    if (player_download_start(&app->cfg, it, dir, sizeof(dir), &ffmpeg_present, err, sizeof(err))) {
+        if (ffmpeg_present) {
+            ui_set_status(app->ui, "Downloading to %s: %s",
+                          dir, player_video_title_for(it, app->cfg.original_titles));
+        } else {
+            ui_set_status(app->ui, "Downloading to %s: %s (no ffmpeg; often 360p)",
+                          dir, player_video_title_for(it, app->cfg.original_titles));
+        }
         wayland_request_redraw(app->wl);
     } else {
         ui_set_status(app->ui, "%s", err[0] ? err : "Failed to start download");

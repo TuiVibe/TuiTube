@@ -561,11 +561,13 @@ static void test_player_utf8_validation(void) {
     assert(strstr(dl, "bestvideo") != NULL);
     player_map_download_format("1080p60", false, false, false, dl, sizeof(dl));
     assert(strstr(dl, "bestvideo") == NULL);
-    assert(strcmp(dl, "best[height<=1080]/best") == 0);
+    assert(strcmp(dl, "best[height<=1080][ext=mp4]/best[height<=1080]/best") == 0);
     player_map_download_format("720p", false, false, false, dl, sizeof(dl));
-    assert(strcmp(dl, "best[height<=720]/best") == 0);
+    assert(strcmp(dl, "best[height<=720][ext=mp4]/best[height<=720]/best") == 0);
     player_map_download_format("bestvideo[height<=480]/best", false, false, false, dl, sizeof(dl));
     assert(strcmp(dl, "bestvideo[height<=480]/best") == 0);
+    player_map_download_format("", false, false, false, dl, sizeof(dl));
+    assert(strcmp(dl, "best[height<=1080][ext=mp4]/best[height<=1080]/best") == 0);
 }
 
 static void test_model_favlist_and_history_persistence(void) {
@@ -3323,7 +3325,7 @@ static void test_ytdlp_path_resolution_and_mpv_opts(void) {
     assert(!has_ytdlp);
 
     char err[256] = {0};
-    assert(!player_download_start(&cfg, &vid, NULL, 0, err, sizeof(err)));
+    assert(!player_download_start(&cfg, &vid, NULL, 0, NULL, err, sizeof(err)));
     assert(strstr(err, "ytdlp_path") != NULL);
 
 #ifndef _WIN32
@@ -3336,7 +3338,7 @@ static void test_ytdlp_path_resolution_and_mpv_opts(void) {
     cfg.ytdlp_path = tt_strdup(nonexec);
     assert(player_resolve_ytdlp_path(&cfg, NULL) == NULL);
     memset(err, 0, sizeof(err));
-    assert(!player_download_start(&cfg, &vid, NULL, 0, err, sizeof(err)));
+    assert(!player_download_start(&cfg, &vid, NULL, 0, NULL, err, sizeof(err)));
     assert(strstr(err, "not executable") != NULL);
     test_unlink_file(nonexec);
 #endif
