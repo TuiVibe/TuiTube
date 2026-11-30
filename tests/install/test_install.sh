@@ -263,11 +263,18 @@ test_happy_path_and_idempotency() {
     check "PATH shim created" test -L "$CASE/root/bin/tuitube"
     check_eq "PATH shim target" "$CASE/root/data/tuitube/tuitube" "$(readlink "$CASE/root/bin/tuitube")"
     check "managed yt-dlp installed" test -x "$CASE/root/config/tuitube/yt-dlp"
+    check "desktop launcher created" test -f "$CASE/root/data/applications/tuitube.desktop"
+    sed "s|__EXEC__|$CASE/root/data/tuitube/tuitube|" "$TEST_DIR/fixtures/tuitube.desktop.expected" > "$CASE/expected.desktop"
+    check "desktop launcher content matches fixture" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        check "generated desktop entry validates" desktop-file-validate "$CASE/root/data/applications/tuitube.desktop"
+    fi
     shim_before=$(readlink "$CASE/root/bin/tuitube")
     check_ok "second identical install exits zero" run_installer --version v0.1.0-test
     check_eq "second install keeps one shim target" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
     backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
     check_eq "no nested backups after idempotent reinstall" 0 "$backups"
+    check "desktop launcher unchanged after reinstall" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
 }
 
 test_upgrade_preserves_user_files() {
@@ -416,6 +423,7 @@ test_uninstall_preserves_user_data() {
     check_ok "uninstall exits zero" run_installer --uninstall
     check "app directory removed" test ! -e "$CASE/root/data/tuitube"
     check "PATH shim removed" test ! -L "$CASE/root/bin/tuitube"
+    check "uninstall removes managed desktop launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
     check_eq "uninstall preserves config" '{"user":true}' "$(cat "$CASE/root/config/tuitube/tuitube.json")"
     check_eq "uninstall preserves favorites" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
     check_eq "uninstall preserves history" hist "$(cat "$CASE/root/config/tuitube/history.json")"
@@ -448,6 +456,76 @@ test_manifest_special_paths() {
     if command -v jq >/dev/null 2>&1; then
         check_eq "manifest preserves special install path" "$special" "$(jq -r .install_dir "$special/.tuitube-install.json")"
     fi
+}
+
+test_launcher_special_character_path() {
+    setup_case launcher-special
+    special="$CASE/root/data/with space \"quote\" ü"
+    check_ok "special-character install exits zero" run_installer --version v0.1.0-test --install-dir "$special"
+    check "desktop launcher exists for special path" test -f "$CASE/root/data/applications/tuitube.desktop"
+    grep -F "Exec=" "$CASE/root/data/applications/tuitube.desktop" | grep -F 'with space' >/dev/null 2>&1 &&
+        ok "desktop launcher Exec contains the special path" ||
+        not_ok "desktop launcher Exec contains the special path"
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        check "special-path desktop entry validates" desktop-file-validate "$CASE/root/data/applications/tuitube.desktop"
+    fi
+}
+
+test_launcher_unwritable_dir_nonfatal() {
+    setup_case launcher-unwritable
+    mkdir -p "$CASE/root/data"
+    printf 'not a directory\n' > "$CASE/root/data/applications"
+    check_ok "install with unwritable launcher dir exits zero" run_installer --version v0.1.0-test
+    check "app installed despite launcher failure" test -x "$CASE/root/data/tuitube/tuitube"
+    check_eq "launcher failure leaves no entry" 'not a directory' "$(cat "$CASE/root/data/applications")"
+}
+
+test_uninstall_preserves_modified_launcher() {
+    setup_case launcher-modified
+    check_ok "install for modified launcher test" run_installer --version v0.1.0-test
+    printf '[Desktop Entry]\nType=Application\nName=Custom\nExec=/usr/bin/other\n' > "$CASE/root/data/applications/tuitube.desktop"
+    check_ok "uninstall with modified launcher exits zero" run_installer --uninstall
+    check "modified launcher preserved" test -f "$CASE/root/data/applications/tuitube.desktop"
+    check_eq "modified launcher content unchanged" 'Name=Custom' "$(sed -n '3p' "$CASE/root/data/applications/tuitube.desktop")"
+}
+
+test_uninstall_preserves_foreign_launcher() {
+    setup_case launcher-foreign
+    check_ok "install for foreign launcher test" run_installer --version v0.1.0-test
+    printf '[Desktop Entry]\nType=Application\nName=Foreign\nExec=/usr/bin/foreign\n' > "$CASE/root/data/applications/foreign.desktop"
+    check_ok "uninstall with foreign launcher exits zero" run_installer --uninstall
+    check "foreign launcher preserved" test -f "$CASE/root/data/applications/foreign.desktop"
+    check "managed launcher removed" test ! -e "$CASE/root/data/applications/tuitube.desktop"
+}
+
+test_uninstall_preserves_outside_launcher_path() {
+    setup_case launcher-outside
+    check_ok "install for outside launcher test" run_installer --version v0.1.0-test
+    mkdir -p "$CASE/outside"
+    cp "$CASE/root/data/applications/tuitube.desktop" "$CASE/outside/tuitube.desktop"
+    if command -v jq >/dev/null 2>&1; then
+        _ol_json=$(cat "$CASE/root/data/tuitube/.tuitube-install.json")
+        printf '%s\n' "$_ol_json" | jq --arg lp "$CASE/outside/tuitube.desktop" '.launcher_path = $lp' > "$CASE/manifest-edit.json"
+        cp "$CASE/manifest-edit.json" "$CASE/root/data/tuitube/.tuitube-install.json"
+        check_ok "uninstall with outside launcher path exits zero" run_installer --uninstall
+        check "outside launcher preserved" test -f "$CASE/outside/tuitube.desktop"
+    else
+        say "skip: outside launcher path test requires jq"
+    fi
+}
+
+test_uninstall_pre_launcher_manifest() {
+    setup_case launcher-old-manifest
+    check_ok "install for old manifest test" run_installer --version v0.1.0-test
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s\n' "$(cat "$CASE/root/data/tuitube/.tuitube-install.json")" |
+            jq 'del(.launcher_managed, .launcher_path)' > "$CASE/manifest-old.json"
+        cp "$CASE/manifest-old.json" "$CASE/root/data/tuitube/.tuitube-install.json"
+    else
+        sed -i '/"launcher_managed"/d;/"launcher_path"/d' "$CASE/root/data/tuitube/.tuitube-install.json"
+    fi
+    check_ok "uninstall with pre-launcher manifest exits zero" run_installer --uninstall
+    check "pre-launcher uninstall leaves launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
 }
 
 test_checksum_formats() {
@@ -591,6 +669,12 @@ test_uninstall_preserves_user_data
 test_uninstall_unmanaged_files_preserved
 test_plugin_install_and_uninstall
 test_manifest_special_paths
+test_launcher_special_character_path
+test_launcher_unwritable_dir_nonfatal
+test_uninstall_preserves_modified_launcher
+test_uninstall_preserves_foreign_launcher
+test_uninstall_preserves_outside_launcher_path
+test_uninstall_pre_launcher_manifest
 test_checksum_formats
 test_duplicate_checksum
 test_archive_traversal

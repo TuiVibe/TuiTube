@@ -58,13 +58,13 @@ pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
 
 ## Install (one line)
 
-Linux/WSL (x86_64) — installs to `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube` and adds a `tuitube` symlink in `${XDG_BIN_HOME:-$HOME/.local/bin}`:
+Linux/WSL (x86_64) — installs to `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube`, adds a `tuitube` symlink in `${XDG_BIN_HOME:-$HOME/.local/bin}`, and creates a desktop launcher entry (`applications/tuitube.desktop`) so TuiTube appears in rofi/GNOME/KDE app search:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
 ```
 
-Windows 10/11 (x86_64) — installs the bundled archive to `%LOCALAPPDATA%\TuiTube`, creates a `tuitube.cmd` shim in `%LOCALAPPDATA%\TuiTube\bin`, and adds that directory to your **user** PATH:
+Windows 10/11 (x86_64) — installs the bundled archive to `%LOCALAPPDATA%\TuiTube`, creates a `tuitube.cmd` shim in `%LOCALAPPDATA%\TuiTube\bin`, adds that directory to your **user** PATH, and creates a Start Menu shortcut:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"

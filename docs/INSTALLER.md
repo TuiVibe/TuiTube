@@ -37,6 +37,11 @@ sh install.sh
 | Linux/WSL | `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube` | `${XDG_BIN_HOME:-$HOME/.local/bin}/tuitube` symlink |
 | Windows | `%LOCALAPPDATA%\TuiTube` | `%LOCALAPPDATA%\TuiTube\bin\tuitube.cmd` plus user PATH entry |
 
+Both installers also create a desktop launcher entry:
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/applications/tuitube.desktop` (visible in rofi, GNOME, KDE, and other XDG app menus).
+- Windows: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk` (visible in Start Menu search).
+Uninstall removes the entry only when it is still installer-managed and unmodified.
+
 The installer never edits shell rc files. On Linux it prints the exact `export PATH=...`
 line when the shim directory is not already on PATH. On Windows it edits only the user
 PATH, never the machine PATH, and broadcasts `WM_SETTINGCHANGE`; open a new shell afterward.
@@ -82,8 +87,9 @@ re-run the installer when no PATH copy shadows it.
    `..` traversal, duplicate entries, symlinks, and unexpected top-level names.
 5. Run `--help` smoke tests in staging and after the swap.
 6. Move an existing install to a sibling backup, rename the staged tree into place,
-   then create/repair the shim and PATH entry.
-7. Write `.tuitube-install.json` only after the app swap, shim, and smoke checks succeed.
+   then create/repair the shim, PATH entry, and desktop launcher entry.
+7. Write `.tuitube-install.json` only after the app swap, shim, launcher, and smoke checks
+   succeed.
 8. On failure, restore the previous app, shim, PATH value, and managed yt-dlp/plugin
    state. Print the backup path if automatic recovery is incomplete.
 
@@ -130,7 +136,9 @@ depend on it.
 ```
 
 Uninstall uses the manifest, not filename guessing. It refuses destructive deletion when
-the manifest is missing or corrupt, and preserves unrelated PATH/shim state.
+the manifest is missing or corrupt, and preserves unrelated PATH/shim state. The desktop
+launcher entry is removed only when the manifest records it as managed and the file still
+matches the generated content (Linux) or still targets the installed executable (Windows).
 
 ## Output and Color
 
@@ -188,6 +196,10 @@ manifest special characters, and uninstall preservation.
 - Windows PATH changes affect new shells only.
 - Windows unsigned binaries may be blocked by SmartScreen or Smart App Control; the
   installer cannot bypass that.
+- The desktop launcher entry may not appear in GNOME/KDE until the next login or
+  `update-desktop-database`; rofi reads it live.
+- If `XDG_DATA_HOME` or `APPDATA` changed between install and uninstall, the old launcher
+  entry is left in place with a warning because it falls outside the managed directory.
 
 ## Design Notes and Scope
 
@@ -197,5 +209,8 @@ manifest special characters, and uninstall preservation.
 - Linux installs yt-dlp to the TuiTube config directory so standalone and plugin modes
   both discover it.
 - Windows defaults to the bundled archive so mpv and yt-dlp arrive together.
+- Both installers create a desktop launcher entry by default (Linux `.desktop`, Windows
+  Start Menu `.lnk`); a future interactive TUI may offer related choices. No icon assets
+  are shipped yet, so entries use a generic icon.
 - Out of scope: macOS/BSD/ARM/32-bit, package-manager distribution, GUI installer,
-  auto-update daemon, launcher `.desktop`/Start Menu entries, and `--update-deps`.
+  auto-update daemon, and `--update-deps`.

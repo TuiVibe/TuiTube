@@ -89,6 +89,13 @@ $script:PluginBackups = @()
 $script:PluginForceBackups = @()
 $script:PreservedFiles = @()
 $script:PreservedDirs = @()
+$script:LauncherDir = $null
+$script:LauncherPath = $null
+$script:LauncherManaged = $false
+$script:LauncherChanged = $false
+$script:LauncherExisted = $false
+$script:LauncherBackupPath = $null
+$script:LauncherWritten = $false
 $script:MpvInstalledByInstaller = $false
 $script:ExitCode = 0
 $script:ColorOut = $false
@@ -120,6 +127,7 @@ Defaults:
   shim:   %LOCALAPPDATA%\TuiTube\bin\tuitube.cmd
   plugin: %APPDATA%\mpv\scripts
   yt-dlp: beside tuitube.exe in the app directory (bundled archive)
+  start menu: %APPDATA%\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk
 
 Update:
   Re-run the same command. Uninstall with -Uninstall.
@@ -493,8 +501,11 @@ function Resolve-InstallerPaths {
     if (-not [string]::IsNullOrEmpty($appDataRoot) -and (Test-PathEqual $script:InstallDir $appDataRoot)) {
         Usage-Error '-InstallDir cannot be the APPDATA directory'
     }
+    if (Test-PathWithin $script:InstallDir $script:LauncherDir) {
+        Usage-Error '-InstallDir cannot contain the Start Menu directory'
+    }
     if ($script:TestRoot) {
-        foreach ($p in @($script:InstallDir, $script:BinDir, $script:ConfigDir, $script:PluginDir)) {
+        foreach ($p in @($script:InstallDir, $script:BinDir, $script:ConfigDir, $script:PluginDir, $script:LauncherDir)) {
             if (-not (Test-PathWithin $p $script:TestRoot)) {
                 Usage-Error "Installer path escapes TUITUBE_TEST_ROOT: $p"
             }
@@ -503,6 +514,8 @@ function Resolve-InstallerPaths {
 
     $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
     $script:YtdlpTarget = Join-Path $script:InstallDir 'yt-dlp.exe'
+    $script:LauncherDir = Join-Path $script:AppData 'Microsoft\Windows\Start Menu\Programs'
+    $script:LauncherPath = Join-Path $script:LauncherDir 'TuiTube.lnk'
 }
 
 function Assert-WindowsPlatform {
@@ -1443,6 +1456,118 @@ function Verify-Shim {
     }
 }
 
+function Write-LauncherEntry {
+    $target = Join-Path $script:InstallDir 'tuitube.exe'
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        Write-Warn "Cannot create Start Menu shortcut; missing executable: $target"
+        Preserve-LauncherOwnership
+        return
+    }
+    if ((Test-Path -LiteralPath $script:LauncherPath) -and -not (Test-Path -LiteralPath $script:LauncherPath -PathType Leaf)) {
+        Write-Warn "Start Menu shortcut path is not a regular file: $($script:LauncherPath)"
+        Preserve-LauncherOwnership
+        return
+    }
+    if (Test-Path -LiteralPath $script:LauncherPath -PathType Leaf) {
+        $existingTarget = $null
+        $existingWorkDir = $null
+        $readShell = $null
+        $readShortcut = $null
+        $readOk = $false
+        try {
+            $readShell = New-Object -ComObject WScript.Shell
+            $readShortcut = $readShell.CreateShortcut($script:LauncherPath)
+            $existingTarget = $readShortcut.TargetPath
+            $existingWorkDir = $readShortcut.WorkingDirectory
+            $readOk = $true
+        } catch {
+            $readOk = $false
+        } finally {
+            try { if ($null -ne $readShortcut) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($readShortcut) } } catch { }
+            try { if ($null -ne $readShell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($readShell) } } catch { }
+        }
+        if ($readOk -and
+            [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingTarget, $target) -and
+            [StringComparer]::OrdinalIgnoreCase.Equals([string]$existingWorkDir, $script:InstallDir)) {
+            $script:LauncherManaged = $true
+            $script:LauncherWritten = $true
+            Write-Check "Start Menu shortcut already up to date: $($script:LauncherPath)"
+            return
+        }
+        $script:LauncherBackupPath = Join-Path $script:TempDir 'tuitube.lnk.previous'
+        try {
+            Copy-Item -LiteralPath $script:LauncherPath -Destination $script:LauncherBackupPath -Force
+            $script:LauncherExisted = $true
+        } catch {
+            Write-Warn "Could not back up existing Start Menu shortcut: $($script:LauncherPath)"
+        }
+    }
+    if (-not (Test-Path -LiteralPath $script:LauncherDir)) {
+        try {
+            New-Item -ItemType Directory -Path $script:LauncherDir -Force | Out-Null
+        } catch {
+            Write-Warn "Could not create Start Menu directory: $($script:LauncherDir)"
+            Preserve-LauncherOwnership
+            return
+        }
+    }
+    $shell = $null
+    $shortcut = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($script:LauncherPath)
+        $shortcut.TargetPath = $target
+        $shortcut.WorkingDirectory = $script:InstallDir
+        $shortcut.Description = 'TuiTube - Lightweight native YouTube client'
+        $shortcut.IconLocation = "$target,0"
+        $shortcut.Save()
+    } catch {
+        if (Test-Path -LiteralPath $script:LauncherPath) {
+            try { Remove-Item -LiteralPath $script:LauncherPath -Force } catch { }
+        }
+        Write-Warn "Could not create Start Menu shortcut: $($_.Exception.Message)"
+        Preserve-LauncherOwnership
+        return
+    } finally {
+        try { if ($null -ne $shortcut) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) } } catch { }
+        try { if ($null -ne $shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } } catch { }
+    }
+    $script:LauncherChanged = $true
+    $script:LauncherManaged = $true
+    $script:LauncherWritten = $true
+    Write-Install "Start Menu shortcut created at $($script:LauncherPath)"
+}
+
+function Preserve-LauncherOwnership {
+    if ($script:LauncherWritten) { return }
+    if ($script:OldManifestOk -and $null -ne $script:OldManifest -and
+        $script:OldManifest.launcher_managed -eq $true -and
+        -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path)) {
+        $script:LauncherManaged = $true
+        $script:LauncherPath = [string]$script:OldManifest.launcher_path
+        Write-Check "Preserving managed Start Menu shortcut: $($script:LauncherPath)"
+    }
+}
+
+function Test-LauncherEntry {
+    if (-not $script:LauncherWritten) { return }
+    $target = Join-Path $script:InstallDir 'tuitube.exe'
+    $shell = $null
+    $shortcut = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($script:LauncherPath)
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals([string]$shortcut.TargetPath, $target)) {
+            Write-Warn "Start Menu shortcut target mismatch: $($script:LauncherPath)"
+        }
+    } catch {
+        Write-Warn "Start Menu shortcut verification failed: $($_.Exception.Message)"
+    } finally {
+        try { if ($null -ne $shortcut) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) } } catch { }
+        try { if ($null -ne $shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } } catch { }
+    }
+}
+
 function Install-PluginFiles {
     if (-not $script:InstallPlugin) { return }
     if ($script:PluginPlan.Count -eq 0) {
@@ -1488,6 +1613,20 @@ function Rollback {
         try {
             if (Test-Path -LiteralPath $script:ShimPath) {
                 Remove-Item -LiteralPath $script:ShimPath -Force
+            }
+        } catch {
+            $ok = $false
+        }
+    }
+    if ($script:LauncherChanged) {
+        try {
+            if ($script:LauncherExisted -and $script:LauncherBackupPath -and (Test-Path -LiteralPath $script:LauncherBackupPath -PathType Leaf)) {
+                if (-not (Test-Path -LiteralPath $script:LauncherDir)) {
+                    New-Item -ItemType Directory -Path $script:LauncherDir -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $script:LauncherBackupPath -Destination $script:LauncherPath -Force
+            } elseif (Test-Path -LiteralPath $script:LauncherPath) {
+                Remove-Item -LiteralPath $script:LauncherPath -Force
             }
         } catch {
             $ok = $false
@@ -1599,6 +1738,8 @@ function Write-Manifest {
         ytdlp_path = [string]$script:YtdlpPath
         plugin_managed = [bool]$script:PluginManaged
         plugin_paths = @($script:PluginPaths)
+        launcher_managed = [bool]$script:LauncherManaged
+        launcher_path = $(if ($script:LauncherManaged) { [string]$script:LauncherPath } else { '' })
         managed_runtime_dlls = @($managedDllNames | Sort-Object -Unique)
         managed_files = @($managed | Sort-Object)
         preserved_files = @($script:PreservedFiles)
@@ -1639,6 +1780,9 @@ function Complete-Install {
     }
     if ($script:MpvInstalledByInstaller) {
         Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+    }
+    if ($script:LauncherManaged) {
+        Write-Install "Start Menu shortcut: $($script:LauncherPath)"
     }
     Write-Install "Open a new shell to pick up the updated user PATH."
     Write-Install "Run 'tuitube' (or '$($script:ShimPath)') to start."
@@ -1755,12 +1899,46 @@ function Invoke-Uninstall {
             Write-Install "Removed managed user PATH entry: $($script:BinDir)"
         }
     }
+
+    if ($manifest.launcher_managed -eq $true) {
+        $lp = [string]$manifest.launcher_path
+        if ([string]::IsNullOrEmpty($lp)) { $lp = $script:LauncherPath }
+        if (-not (Test-PathWithin $lp $script:LauncherDir) -and -not [StringComparer]::OrdinalIgnoreCase.Equals($lp, $script:LauncherPath)) {
+            Write-Warn "Leaving Start Menu shortcut outside the managed directory: $lp"
+        } elseif (-not (Test-Path -LiteralPath $lp -PathType Leaf)) {
+            Write-Check "Start Menu shortcut already absent: $lp"
+        } else {
+            $expectedTarget = Join-Path $script:InstallDir 'tuitube.exe'
+            $removeShortcut = $false
+            $shell = $null
+            $shortcut = $null
+            try {
+                $shell = New-Object -ComObject WScript.Shell
+                $shortcut = $shell.CreateShortcut($lp)
+                if ([StringComparer]::OrdinalIgnoreCase.Equals([string]$shortcut.TargetPath, $expectedTarget)) {
+                    $removeShortcut = $true
+                } else {
+                    Write-Warn "Leaving modified Start Menu shortcut: $lp"
+                }
+            } catch {
+                Write-Warn "Leaving Start Menu shortcut (could not verify target): $lp"
+            } finally {
+                try { if ($null -ne $shortcut) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) } } catch { }
+                try { if ($null -ne $shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } } catch { }
+            }
+            if ($removeShortcut) {
+                Remove-Item -LiteralPath $lp -Force
+                Write-Install "Removed managed Start Menu shortcut: $lp"
+            }
+        }
+    }
     Write-Install 'Uninstall complete. User config/state and downloads were preserved.'
 }
 
 function Write-ManualCleanup {
     Write-Err "Managed app directory: $($script:InstallDir)"
     Write-Err "PATH shim: $($script:ShimPath)"
+    Write-Err "Start Menu shortcut: $($script:LauncherPath)"
     Write-Err "Installer yt-dlp path: $($script:YtdlpTarget)"
     Write-Err "mpv plugin directory: $($script:PluginDir)"
     Write-Err 'Remove only paths you recognize; user config/state and downloads must be preserved.'
@@ -1770,6 +1948,7 @@ function Invoke-DryRun {
     Write-Check "Platform: Windows $($env:PROCESSOR_ARCHITECTURE)"
     Write-Check "Install directory: $($script:InstallDir)"
     Write-Check "PATH shim: $($script:ShimPath)"
+    Write-Check "Start Menu shortcut: $($script:LauncherPath)"
     Write-Check "Plugin target: $($script:PluginDir)"
     if ($script:Version) {
         Write-Check "Version: $($script:Version)"
@@ -1838,6 +2017,13 @@ function Invoke-Install {
                 }
             }
             Verify-Shim
+            Write-LauncherEntry
+            Test-LauncherEntry
+            if ($script:LauncherWritten -and $script:OldManifest.launcher_managed -eq $true -and
+                -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path) -and
+                -not [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.launcher_path, $script:LauncherPath)) {
+                Write-Warn "Previous Start Menu shortcut left in place: $($script:OldManifest.launcher_path)"
+            }
             if ($script:InstallPlugin) {
                 $installedDll = Join-Path $script:InstallDir 'tuitube.dll'
                 if (-not (Test-Path -LiteralPath $installedDll -PathType Leaf)) {
@@ -1940,6 +2126,14 @@ function Invoke-Install {
         $script:PathEntryAdded = $true
     }
     Verify-Shim
+    Write-LauncherEntry
+    Test-LauncherEntry
+    if ($script:LauncherWritten -and $script:OldManifestOk -and $null -ne $script:OldManifest -and
+        $script:OldManifest.launcher_managed -eq $true -and
+        -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path) -and
+        -not [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.launcher_path, $script:LauncherPath)) {
+        Write-Warn "Previous Start Menu shortcut left in place: $($script:OldManifest.launcher_path)"
+    }
     Install-PluginFiles
     if ($script:InstallPlugin) {
         foreach ($entry in $script:PluginPlan) {

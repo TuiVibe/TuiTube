@@ -202,6 +202,15 @@ function Test-HappyPath {
     Assert-Exit 'happy path exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     Assert-True 'app exe installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
     Assert-True 'shim created' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd'))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'Start Menu shortcut created' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    $expectedTarget = Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($launcherLnk)
+    Assert-Equal 'Start Menu shortcut target' $expectedTarget $sc.TargetPath
+    Assert-Equal 'Start Menu shortcut workdir' (Join-Path $case 'root\AppData\Local\TuiTube') $sc.WorkingDirectory
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sc)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     Assert-True 'PATH entry added' ($pathRaw -like '*TuiTube\bin*')
     $manifest = Get-Manifest $case
@@ -258,6 +267,8 @@ function Test-UninstallPreservesData {
     Assert-Exit 'uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
     Assert-True 'app directory removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
     Assert-True 'shim removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'Start Menu shortcut removed on uninstall' (-not (Test-Path -LiteralPath $launcherLnk))
     Assert-Equal 'config preserved' '{"user":true}' ([IO.File]::ReadAllText((Join-Path $config 'tuitube.json')))
     Assert-Equal 'favorites preserved' 'fav' ([IO.File]::ReadAllText((Join-Path $config 'favlist.json')))
     Assert-Equal 'history preserved' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
