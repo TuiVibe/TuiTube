@@ -6,6 +6,7 @@
 #include "wayland.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -17,8 +18,255 @@ static void attach_parent_console(void) {
         (void)freopen("CONOUT$", "w", stderr);
     }
 }
+
+#define TT_INSTALLER_PS1_URL "https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1"
+
+static wchar_t *win32_quote_arg(const wchar_t *arg) {
+    size_t len = wcslen(arg);
+    size_t extra = 2;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'"') extra += 1;
+    }
+    wchar_t *out = malloc((len + extra + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    wchar_t *w = out;
+    *w++ = L'"';
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'"') *w++ = L'\\';
+        *w++ = *p;
+    }
+    *w++ = L'"';
+    *w = L'\0';
+    return out;
+}
+
+static int run_installer_passthrough(bool uninstall) {
+    attach_parent_console();
+
+    char exe_dir[PATH_MAX];
+    bool have_exe_dir = tt_get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    wchar_t *wscript = NULL;
+    wchar_t *downloaded_tmp = NULL;
+    if (have_exe_dir) {
+        char *local = tt_path_join(exe_dir, "install.ps1");
+        if (local && tt_file_exists(local)) {
+            wscript = tt_utf8_to_wide(local);
+        }
+        free(local);
+    }
+
+    if (!wscript) {
+        wchar_t wtmp[MAX_PATH];
+        DWORD tn = GetTempPathW(MAX_PATH, wtmp);
+        if (tn == 0 || tn >= MAX_PATH) {
+            fprintf(stderr, "Error: cannot locate a temporary directory\n");
+            return 1;
+        }
+        wchar_t wpath[MAX_PATH];
+        if (GetTempFileNameW(wtmp, L"tti", 0, wpath) == 0) {
+            fprintf(stderr, "Error: cannot create a temporary installer file\n");
+            return 1;
+        }
+        wchar_t wps1[MAX_PATH];
+        wcscpy(wps1, wpath);
+        wchar_t *dot = wcsrchr(wps1, L'.');
+        if (!dot || wcslen(wps1) + 2 >= MAX_PATH) {
+            DeleteFileW(wpath);
+            fprintf(stderr, "Error: cannot create a temporary installer file\n");
+            return 1;
+        }
+        wcscpy(dot, L".ps1");
+        if (!MoveFileW(wpath, wps1)) {
+            DeleteFileW(wpath);
+            fprintf(stderr, "Error: cannot create a temporary installer file\n");
+            return 1;
+        }
+        wcscpy(wpath, wps1);
+        wchar_t *wurl = tt_utf8_to_wide(TT_INSTALLER_PS1_URL);
+        if (!wurl) {
+            DeleteFileW(wpath);
+            fprintf(stderr, "Error: out of memory\n");
+            return 1;
+        }
+        HMODULE wininet = LoadLibraryW(L"wininet.dll");
+        typedef BOOL (WINAPI *UrlDownloadFn)(void *, LPCWSTR, LPCWSTR, DWORD, void *);
+        UrlDownloadFn download_fn = NULL;
+        if (wininet) {
+            download_fn = (UrlDownloadFn)(void *)GetProcAddress(wininet, "URLDownloadToFileW");
+        }
+        HRESULT hr = E_FAIL;
+        if (download_fn) {
+            hr = download_fn(NULL, wurl, wpath, 0, NULL);
+        }
+        free(wurl);
+        if (wininet) FreeLibrary(wininet);
+        if (FAILED(hr)) {
+            DeleteFileW(wpath);
+            fprintf(stderr, "Error: failed to download install.ps1 (check your network connection)\n");
+            return 1;
+        }
+        wscript = malloc((wcslen(wpath) + 1) * sizeof(wchar_t));
+        if (!wscript) {
+            DeleteFileW(wpath);
+            fprintf(stderr, "Error: out of memory\n");
+            return 1;
+        }
+        wcscpy(wscript, wpath);
+        downloaded_tmp = wscript;
+    }
+
+    wchar_t *wps = NULL;
+    wchar_t system32[MAX_PATH];
+    UINT sn = GetSystemDirectoryW(system32, MAX_PATH);
+    if (sn > 0 && sn < MAX_PATH) {
+        size_t need = wcslen(system32) + wcslen(L"\\WindowsPowerShell\\v1.0\\powershell.exe") + 1;
+        wps = malloc(need * sizeof(wchar_t));
+        if (wps) {
+            wcscpy(wps, system32);
+            wcscat(wps, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+        }
+    }
+    if (!wps || GetFileAttributesW(wps) == INVALID_FILE_ATTRIBUTES) {
+        free(wps);
+        wps = NULL;
+        const wchar_t *fallback = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        wps = malloc((wcslen(fallback) + 1) * sizeof(wchar_t));
+        if (wps) wcscpy(wps, fallback);
+    }
+    if (!wps) {
+        free(wscript);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+
+    wchar_t *qscript = win32_quote_arg(wscript);
+    if (!qscript) {
+        free(wps);
+        free(wscript);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    wchar_t *qps = win32_quote_arg(wps);
+    if (!qps) {
+        free(qscript);
+        free(wps);
+        free(wscript);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    const wchar_t *extra = uninstall ? L" -Uninstall" : L"";
+    size_t clen = wcslen(qps) + wcslen(L" -NoProfile -ExecutionPolicy Bypass -File ") + wcslen(qscript) + wcslen(extra) + 1;
+    wchar_t *cmdline = malloc(clen * sizeof(wchar_t));
+    if (!cmdline) {
+        free(qps);
+        free(qscript);
+        free(wps);
+        free(wscript);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+    wcscpy(cmdline, qps);
+    wcscat(cmdline, L" -NoProfile -ExecutionPolicy Bypass -File ");
+    wcscat(cmdline, qscript);
+    wcscat(cmdline, extra);
+    free(qps);
+    free(qscript);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    DWORD last_err = ok ? 0 : GetLastError();
+    free(cmdline);
+    free(wps);
+    if (!ok) {
+        if (downloaded_tmp) DeleteFileW(downloaded_tmp);
+        free(wscript);
+        fprintf(stderr, "Error: failed to launch PowerShell (error %lu)\n", (unsigned long)last_err);
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (downloaded_tmp) DeleteFileW(downloaded_tmp);
+    free(wscript);
+    return (int)exit_code;
+}
 #else
+#include <errno.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define TT_INSTALLER_SH_URL "https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh"
+
+static int run_installer_passthrough(bool uninstall) {
+    char exe_dir[PATH_MAX];
+    char *local = NULL;
+    if (tt_get_exe_dir(exe_dir, sizeof(exe_dir))) {
+        local = tt_path_join(exe_dir, "install.sh");
+        if (local && !tt_file_exists(local)) {
+            free(local);
+            local = NULL;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "Error: failed to start the installer: %s\n", strerror(errno));
+        free(local);
+        return 1;
+    }
+    if (pid == 0) {
+        if (local) {
+            const char *flag = uninstall ? "--uninstall" : NULL;
+            if (flag) {
+                execl("/bin/sh", "sh", local, flag, (char *)NULL);
+            } else {
+                execl("/bin/sh", "sh", local, (char *)NULL);
+            }
+        } else {
+            const char *script =
+                "set -e\n"
+                "tmp=\"${TMPDIR:-/tmp}/tuitube-install.$$.sh\"\n"
+                "trap 'rm -f \"$tmp\"' EXIT\n"
+                "curl -fsSL \"$TTURL\" -o \"$tmp\"\n"
+                "if [ \"$TTUNINSTALL\" = 1 ]; then\n"
+                "  sh \"$tmp\" --uninstall\n"
+                "else\n"
+                "  sh \"$tmp\"\n"
+                "fi\n";
+            setenv("TTURL", TT_INSTALLER_SH_URL, 1);
+            setenv("TTUNINSTALL", uninstall ? "1" : "0", 1);
+            execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+        }
+        _exit(127);
+    }
+    free(local);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "Error: failed to wait for the installer: %s\n", strerror(errno));
+            return 1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 127) {
+            fprintf(stderr, "Error: failed to launch the installer shell\n");
+            return 1;
+        }
+        return WEXITSTATUS(status);
+    }
+    fprintf(stderr, "Error: installer terminated abnormally\n");
+    return 1;
+}
 
 static volatile sig_atomic_t g_sig_stop = 0;
 
@@ -38,6 +286,8 @@ static void print_help(const char *prog) {
            "%s\n\n"
            "Options:\n"
            "  --config-dir <dir>   Override configuration directory\n"
+           "  --update             Re-run the platform installer to update TuiTube\n"
+           "  --uninstall          Re-run the platform installer to remove TuiTube\n"
            "  -h, --help           Show this help message and exit\n",
            prog, tagline);
 }
@@ -100,6 +350,10 @@ int main(int argc, char **argv) {
                 return 1;
             }
             cli_config_dir = argv[++i];
+        } else if (strcmp(argv[i], "--update") == 0) {
+            return run_installer_passthrough(false);
+        } else if (strcmp(argv[i], "--uninstall") == 0) {
+            return run_installer_passthrough(true);
         } else {
 #ifdef _WIN32
             attach_parent_console();

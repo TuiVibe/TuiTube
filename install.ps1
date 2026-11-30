@@ -114,7 +114,7 @@ Options:
   -Version <tag>       Install a specific release tag (for example v0.1.0-beta.11)
   -InstallDir <dir>    Override the application directory (absolute path)
   -BinDir <dir>        Override the PATH shim directory (absolute path)
-  -WithYtdlp           Compatibility no-op; bundled yt-dlp is used by default
+  -WithYtdlp           Compatibility no-op; a usable yt-dlp on PATH is reused, otherwise the bundled copy is installed
   -NoYtdlp             Use the slim archive and do not install yt-dlp (requires mpv)
   -InstallMpv          Install mpv with winget/scoop when a slim archive needs it
   -InstallPlugin       Copy tuitube.dll and runtime DLLs into %APPDATA%\mpv\scripts
@@ -128,7 +128,7 @@ Defaults:
   app:    %LOCALAPPDATA%\TuiTube
   shim:   %LOCALAPPDATA%\TuiTube\bin\tuitube.cmd
   plugin: %APPDATA%\mpv\scripts
-  yt-dlp: beside tuitube.exe in the app directory (bundled archive)
+  yt-dlp: existing PATH copy reused when present; otherwise beside tuitube.exe (bundled archive)
   start menu: %APPDATA%\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk
 
 Update:
@@ -1290,10 +1290,40 @@ function Prepare-Ytdlp {
     $script:YtdlpPath = ''
     if ($script:ArchiveIsBundled) {
         $bundled = Join-Path $script:StagedApp 'yt-dlp.exe'
+        if ($script:OldManifestOk -and $script:OldManifest.ytdlp_managed -eq $true -and
+            -not [string]::IsNullOrEmpty([string]$script:OldManifest.ytdlp_path) -and
+            [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.ytdlp_path, $script:YtdlpTarget)) {
+            [void](Test-StagedExecutable $bundled '--version' 'Bundled yt-dlp')
+            $script:YtdlpPath = $script:YtdlpTarget
+            $script:YtdlpManaged = $true
+            Write-Verify 'Bundled yt-dlp --version smoke test passed'
+            return
+        }
+        if ((Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) -and
+            ($script:PreservedFiles -contains 'yt-dlp.exe')) {
+            [void](Test-StagedExecutable (Join-Path $script:StagedApp 'yt-dlp.exe') '--version' 'Existing yt-dlp')
+            $script:YtdlpPath = $script:YtdlpTarget
+            $script:YtdlpManaged = $false
+            Write-Check "Using existing yt-dlp at $($script:YtdlpTarget)"
+            return
+        }
+        if (Test-CommandAvailable 'yt-dlp') {
+            $script:YtdlpPath = Get-CommandPath 'yt-dlp'
+            $script:YtdlpManaged = $false
+            Remove-Item -LiteralPath $bundled -Force
+            Write-Check "yt-dlp found at $($script:YtdlpPath); skipping managed install"
+            return
+        }
         [void](Test-StagedExecutable $bundled '--version' 'Bundled yt-dlp')
         $script:YtdlpPath = $script:YtdlpTarget
         $script:YtdlpManaged = $true
         Write-Verify 'Bundled yt-dlp --version smoke test passed'
+        return
+    }
+    if (Test-CommandAvailable 'yt-dlp') {
+        $script:YtdlpPath = Get-CommandPath 'yt-dlp'
+        $script:YtdlpManaged = $false
+        Write-Check "yt-dlp found at $($script:YtdlpPath); skipping managed install"
         return
     }
     if ($script:NoYtdlp) {
@@ -1479,8 +1509,11 @@ function Install-AppSwap {
 function Install-PreparedYtdlp {
     if (-not $script:YtdlpManaged) { return }
     if ($script:ArchiveIsBundled) {
-        [void](Test-StagedExecutable (Join-Path $script:InstallDir 'yt-dlp.exe') '--version' 'Installed yt-dlp')
-        Write-Verify 'Installed yt-dlp --version smoke test passed'
+        $installedYtdlp = Join-Path $script:InstallDir 'yt-dlp.exe'
+        if (Test-Path -LiteralPath $installedYtdlp -PathType Leaf) {
+            [void](Test-StagedExecutable $installedYtdlp '--version' 'Installed yt-dlp')
+            Write-Verify 'Installed yt-dlp --version smoke test passed'
+        }
         return
     }
     if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {

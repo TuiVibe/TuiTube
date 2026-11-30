@@ -532,6 +532,36 @@ static void test_player_format_mapping(void) {
     assert(strcmp(out, "bestvideo[height<=480]/best") == 0);
 }
 
+static void test_player_utf8_validation(void) {
+    assert(player_utf8_valid(""));
+    assert(player_utf8_valid("plain ascii path"));
+    assert(player_utf8_valid("C:\\Videos\\Ph\xC3\xADm \xC4\x90\xE1\xBB\x8F.mp4"));
+    assert(player_utf8_valid("Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t"));
+    assert(player_utf8_valid("\xF0\x9F\x98\x80 emoji"));
+    assert(player_utf8_valid("\xE2\x82\xAC"));
+
+    assert(!player_utf8_valid(NULL));
+    assert(!player_utf8_valid("\xC3"));
+    assert(!player_utf8_valid("\xC3\x28"));
+    assert(!player_utf8_valid("\x80"));
+    assert(!player_utf8_valid("\xE1\xBA"));
+    assert(!player_utf8_valid("\xED\xA0\x80"));
+    assert(!player_utf8_valid("\xF0\x9F\x98"));
+    assert(!player_utf8_valid("\xC0\xAF"));
+    assert(!player_utf8_valid("Ph\xEDm \xD0\xE1\xBB\x8F"));
+
+    char dl[512];
+    player_map_download_format("1080p60", false, false, true, dl, sizeof(dl));
+    assert(strstr(dl, "bestvideo") != NULL);
+    player_map_download_format("1080p60", false, false, false, dl, sizeof(dl));
+    assert(strstr(dl, "bestvideo") == NULL);
+    assert(strcmp(dl, "best[height<=1080]/best") == 0);
+    player_map_download_format("720p", false, false, false, dl, sizeof(dl));
+    assert(strcmp(dl, "best[height<=720]/best") == 0);
+    player_map_download_format("bestvideo[height<=480]/best", false, false, false, dl, sizeof(dl));
+    assert(strcmp(dl, "bestvideo[height<=480]/best") == 0);
+}
+
 static void test_model_favlist_and_history_persistence(void) {
     /* Load favlist containing [null] entries cleanly */
     char null_fav_path[PATH_MAX];
@@ -3019,6 +3049,7 @@ int main(void) {
     RUN_TEST(test_rss_and_feed_filtering);
     RUN_TEST(test_config_theme_and_keybindings);
     RUN_TEST(test_player_format_mapping);
+    RUN_TEST(test_player_utf8_validation);
     RUN_TEST(test_model_favlist_and_history_persistence);
     RUN_TEST(test_image_decoding_and_mascot);
     RUN_TEST(test_wcag_themes_and_default_dark);

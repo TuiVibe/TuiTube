@@ -27,6 +27,8 @@ bool player_build_mpv_ytdl_script_opt(const TuiTubeConfig *cfg, char *out, size_
 
 bool player_map_video_format(const char *video_format, bool allow_hdr, bool all_codecs,
                              char *out, size_t out_cap);
+void player_map_download_format(const char *video_format, bool allow_hdr, bool all_codecs,
+                                bool ffmpeg_present, char *out, size_t out_cap);
 
 const char *player_video_title(const MediaItem *video);
 const char *player_video_title_for(const MediaItem *video, bool use_original);
@@ -46,6 +48,7 @@ size_t player_get_active_download_summary(double *out_progress, char *out_title,
 bool player_poll_download_progress(void);
 bool player_poll_download_event(DownloadEvent *out_ev);
 bool player_parse_ytdlp_progress_line(const char *line, double *out_progress);
+bool player_utf8_valid(const char *s);
 
 bool player_copy_wl_copy(const char *text);
 

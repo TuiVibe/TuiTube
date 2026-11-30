@@ -85,7 +85,7 @@ sh install.sh
 **Dependencies:**
 
 - **`mpv`:** required on Linux before installation. If missing, the installer prints distro-specific commands and exits; it only invokes a package manager when you explicitly pass `--install-mpv --yes` (or `-InstallMpv -Yes` on Windows), where the yes flag both skips prompts and consents to package-manager installation. Windows defaults to the bundled archive, which includes `mpv.exe`, and does not require `mpv` on PATH.
-- **`yt-dlp`:** Linux installs the official standalone `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent, after checksum verification. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. Pass `--no-ytdlp` / `-NoYtdlp` to skip it; on Windows that selects the slim archive and requires `mpv` on PATH.
+- **`yt-dlp`:** Linux installs the official standalone `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent, after checksum verification. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`, but reuses a `yt-dlp` already on PATH instead of installing a duplicate. Pass `--no-ytdlp` / `-NoYtdlp` to skip it; on Windows that selects the slim archive and requires `mpv` on PATH.
 - **`ffmpeg`:** optional; recommended for merging high-resolution downloads. The installer warns when it is absent and never installs it automatically.
 
 **Update, pin, or customize:**
@@ -93,6 +93,9 @@ sh install.sh
 ```bash
 # Re-run the same command to update; a same-version re-run repairs the shim
 sh install.sh
+
+# Or let the app re-invoke the installer for you
+tuitube --update      # tuitube --uninstall removes managed files
 
 # Pin a release tag
 sh install.sh --version v0.1.0

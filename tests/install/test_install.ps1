@@ -537,13 +537,115 @@ function Test-CorruptManifestRefusesUninstall {
 
 function Test-ReinstallPreservesYtdlpOwnership {
     $case = Setup-Case 'reinstall-ytdlp'
-    Assert-Exit 'initial install for ownership test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
-    $manifestBefore = Get-Manifest $case
-    Assert-True 'initial manifest marks yt-dlp managed' ($manifestBefore.ytdlp_managed -eq $true)
-    Assert-Exit 'same-version reinstall exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
-    $manifestAfter = Get-Manifest $case
-    Assert-True 'same-version reinstall preserves yt-dlp ownership' ($manifestAfter.ytdlp_managed -eq $true)
-    Assert-True 'same-version reinstall preserves yt-dlp path' ([string]$manifestAfter.ytdlp_path -like '*yt-dlp.exe')
+    $oldPath = $env:PATH
+    $emptyBin = Join-Path $case 'emptybin'
+    New-Item -ItemType Directory -Path $emptyBin -Force | Out-Null
+    $env:PATH = Get-ScrubbedPath $case $emptyBin
+    try {
+        Assert-Exit 'initial install for ownership test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        $manifestBefore = Get-Manifest $case
+        Assert-True 'initial manifest marks yt-dlp managed' ($manifestBefore.ytdlp_managed -eq $true)
+        Assert-Exit 'same-version reinstall exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        $manifestAfter = Get-Manifest $case
+        Assert-True 'same-version reinstall preserves yt-dlp ownership' ($manifestAfter.ytdlp_managed -eq $true)
+        Assert-True 'same-version reinstall preserves yt-dlp path' ([string]$manifestAfter.ytdlp_path -like '*yt-dlp.exe')
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Add-FakeYtdlp([string]$CaseDir) {
+    $fakeBin = Join-Path $CaseDir 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'yt-dlp.cmd'), "@exit /b 0`r`n")
+}
+
+function Get-ScrubbedPath([string]$CaseDir, [string]$PrefixDir) {
+    $systemRoot = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($systemRoot)) { $systemRoot = 'C:\Windows' }
+    $kept = @(
+        (Join-Path $systemRoot 'system32'),
+        $systemRoot,
+        (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0')
+    )
+    $parts = @()
+    if (-not [string]::IsNullOrEmpty($PrefixDir)) { $parts += $PrefixDir }
+    $parts += $kept
+    return ($parts -join ';')
+}
+
+function Test-PathYtdlpReusedNotDuplicated {
+    $case = Setup-Case 'path-ytdlp-reuse'
+    Add-FakeYtdlp $case
+    $oldPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case (Join-Path $case 'fakebin')
+    try {
+        Assert-Exit 'install with PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'app exe installed despite PATH yt-dlp reuse' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+    Assert-True 'no duplicate yt-dlp.exe in install dir' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe')))
+    Assert-True 'bundled mpv.exe still installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\mpv.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'manifest marks yt-dlp unmanaged for PATH reuse' ($manifest.ytdlp_managed -eq $false)
+    Assert-True 'manifest records PATH yt-dlp location' ([string]$manifest.ytdlp_path -like '*yt-dlp*')
+    Assert-True 'managed files exclude yt-dlp.exe' (-not (@($manifest.managed_files) -contains 'yt-dlp.exe'))
+}
+
+function Test-NoPathYtdlpKeepsManagedBehavior {
+    $case = Setup-Case 'no-path-ytdlp'
+    $oldPath = $env:PATH
+    $emptyBin = Join-Path $case 'emptybin'
+    New-Item -ItemType Directory -Path $emptyBin -Force | Out-Null
+    $env:PATH = Get-ScrubbedPath $case $emptyBin
+    try {
+        Assert-Exit 'install without PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'bundled yt-dlp.exe installed when no PATH copy' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'manifest marks yt-dlp managed without PATH copy' ($manifest.ytdlp_managed -eq $true)
+}
+
+function Test-ManagedUpgradeKeepsManagedWithPathYtdlp {
+    $case = Setup-Case 'managed-upgrade-ytdlp'
+    $seedBin = Join-Path $case 'seedbin'
+    New-Item -ItemType Directory -Path $seedBin -Force | Out-Null
+    $oldSeedPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case $seedBin
+    try {
+        Assert-Exit 'seed managed install' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldSeedPath
+    }
+    $manifestSeed = Get-Manifest $case
+    Assert-True 'seed manifest marks yt-dlp managed' ($manifestSeed.ytdlp_managed -eq $true)
+    Add-FakeYtdlp $case
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    $releases = @(
+        [ordered]@{
+            tag_name = 'v0.2.0-test'
+            published_at = '2026-01-03T00:00:00Z'
+            draft = $false
+            assets = @(
+                [ordered]@{ name = 'tuitube-windows-x64-bundled.zip' },
+                [ordered]@{ name = 'SHA256SUMS.txt' }
+            )
+        }
+    )
+    ConvertTo-Json -InputObject $releases -Depth 8 | Set-Content -LiteralPath (Join-Path $case 'releases.json') -Encoding UTF8
+    $oldPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case (Join-Path $case 'fakebin')
+    try {
+        Assert-Exit 'upgrade with PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.2.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'managed yt-dlp.exe still present after upgrade' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'managed upgrade keeps yt-dlp managed despite PATH copy' ($manifest.ytdlp_managed -eq $true)
 }
 
 function Test-PostSwapSmokeRollback {
@@ -719,6 +821,9 @@ try {
     Test-UninstallUnmanagedPreserved
     Test-ManifestMissingRefusesUninstall
     Test-ReinstallPreservesYtdlpOwnership
+    Test-PathYtdlpReusedNotDuplicated
+    Test-NoPathYtdlpKeepsManagedBehavior
+    Test-ManagedUpgradeKeepsManagedWithPathYtdlp
     Test-PostSwapSmokeRollback
     Test-DryRunSlimWithoutMpv
     Test-UninstallPreservesUnrelatedPathEntry

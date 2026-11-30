@@ -118,8 +118,15 @@ download `install.ps1` and run it from a PowerShell console to answer prompts.
   Windows defaults to the bundled archive, which supplies `mpv.exe`; no PATH mpv is required.
 - `yt-dlp`: Linux downloads the official `yt-dlp_linux` into the TuiTube config directory
   when no usable copy exists, after checksum verification. Windows uses the bundled
-  `yt-dlp.exe` beside `tuitube.exe`. A `yt-dlp` on PATH is never replaced.
+  `yt-dlp.exe` beside `tuitube.exe` only when no usable copy exists: an installer-managed
+  copy wins first, then a `yt-dlp.exe` dropped into the install directory, then a `yt-dlp`
+  on PATH. A PATH copy is reused in place and never replaced or duplicated; when it is
+  reused, the bundled `yt-dlp.exe` is dropped from the staged archive so no second copy
+  lands beside `tuitube.exe` (the bundled `mpv.exe` is always installed).
 - `ffmpeg`: optional, never installed automatically. The installer warns when absent.
+  When ffmpeg is discoverable, TuiTube passes `--ffmpeg-location` to yt-dlp so
+  high-resolution downloads are merged into one file; without ffmpeg, downloads fall back
+  to a single muxed (lower-quality) stream instead of leaving unmerged `.f*` fragments.
 
 The installer does not update an existing managed `yt-dlp` on reinstall. Use the
 underlying tool's updater (`yt-dlp -U` / package manager), or remove the managed copy and
@@ -164,9 +171,11 @@ only) or remove the plugin file manually.
 
 ## Updates and Pinning
 
-Re-run the same install command to update. The installer resolves the newest release by
-default; `--version` pins one. A same-version re-run repairs the shim and preserves
-manifest ownership without creating a second backup.
+Re-run the same install command to update, or run `tuitube --update`, which downloads and
+re-invokes the platform installer. `tuitube --uninstall` does the same for removal. Both
+need network access on first use. The installer resolves the newest release by default;
+`--version` pins one. A same-version re-run repairs the shim and preserves manifest
+ownership without creating a second backup.
 
 The hard-coded fallback tag (`v0.1.0-beta.11`) is used only when both the releases API and
 Atom feed fail. Maintainers should update it at release time. Normal resolution does not
