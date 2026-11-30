@@ -131,9 +131,40 @@ function Set-TestEnv([string]$CaseDir) {
     $env:TUITUBE_YTDLP_SUMS_URL = 'file://' + (Join-Path $CaseDir 'ytdlp/SHA2-256SUMS')
     $env:TUITUBE_TEST_SMOKE_COMMAND = $null
     $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = $null
+    $env:TUITUBE_TEST_NONINTERACTIVE = $null
+    $env:TUITUBE_TEST_FORCE_PROMPT = $null
+    $env:TUITUBE_TEST_PROMPT_INPUT = $null
 }
 
 function Invoke-Installer([string[]]$Arguments) {
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = '1'
+        return (Invoke-InstallerRaw $Arguments)
+    } finally {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+    }
+}
+
+function Invoke-InstallerPrompt([string[]]$Arguments, [string[]]$InputLines) {
+    $inputFile = Join-Path $script:Case 'prompt-input.txt'
+    [IO.File]::WriteAllText($inputFile, (($InputLines | ForEach-Object { [string]$_ }) -join "`n") + "`n")
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    $oldForcePrompt = $env:TUITUBE_TEST_FORCE_PROMPT
+    $oldPromptInput = $env:TUITUBE_TEST_PROMPT_INPUT
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $null
+        $env:TUITUBE_TEST_FORCE_PROMPT = '1'
+        $env:TUITUBE_TEST_PROMPT_INPUT = $inputFile
+        return (Invoke-InstallerRaw $Arguments)
+    } finally {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+        $env:TUITUBE_TEST_FORCE_PROMPT = $oldForcePrompt
+        $env:TUITUBE_TEST_PROMPT_INPUT = $oldPromptInput
+    }
+}
+
+function Invoke-InstallerRaw([string[]]$Arguments) {
     $hostExe = 'powershell.exe'
     if (-not (Get-Command $hostExe -ErrorAction SilentlyContinue)) {
         $hostExe = (Get-Process -Id $PID).Path
@@ -219,6 +250,113 @@ function Test-HappyPath {
     Assert-Exit 'second install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     $after = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     Assert-Equal 'second install does not duplicate PATH' $before $after
+}
+
+function Add-FakeMpv([string]$CaseDir) {
+    $fakeBin = Join-Path $CaseDir 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'mpv.cmd'), "@exit /b 0`r`n")
+    $env:PATH = $fakeBin + ';' + $env:PATH
+}
+
+function Remove-FakeMpv([string]$CaseDir, [string]$OldPath) {
+    $env:PATH = $OldPath
+}
+
+function Test-PromptDefaultsEnter {
+    $case = Setup-Case 'prompt-defaults'
+    Assert-Exit 'prompt defaults install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'default prompt asks launcher question' ($out -like '*Create a Start Menu shortcut*')
+    Assert-True 'default prompt omits plugin when mpv absent' (-not ($out -like '*Install the mpv plugin too?*'))
+    Assert-True 'default prompt proceeds with defaults' ($out -like '*Proceed with installation? (app entry: Yes)*')
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'default prompt creates Start Menu shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+}
+
+function Test-PromptPluginYesWhenMpvPresent {
+    $case = Setup-Case 'prompt-plugin-yes'
+    $oldPath = $env:PATH
+    try {
+        Add-FakeMpv $case
+        Assert-Exit 'plugin Yes prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','','') }
+    } finally {
+        Remove-FakeMpv $case $oldPath
+    }
+    Assert-True 'plugin Yes installs plugin dll' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'plugin Yes appears in proceed summary' ($out -like '*Proceed with installation? (plugin: Yes, app entry: Yes)*')
+}
+
+function Test-PromptLauncherDeclinedFresh {
+    $case = Setup-Case 'prompt-launcher-no'
+    Assert-Exit 'launcher No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2','') }
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'launcher No skips Start Menu shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
+    Assert-True 'app still installs when launcher declined' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+    $manifest = Get-Manifest $case
+    Assert-True 'fresh declined launcher manifest is unmanaged' ($manifest.launcher_managed -eq $false)
+}
+
+function Test-PromptCancelProceedNoChanges {
+    $case = Setup-Case 'prompt-cancel'
+    Assert-Exit 'cancel at proceed exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','2') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'cancel prints cancellation line' ($out -like '*Installation cancelled; nothing was changed.*')
+    Assert-True 'cancel makes no app install' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'cancel makes no Start Menu shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
+    Assert-True 'cancel creates no temp dir in test root' (-not (Test-Path -LiteralPath (Join-Path $case 'root\tmp')))
+}
+
+function Test-PromptYesSkipsPrompts {
+    $case = Setup-Case 'prompt-yes'
+    Assert-Exit '-Yes install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-Yes') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True '-Yes skips prompts' (-not ($out -like '*Choose [1-2*'))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True '-Yes still creates launcher' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+}
+
+function Test-PromptInvalidThenValid {
+    $case = Setup-Case 'prompt-invalid'
+    Assert-Exit 'invalid then valid prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('bogus','','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'invalid input reprints guidance' ($out -like '*Enter 1 or 2 (or q to cancel).*')
+    Assert-True 'invalid then valid installs app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+}
+
+function Test-PromptFallbackWithoutInput {
+    $case = Setup-Case 'prompt-fallback'
+    $missingInput = Join-Path $case 'missing-prompt-input.txt'
+    $oldForcePrompt = $env:TUITUBE_TEST_FORCE_PROMPT
+    $oldPromptInput = $env:TUITUBE_TEST_PROMPT_INPUT
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $null
+        $env:TUITUBE_TEST_FORCE_PROMPT = '1'
+        $env:TUITUBE_TEST_PROMPT_INPUT = $missingInput
+        Assert-Exit 'unreadable forced prompt falls back and exits zero' 0 { Invoke-InstallerRaw @('-Version','v0.1.0-test') }
+    } finally {
+        $env:TUITUBE_TEST_FORCE_PROMPT = $oldForcePrompt
+        $env:TUITUBE_TEST_PROMPT_INPUT = $oldPromptInput
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+    }
+    $err = [IO.File]::ReadAllText($script:LastErr)
+    $matches = [regex]::Matches($err, 'Non-interactive input; using recommended defaults\.')
+    Assert-Equal 'fallback line printed once' '1' ([string]$matches.Count)
+    Assert-True 'fallback install completes' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+}
+
+function Test-PromptReinstallDeclineLauncherPreserves {
+    $case = Setup-Case 'prompt-reinstall-launcher'
+    Assert-Exit 'seed install for launcher preservation' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'seed Start Menu shortcut exists' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    Assert-Exit 'reinstall with launcher declined exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2','') }
+    Assert-True 'declined launcher leaves existing shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    $manifest = Get-Manifest $case
+    Assert-True 'declined launcher preserves managed ownership' ($manifest.launcher_managed -eq $true)
 }
 
 function Test-ChecksumMismatch {
@@ -561,6 +699,14 @@ try {
     Test-Help
     Test-DryRunNoWrite
     Test-HappyPath
+    Test-PromptDefaultsEnter
+    Test-PromptPluginYesWhenMpvPresent
+    Test-PromptLauncherDeclinedFresh
+    Test-PromptCancelProceedNoChanges
+    Test-PromptYesSkipsPrompts
+    Test-PromptInvalidThenValid
+    Test-PromptFallbackWithoutInput
+    Test-PromptReinstallDeclineLauncherPreserves
     Test-ChecksumMismatch
     Test-MissingArchive
     Test-SmokeRollback

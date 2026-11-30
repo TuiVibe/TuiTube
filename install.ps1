@@ -96,6 +96,8 @@ $script:LauncherChanged = $false
 $script:LauncherExisted = $false
 $script:LauncherBackupPath = $null
 $script:LauncherWritten = $false
+$script:LauncherEnabled = $true
+$script:PromptTestReader = $null
 $script:MpvInstalledByInstaller = $false
 $script:ExitCode = 0
 $script:ColorOut = $false
@@ -118,7 +120,7 @@ Options:
   -InstallPlugin       Copy tuitube.dll and runtime DLLs into %APPDATA%\mpv\scripts
   -Uninstall           Remove installer-managed files and the PATH entry
   -DryRun              Print planned actions without changing files or PATH
-  -Yes                 Confirm non-interactive package-manager installation
+  -Yes                 Skip prompts and confirm package-manager installation
   -Force               Replace a manual/portable install or conflicting plugin files
   -Help                Show this help and exit
 
@@ -234,6 +236,89 @@ function Usage-Error([string]$Message) {
     $ex.Data['ExitCode'] = 2
     $ex.Data['Reported'] = $true
     throw $ex
+}
+
+function Test-PromptSupported {
+    if ($script:Yes) { return $false }
+    if ($script:DryRun) { return $false }
+    if ($script:Uninstall) { return $false }
+    if ($env:TUITUBE_TEST_NONINTERACTIVE -eq '1') { return $false }
+    if ($env:TUITUBE_TEST_FORCE_PROMPT -eq '1') {
+        return (-not [string]::IsNullOrEmpty($env:TUITUBE_TEST_PROMPT_INPUT) -and
+            (Test-Path -LiteralPath $env:TUITUBE_TEST_PROMPT_INPUT -PathType Leaf))
+    }
+    try {
+        if ([Console]::IsInputRedirected) { return $false }
+        if ([Console]::IsOutputRedirected) { return $false }
+    } catch {
+        return $false
+    }
+    return $true
+}
+
+function Read-PromptLine {
+    if ($env:TUITUBE_TEST_FORCE_PROMPT -eq '1' -and
+        -not [string]::IsNullOrEmpty($env:TUITUBE_TEST_PROMPT_INPUT) -and
+        (Test-Path -LiteralPath $env:TUITUBE_TEST_PROMPT_INPUT -PathType Leaf)) {
+        if ($null -eq $script:PromptTestReader) {
+            try {
+                $script:PromptTestReader = New-Object IO.StreamReader($env:TUITUBE_TEST_PROMPT_INPUT)
+            } catch {
+                return $null
+            }
+        }
+        try {
+            return $script:PromptTestReader.ReadLine()
+        } catch {
+            return $null
+        }
+    }
+    try {
+        return [Console]::In.ReadLine()
+    } catch {
+        return $null
+    }
+}
+
+function Close-PromptReader {
+    if ($null -ne $script:PromptTestReader) {
+        try { $script:PromptTestReader.Dispose() } catch { }
+        $script:PromptTestReader = $null
+    }
+}
+
+function Show-PromptLine([string]$Message) {
+    [void][Console]::Out.WriteLine($Message)
+}
+
+function Show-Choice([string]$Question, [string]$Option1, [string]$Option2) {
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        Show-PromptLine ''
+        Show-PromptLine $Question
+        Show-PromptLine "  1) $Option1"
+        Show-PromptLine "  2) $Option2"
+        Show-PromptLine 'Choose [1-2, Enter=1]:'
+        $line = Read-PromptLine
+        if ($null -eq $line) { return $null }
+        $line = ([string]$line).Trim()
+        if ($line -eq '' -or $line -eq '1') { return 1 }
+        if ($line -eq '2') { return 2 }
+        if ($line -match '^(?i:q|quit|cancel)$') { return $null }
+        Show-PromptLine 'Enter 1 or 2 (or q to cancel).'
+    }
+    return $null
+}
+
+function Show-Welcome {
+    if ($script:ArchiveIsBundled) {
+        $dependencyLine = 'The bundled archive includes yt-dlp.'
+    } else {
+        $dependencyLine = 'The slim archive requires mpv on PATH.'
+    }
+    Show-PromptLine 'TuiTube installer'
+    Show-PromptLine ''
+    Show-PromptLine "This will install TuiTube to $($script:InstallDir) and add a 'tuitube' command."
+    Show-PromptLine "$dependencyLine A Start Menu shortcut may be created. Press Enter for defaults; q cancels."
 }
 
 function Test-Tag([string]$Tag) {
@@ -559,7 +644,7 @@ function Initialize-Arguments {
         Usage-Error '-WithYtdlp and -NoYtdlp cannot be combined'
     }
     if ($script:InstallMpv -and -not $script:Yes) {
-        Usage-Error '-InstallMpv requires -Yes because the installer never prompts on stdin'
+        Usage-Error '-InstallMpv requires -Yes to consent to package-manager installation'
     }
     if ($script:Uninstall) {
         if ($script:InstallPlugin) { Usage-Error '-Uninstall cannot be combined with -InstallPlugin' }
@@ -1706,6 +1791,7 @@ function Cleanup {
     if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
         try { Remove-Item -LiteralPath $script:TempDir -Recurse -Force } catch { }
     }
+    Close-PromptReader
     $script:ExitCode = $status
 }
 
@@ -2017,8 +2103,14 @@ function Invoke-Install {
                 }
             }
             Verify-Shim
-            Write-LauncherEntry
-            Test-LauncherEntry
+            if ($script:LauncherEnabled) {
+                Write-LauncherEntry
+                Test-LauncherEntry
+            } elseif ($script:OldManifestOk -and $null -ne $script:OldManifest -and
+                $script:OldManifest.launcher_managed -eq $true -and
+                -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path)) {
+                Preserve-LauncherOwnership
+            }
             if ($script:LauncherWritten -and $script:OldManifest.launcher_managed -eq $true -and
                 -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path) -and
                 -not [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.launcher_path, $script:LauncherPath)) {
@@ -2126,8 +2218,14 @@ function Invoke-Install {
         $script:PathEntryAdded = $true
     }
     Verify-Shim
-    Write-LauncherEntry
-    Test-LauncherEntry
+    if ($script:LauncherEnabled) {
+        Write-LauncherEntry
+        Test-LauncherEntry
+    } elseif ($script:OldManifestOk -and $null -ne $script:OldManifest -and
+        $script:OldManifest.launcher_managed -eq $true -and
+        -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path)) {
+        Preserve-LauncherOwnership
+    }
     if ($script:LauncherWritten -and $script:OldManifestOk -and $null -ne $script:OldManifest -and
         $script:OldManifest.launcher_managed -eq $true -and
         -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path) -and
@@ -2182,6 +2280,41 @@ function Invoke-Main {
         }
         Select-Archive
         Test-DestinationPreflight
+        if (Test-PromptSupported) {
+            Show-Welcome
+            $mpvAvailableBeforeInstall = Test-CommandAvailable 'mpv'
+            if ($mpvAvailableBeforeInstall -and -not $script:InstallPlugin) {
+                $pluginChoice = Show-Choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' 'No  (recommended)' 'Yes'
+                if ($null -eq $pluginChoice) {
+                    Write-Log 'Installation cancelled; nothing was changed.'
+                    return
+                }
+                if ($pluginChoice -eq 2) { $script:InstallPlugin = $true }
+            }
+            $launcherChoice = Show-Choice 'Create a Start Menu shortcut so TuiTube appears in search?' 'Yes  (recommended)' 'No'
+            if ($null -eq $launcherChoice) {
+                Write-Log 'Installation cancelled; nothing was changed.'
+                return
+            }
+            if ($launcherChoice -eq 2) { $script:LauncherEnabled = $false }
+            $entrySummary = if ($script:LauncherEnabled) { 'Yes' } else { 'No' }
+            if ($mpvAvailableBeforeInstall) {
+                $pluginSummary = if ($script:InstallPlugin) { 'Yes' } else { 'No' }
+                $proceedQuestion = "Proceed with installation? (plugin: $pluginSummary, app entry: $entrySummary)"
+            } else {
+                $proceedQuestion = "Proceed with installation? (app entry: $entrySummary)"
+            }
+            $proceedChoice = Show-Choice $proceedQuestion 'Yes  (recommended)' 'No, cancel'
+            if ($proceedChoice -ne 1) {
+                Write-Log 'Installation cancelled; nothing was changed.'
+                return
+            }
+        } elseif (-not $script:Yes -and $env:TUITUBE_TEST_NONINTERACTIVE -ne '1') {
+            Write-Err 'Non-interactive input; using recommended defaults.'
+        }
+        if ($script:InstallPlugin) {
+            Test-WritableTarget $script:PluginDir 'mpv plugin directory'
+        }
         Invoke-Install
     } catch {
         $ex = $_.Exception

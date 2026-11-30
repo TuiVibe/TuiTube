@@ -28,6 +28,11 @@ DRY_RUN=0
 ASSUME_YES=0
 FORCE=0
 SHOW_HELP=0
+LAUNCHER_ENABLED=1
+PROMPT_INPUT_FD=3
+PROMPT_SUPPORTED=0
+PROMPT_OPENED=0
+PROMPT_RESULT=
 COLOR_MODE=auto
 COLOR_OUT=0
 COLOR_ERR=0
@@ -127,7 +132,7 @@ Options:
   --install-plugin      Copy tuitube.so into the user's mpv/scripts directory
   --uninstall           Remove installer-managed files and the PATH shim
   --dry-run             Print planned actions without changing files or PATH
-  --yes                 Confirm non-interactive package-manager installation
+  --yes                 Skip prompts and confirm package-manager installation
   --force               Replace a manual/portable app install or conflicting plugin
   --help                Show this help and exit
 
@@ -202,6 +207,132 @@ usage_error() {
     log_error "$1"
     log_error "Run '$PROG --help' for usage."
     exit 2
+}
+
+prompt_supported() {
+    [ "$ASSUME_YES" -eq 0 ] || return 1
+    [ "$DRY_RUN" -eq 0 ] || return 1
+    [ "$UNINSTALL" -eq 0 ] || return 1
+    [ "${TUITUBE_TEST_NONINTERACTIVE:-0}" != 1 ] || return 1
+    if [ "${TUITUBE_TEST_FORCE_PROMPT:-0}" = 1 ]; then
+        [ -n "${TUITUBE_TEST_PROMPT_INPUT:-}" ] && [ -r "$TUITUBE_TEST_PROMPT_INPUT" ]
+        return $?
+    fi
+    [ -t 1 ] || [ -t 2 ] || return 1
+    [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+prompt_open() {
+    PROMPT_OPENED=0
+    if [ "${TUITUBE_TEST_FORCE_PROMPT:-0}" = 1 ] && [ -n "${TUITUBE_TEST_PROMPT_INPUT:-}" ]; then
+        if [ -r "$TUITUBE_TEST_PROMPT_INPUT" ]; then
+            exec 4< "$TUITUBE_TEST_PROMPT_INPUT"
+            PROMPT_INPUT_FD=4
+            PROMPT_OPENED=1
+            return 0
+        fi
+        return 1
+    fi
+    if (exec 3<>/dev/tty) 2>/dev/null && exec 3<>/dev/tty; then
+        PROMPT_INPUT_FD=3
+        PROMPT_OPENED=1
+        return 0
+    fi
+    exec 3<&- 2>/dev/null || :
+    exec 3>&- 2>/dev/null || :
+    return 1
+}
+
+prompt_close() {
+    if [ "$PROMPT_OPENED" -eq 1 ]; then
+        if [ "$PROMPT_INPUT_FD" -eq 4 ]; then
+            exec 4<&- 2>/dev/null || :
+        else
+            exec 3<&- 2>/dev/null || :
+            exec 3>&- 2>/dev/null || :
+        fi
+        PROMPT_OPENED=0
+    fi
+}
+
+prompt_print() {
+    if [ "$PROMPT_INPUT_FD" -eq 4 ]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "$1" >&3
+    fi
+}
+
+print_welcome() {
+    if [ "$NO_YTDLP" -eq 1 ]; then
+        _pw_ytdlp='yt-dlp will not be installed; downloads/search fallback may be unavailable.'
+    else
+        _pw_ytdlp='yt-dlp will be installed if it is missing.'
+    fi
+    prompt_print 'TuiTube installer'
+    prompt_print ''
+    prompt_print "This will install TuiTube to $INSTALL_DIR and add a 'tuitube' command."
+    prompt_print "$_pw_ytdlp An app menu entry may be created. Press Enter for defaults; q cancels."
+}
+
+ask_choice() {
+    _ac_question=$1
+    _ac_option1=$2
+    _ac_option2=$3
+    _ac_attempt=0
+    _ac_line=
+    PROMPT_RESULT=
+    while [ "$_ac_attempt" -lt 5 ]; do
+        _ac_attempt=$((_ac_attempt + 1))
+        prompt_print ''
+        prompt_print "$_ac_question"
+        prompt_print "  1) $_ac_option1"
+        prompt_print "  2) $_ac_option2"
+        prompt_print 'Choose [1-2, Enter=1]:'
+        if IFS= read -r _ac_line <&$PROMPT_INPUT_FD; then
+            _ac_line=${_ac_line%}
+            while [ "$_ac_line" != "${_ac_line# }" ] || [ "$_ac_line" != "${_ac_line#	}" ]; do
+                _ac_line=${_ac_line# }
+                _ac_line=${_ac_line#	}
+            done
+            while [ "$_ac_line" != "${_ac_line% }" ] || [ "$_ac_line" != "${_ac_line%	}" ]; do
+                _ac_line=${_ac_line% }
+                _ac_line=${_ac_line%	}
+            done
+            case $_ac_line in
+                '')
+                    PROMPT_RESULT=1
+                    return 0
+                    ;;
+                1)
+                    PROMPT_RESULT=1
+                    return 0
+                    ;;
+                2)
+                    PROMPT_RESULT=2
+                    return 0
+                    ;;
+                q|Q|quit|QUIT|Quit|cancel|CANCEL|Cancel)
+                    PROMPT_RESULT=cancel
+                    return 0
+                    ;;
+                *)
+                    prompt_print 'Enter 1 or 2 (or q to cancel).'
+                    ;;
+            esac
+        else
+            PROMPT_RESULT=cancel
+            return 0
+        fi
+    done
+    PROMPT_RESULT=cancel
+    return 0
+}
+
+cancel_install() {
+    prompt_close
+    log_line 'Installation cancelled; nothing was changed.'
+    exit 0
 }
 
 setup_color() {
@@ -347,7 +478,7 @@ parse_args() {
     [ "$WITH_YTDLP" -eq 1 ] && [ "$NO_YTDLP" -eq 1 ] &&
         usage_error "--with-ytdlp and --no-ytdlp cannot be combined"
     [ "$INSTALL_MPV" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] &&
-        usage_error "--install-mpv requires --yes because the installer never prompts on stdin"
+        usage_error "--install-mpv requires --yes to consent to package-manager installation"
     if [ "$UNINSTALL" -eq 1 ]; then
         [ "$INSTALL_PLUGIN" -eq 0 ] ||
             usage_error "--uninstall cannot be combined with --install-plugin"
@@ -2088,6 +2219,7 @@ cleanup() {
     if [ -n "$TEMP_DIR" ] && [ -e "$TEMP_DIR" ]; then
         rm -rf "$TEMP_DIR" 2>/dev/null || true
     fi
+    prompt_close
     exit "$_cleanup_status"
 }
 
@@ -2221,8 +2353,12 @@ already_installed() {
     fi
     create_shim
     verify_shim
-    create_launcher_entry
-    verify_launcher_entry
+    if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
+        create_launcher_entry
+        verify_launcher_entry
+    elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
+        preserve_failed_launcher_ownership
+    fi
     if [ "$LAUNCHER_WRITTEN" -eq 1 ] && [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ] && [ "$OLD_LAUNCHER_PATH" != "$LAUNCHER_PATH" ]; then
         log_warn "Previous desktop launcher left in place: $OLD_LAUNCHER_PATH"
     fi
@@ -2539,11 +2675,56 @@ main() {
         print_dry_run
         exit 0
     fi
+    detect_mpv_initial
+    PROMPT_SUPPORTED=0
+    if prompt_supported; then
+        if prompt_open; then
+            PROMPT_SUPPORTED=1
+        fi
+    fi
+    if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
+        print_welcome
+        if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ]; then
+            ask_choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' \
+                'No  (recommended)' 'Yes'
+            case $PROMPT_RESULT in
+                2) INSTALL_PLUGIN=1 ;;
+                cancel) cancel_install ;;
+            esac
+        fi
+        ask_choice 'Create a desktop app entry so TuiTube appears in your app menu?' \
+            'Yes  (recommended)' 'No'
+        case $PROMPT_RESULT in
+            2) LAUNCHER_ENABLED=0 ;;
+            cancel) cancel_install ;;
+        esac
+        _mi_entry=Yes
+        [ "$LAUNCHER_ENABLED" -eq 1 ] || _mi_entry=No
+        if [ "$MPV_PRESENT" -eq 1 ]; then
+            _mi_plugin=No
+            [ "$INSTALL_PLUGIN" -eq 1 ] && _mi_plugin=Yes
+            _mi_question="Proceed with installation? (plugin: $_mi_plugin, app entry: $_mi_entry)"
+        else
+            _mi_question="Proceed with installation? (app entry: $_mi_entry)"
+        fi
+        ask_choice "$_mi_question" 'Yes  (recommended)' 'No, cancel'
+        case $PROMPT_RESULT in
+            1) ;;
+            *) cancel_install ;;
+        esac
+        prompt_close
+    else
+        if [ "$ASSUME_YES" -eq 0 ] && [ "${TUITUBE_TEST_NONINTERACTIVE:-0}" != 1 ]; then
+            log_error 'Non-interactive input; using recommended defaults.'
+        fi
+    fi
+    if [ "$INSTALL_PLUGIN" -eq 1 ]; then
+        check_writable_target "$PLUGIN_DIR" "mpv plugin directory"
+    fi
     create_temp
     prepare_manifest_state
     resolve_release
     setup_release_urls
-    detect_mpv_initial
     if already_installed; then
         exit 0
     fi
@@ -2566,8 +2747,12 @@ main() {
     run_installed_smoke
     create_shim
     verify_shim
-    create_launcher_entry
-    verify_launcher_entry
+    if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
+        create_launcher_entry
+        verify_launcher_entry
+    elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
+        preserve_failed_launcher_ownership
+    fi
     if [ "$LAUNCHER_WRITTEN" -eq 1 ] && [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ] && [ "$OLD_LAUNCHER_PATH" != "$LAUNCHER_PATH" ]; then
         log_warn "Previous desktop launcher left in place: $OLD_LAUNCHER_PATH"
     fi

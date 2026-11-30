@@ -70,7 +70,11 @@ Windows 10/11 (x86_64) — installs the bundled archive to `%LOCALAPPDATA%\TuiTu
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
 ```
 
-The scripts above are fetched from the `main` branch, so the installed version is the latest release they resolve, not necessarily the script revision in the archive. The installer verifies the release archive against `SHA256SUMS.txt` before extracting or running it. If you prefer not to pipe a remote script, download `install.sh` or `install.ps1` first, inspect it, and run it locally:
+The scripts above are fetched from the `main` branch, so the installed version is the latest release they resolve, not necessarily the script revision in the archive. The installer verifies the release archive against `SHA256SUMS.txt` before extracting or running it.
+
+Interactive installs print a short welcome and use numbered choices before changing anything: the optional mpv plugin is asked only when `mpv` is already installed (default **No**), the app-menu/Start Menu entry defaults to **Yes**, and a final proceed confirmation defaults to **Yes**. Press Enter for defaults; enter `q` to cancel with no changes. `--yes` / `-Yes` skips prompts and accepts recommended defaults; it does not enable the plugin unless `--install-plugin` / `-InstallPlugin` is also passed. Redirected or CI runs use the same defaults and print a concise non-interactive notice. On Linux the prompts use `/dev/tty`, so `curl ... | bash` can still prompt in a terminal. On Windows, `irm ... | iex` normally uses defaults because stdin is the script stream; download and run `install.ps1` from a PowerShell console for prompts.
+
+If you prefer not to pipe a remote script, download `install.sh` or `install.ps1` first, inspect it, and run it locally:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
@@ -80,7 +84,7 @@ sh install.sh
 
 **Dependencies:**
 
-- **`mpv`:** required on Linux before installation. If missing, the installer prints distro-specific commands and exits; it only invokes a package manager when you explicitly pass `--install-mpv --yes` (or `-InstallMpv -Yes` on Windows). Windows defaults to the bundled archive, which includes `mpv.exe`, and does not require `mpv` on PATH.
+- **`mpv`:** required on Linux before installation. If missing, the installer prints distro-specific commands and exits; it only invokes a package manager when you explicitly pass `--install-mpv --yes` (or `-InstallMpv -Yes` on Windows), where the yes flag both skips prompts and consents to package-manager installation. Windows defaults to the bundled archive, which includes `mpv.exe`, and does not require `mpv` on PATH.
 - **`yt-dlp`:** Linux installs the official standalone `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent, after checksum verification. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. Pass `--no-ytdlp` / `-NoYtdlp` to skip it; on Windows that selects the slim archive and requires `mpv` on PATH.
 - **`ffmpeg`:** optional; recommended for merging high-resolution downloads. The installer warns when it is absent and never installs it automatically.
 

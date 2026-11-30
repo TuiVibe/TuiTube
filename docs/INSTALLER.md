@@ -37,10 +37,10 @@ sh install.sh
 | Linux/WSL | `${XDG_DATA_HOME:-$HOME/.local/share}/tuitube` | `${XDG_BIN_HOME:-$HOME/.local/bin}/tuitube` symlink |
 | Windows | `%LOCALAPPDATA%\TuiTube` | `%LOCALAPPDATA%\TuiTube\bin\tuitube.cmd` plus user PATH entry |
 
-Both installers also create a desktop launcher entry:
+Both installers create an application entry by default:
 - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/applications/tuitube.desktop` (visible in rofi, GNOME, KDE, and other XDG app menus).
 - Windows: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk` (visible in Start Menu search).
-Uninstall removes the entry only when it is still installer-managed and unmodified.
+Interactive installs may decline the entry. Uninstall removes the entry only when it is still installer-managed and unmodified.
 
 The installer never edits shell rc files. On Linux it prints the exact `export PATH=...`
 line when the shim directory is not already on PATH. On Windows it edits only the user
@@ -59,9 +59,57 @@ PATH, never the machine PATH, and broadcasts `WM_SETTINGCHANGE`; open a new shel
 | `--install-plugin` | `-InstallPlugin` | Copy the plugin into the user's mpv scripts directory. |
 | `--uninstall` | `-Uninstall` | Remove installer-managed app/shim/PATH state. |
 | `--dry-run` | `-DryRun` | Print planned actions without downloading archives or mutating files. |
-| `--yes` | `-Yes` | Confirm non-interactive package-manager installation. |
+| `--yes` | `-Yes` | Skip prompts and confirm non-interactive package-manager installation. |
 | `--force` | `-Force` | Replace a non-managed install or conflicting plugin file after backup. |
 | `--help` | `-Help` | Print usage and exit 0. |
+
+## Interactive Prompts
+
+On a real interactive terminal, a normal install prints a short welcome before any
+download or mutation and asks numbered-choice questions with safe defaults. Pressing
+Enter selects option 1:
+
+```text
+TuiTube installer
+
+This will install TuiTube to <app directory> and add a 'tuitube' command.
+yt-dlp will be installed if it is missing. An app menu entry may be created. Press Enter for defaults; q cancels.
+
+Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)
+  1) No  (recommended)
+  2) Yes
+Choose [1-2, Enter=1]:
+```
+
+The installer asks at most three questions:
+
+1. **mpv plugin**: only when `mpv` is already on PATH before installation. Default is
+   **No** because the plugin is optional. `--install-plugin` / `-InstallPlugin` skips
+   this question and means Yes.
+2. **App entry**: Linux asks about the desktop app-menu entry; Windows asks about the
+   Start Menu shortcut. Default is **Yes**. Choosing No skips creation or updating, but
+   does not remove an existing managed entry and does not drop manifest ownership of it.
+3. **Proceed confirmation**: repeats the effective choices and defaults to **Yes**.
+   Choosing No or cancel exits 0 before downloads, temp directories, manifest work, or
+   installation changes.
+
+Invalid input is re-asked up to five times. `q`, `quit`, `cancel`, EOF, or a read failure
+prints `Installation cancelled; nothing was changed.` and exits 0. Ctrl+C uses the normal
+POSIX interrupt path and exits 130 without applying partial choices.
+
+Prompting is skipped in explicit non-interactive modes: `--yes` / `-Yes`, `--dry-run` /
+`-DryRun`, `--uninstall` / `-Uninstall`, and `--help` / `-Help`. `--yes` / `-Yes` means
+"skip prompts and accept recommended defaults" and is also the consent flag required by
+`--install-mpv` / `-InstallMpv`; it does not enable the mpv plugin unless the plugin flag
+is also passed. When no prompt channel is available, the installer prints
+`Non-interactive input; using recommended defaults.` once and continues with plugin off,
+app entry on, and proceed yes.
+
+Linux prompts use `/dev/tty`, not stdin, so `curl ... | bash` can still prompt when run
+from a terminal. If `/dev/tty` is unavailable or neither stdout nor stderr is a terminal,
+the installer falls back to the defaults. Windows has no equivalent safe prompt channel
+for `irm ... | iex`, so that one-liner normally falls back to non-interactive defaults;
+download `install.ps1` and run it from a PowerShell console to answer prompts.
 
 ## Dependencies
 
@@ -80,16 +128,17 @@ re-run the installer when no PATH copy shadows it.
 ## Transaction and Safety
 
 1. Detect platform, architecture, tools, destination writability, PATH conflicts, and
-   `mpv` policy before mutation.
+   `mpv` policy before mutation. Interactive installs then show the welcome and prompt
+   choices before any download or mutation.
 2. Download the checksum file and archive into an installer-owned temp directory.
 3. Verify the archive checksum before extraction or execution.
 4. Extract into a staging directory beside the app directory; reject absolute paths,
    `..` traversal, duplicate entries, symlinks, and unexpected top-level names.
 5. Run `--help` smoke tests in staging and after the swap.
 6. Move an existing install to a sibling backup, rename the staged tree into place,
-   then create/repair the shim, PATH entry, and desktop launcher entry.
-7. Write `.tuitube-install.json` only after the app swap, shim, launcher, and smoke checks
-   succeed.
+   then create/repair the shim, PATH entry, and application entry when enabled.
+7. Write `.tuitube-install.json` only after the app swap, shim, launcher handling, and
+   smoke checks succeed.
 8. On failure, restore the previous app, shim, PATH value, and managed yt-dlp/plugin
    state. Print the backup path if automatic recovery is incomplete.
 
@@ -184,7 +233,8 @@ the PowerShell harness prints an explicit skip and exits 0.
 Coverage includes happy path, idempotent reinstall, upgrades, checksum mismatch, missing
 archive, corrupt/unsafe archives, missing mpv, `--no-ytdlp`, yt-dlp checksum failure,
 PATH conflicts, post-swap rollback, unrelated-shim preservation, plugin install/conflict,
-manifest special characters, and uninstall preservation.
+manifest special characters, uninstall preservation, prompt defaults/cancellation,
+declined launcher ownership preservation, invalid input, and non-interactive fallback.
 
 ## Troubleshooting
 
@@ -198,6 +248,10 @@ manifest special characters, and uninstall preservation.
   installer cannot bypass that.
 - The desktop launcher entry may not appear in GNOME/KDE until the next login or
   `update-desktop-database`; rofi reads it live.
+- If prompts do not appear when piping to POSIX `sh`, run the downloaded script from a
+  terminal so `/dev/tty` is available; `q`/EOF exits 0 unchanged and Ctrl+C exits 130.
+  On Windows, `irm ... | iex` intentionally uses defaults; run a downloaded
+  `install.ps1` interactively to answer prompts.
 - If `XDG_DATA_HOME` or `APPDATA` changed between install and uninstall, the old launcher
   entry is left in place with a warning because it falls outside the managed directory.
 
@@ -209,8 +263,12 @@ manifest special characters, and uninstall preservation.
 - Linux installs yt-dlp to the TuiTube config directory so standalone and plugin modes
   both discover it.
 - Windows defaults to the bundled archive so mpv and yt-dlp arrive together.
-- Both installers create a desktop launcher entry by default (Linux `.desktop`, Windows
-  Start Menu `.lnk`); a future interactive TUI may offer related choices. No icon assets
-  are shipped yet, so entries use a generic icon.
+- Both installers use dependency-free numbered-choice prompts on real interactive
+  terminals and fall back to recommended defaults in redirected/CI contexts. The Linux
+  prompt path deliberately uses `/dev/tty` so stdin remains the script stream for
+  `curl | bash`. No public non-interactive launcher opt-out is added.
+- Both installers create a desktop application entry by default (Linux `.desktop`,
+  Windows Start Menu `.lnk`); interactive users may decline it. No icon assets are
+  shipped yet, so entries use a generic icon.
 - Out of scope: macOS/BSD/ARM/32-bit, package-manager distribution, GUI installer,
   auto-update daemon, and `--update-deps`.
