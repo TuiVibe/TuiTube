@@ -25,6 +25,21 @@ void player_check_deps(const TuiTubeConfig *cfg, bool *out_has_player, bool *out
 char *player_resolve_ytdlp_path(const TuiTubeConfig *cfg, bool *out_needs_mpv_opt);
 bool player_build_mpv_ytdl_script_opt(const TuiTubeConfig *cfg, char *out, size_t out_cap);
 
+bool player_reuse_token_valid(const char *token);
+bool player_state_path_for(const TuiTubeConfig *cfg, char *out, size_t out_cap);
+bool player_reuse_state_write_for_test(const TuiTubeConfig *cfg, const char *endpoint,
+                                       const char *marker, const char *player, long long pid);
+bool player_reuse_state_read_for_test(const TuiTubeConfig *cfg, char *endpoint, size_t endpoint_cap,
+                                      char *marker, size_t marker_cap, char *player, size_t player_cap,
+                                      long long *out_pid);
+bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig *cfg,
+                                     char *out, size_t out_cap);
+bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem *video,
+                                       const char *player, bool is_vlc, char **argv,
+                                       size_t argv_cap, size_t *out_count);
+bool player_reuse_try_load_for_test(const TuiTubeConfig *cfg, const MediaItem *video,
+                                    const char *endpoint, const char *marker, const char *player);
+
 bool player_map_video_format(const char *video_format, bool allow_hdr, bool all_codecs,
                              char *out, size_t out_cap);
 void player_map_download_format(const char *video_format, bool allow_hdr, bool all_codecs,

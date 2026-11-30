@@ -253,7 +253,12 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          cat > release-notes.md << 'EOF'
+          if [ -f RELEASE_NOTES.md ]; then
+            cp RELEASE_NOTES.md release-notes.md
+            GENERATE_NOTES_FLAG=""
+          else
+            GENERATE_NOTES_FLAG="--generate-notes"
+            cat > release-notes.md << 'EOF'
           Lightweight, pure-C17 YouTube client for **Linux (Wayland)** and **Windows (Win32)** — available as both a standalone desktop application (`tuitube` / `tuitube.exe`) and a native `mpv` C plugin (`tuitube.so` / `tuitube.dll`).
 
           ### One-Line Install
@@ -303,6 +308,7 @@ jobs:
           > - **Microsoft Defender SmartScreen:** Click *More info -> Run anyway*, or run `Unblock-File .\tuitube-windows-x64*.zip` before extracting.
           > - **Windows 11 Smart App Control:** If SAC is **On**, unsigned binaries are blocked by Code Integrity unless SAC is turned **Off** in *Windows Security -> App & browser control -> Smart App Control settings*.
           EOF
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
@@ -320,6 +326,6 @@ jobs:
               --target "$COMMIT_SHA" \
               --title "TuiTube $TAG" \
               --notes-file release-notes.md \
-              --generate-notes \
+              $GENERATE_NOTES_FLAG \
               $PRERELEASE_FLAG
           fi

@@ -100,7 +100,7 @@ Alternatively, save the binary anywhere and point `"ytdlp_path"` in `tuitube.jso
 
 ## 4. Complete `tuitube.json` Option Reference
 
-All 28 configuration keys are optional; omitted keys keep their built-in defaults.
+All 29 configuration keys are optional; omitted keys keep their built-in defaults.
 
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -112,6 +112,7 @@ All 28 configuration keys are optional; omitted keys keep their built-in default
 | `thumb_size` | `integer` | `72` | Clamped `[36, 240]` | Thumbnail row height in logical pixels (16:9 width derived automatically). |
 | `playlist_width` | `integer` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels (`Ctrl+]` / `Ctrl+[` adjusts interactively). |
 | `player_path` | `string` | `"mpv"` | Executable name or path (e.g. `"mpv"`, `"mpv.exe"`, `"vlc"`, `"C:\\mpv\\mpv.exe"`) | **Standalone only.** Ignored by the `mpv` plugin (plays directly in host `mpv`). |
+| `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
 | `ytdlp_path` | `string` | `""` | `""` (auto-detect), `~`/`~/...`, file path, directory path (auto-appends `yt-dlp` / `yt-dlp.exe`), relative path (`<config_dir>` then `<exe_dir>`), or binary name. On Windows JSON, use forward slashes `"C:/Tools/yt-dlp.exe"` or escaped backslashes `"C:\\Tools\\yt-dlp.exe"`. | Used by dependency checks, standalone `mpv` (`--script-opts-append=ytdl_hook-ytdl_path=...`), `mpv` plugin (`loadfile` file-local `script-opts-append`), `Ctrl+S` downloads, and `yt-dlp` search fallback. Non-empty values are strict (no silent fallback to system `yt-dlp` on error). |
 | `video_format` | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | **Standalone:** empty falls back to `"1080p60"`. **`mpv` plugin:** empty omits `--ytdl-format` so `mpv.conf` applies; non-empty overrides host `ytdl-format`. |
 | `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |

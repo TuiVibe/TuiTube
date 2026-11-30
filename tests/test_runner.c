@@ -12,12 +12,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <yyjson.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <errno.h>
 #include <poll.h>
+#include <stddef.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -1669,6 +1675,333 @@ static void test_player_launch_and_exe_resolution(void) {
     config_free(&cfg);
 }
 
+static void test_player_reuse_helpers(void) {
+    assert(player_reuse_token_valid("0123456789abcdef0123456789abcdef"));
+    assert(!player_reuse_token_valid("0123456789abcdef0123456789abcde"));
+    assert(!player_reuse_token_valid("0123456789abcdef0123456789abcdef0"));
+    assert(!player_reuse_token_valid("0123456789ABCDEF0123456789abcdef"));
+    assert(!player_reuse_token_valid("0123456789abcdef0123456789abcde;"));
+    assert(!player_reuse_token_valid(NULL));
+
+    char tmpdir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_reuse", tmpdir, sizeof(tmpdir));
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", tmpdir);
+    size_t cache_len = strlen(cfg.cache_dir);
+    if (cache_len + 1 < sizeof(cfg.cache_dir)) {
+        cfg.cache_dir[cache_len] = '/';
+        cfg.cache_dir[cache_len + 1] = '\0';
+    }
+    char state_path[PATH_MAX];
+    assert(player_state_path_for(&cfg, state_path, sizeof(state_path)));
+    assert(strstr(state_path, "//") == NULL);
+    assert(strstr(state_path, "player-state.json") != NULL);
+
+    cfg.cache_dir[0] = '\0';
+    assert(!player_state_path_for(&cfg, state_path, sizeof(state_path)));
+    config_free(&cfg);
+    test_rmdir(tmpdir);
+}
+
+static void test_player_reuse_command_and_config(void) {
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    assert(cfg.reuse_player);
+
+    char cfg_dir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_reuse_cfg", cfg_dir, sizeof(cfg_dir));
+    char cfg_file[PATH_MAX + 32];
+    snprintf(cfg_file, sizeof(cfg_file), "%s/tuitube.json", cfg_dir);
+    const char *json_cfg = "{\"reuse_player\": false}\n";
+    assert(tt_write_file_atomic(cfg_file, json_cfg, strlen(json_cfg)));
+    TuiTubeConfig loaded;
+    assert(config_load(&loaded, cfg_dir));
+    assert(!loaded.reuse_player);
+    config_free(&loaded);
+
+    json_cfg = "{\"reuse_player\": \"yes\"}\n";
+    assert(tt_write_file_atomic(cfg_file, json_cfg, strlen(json_cfg)));
+    assert(config_load(&loaded, cfg_dir));
+    assert(loaded.reuse_player);
+    config_free(&loaded);
+    test_unlink_file(cfg_file);
+    test_rmdir(cfg_dir);
+
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    vid.title = tt_strdup("Quote \" backslash \\ and Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t");
+    char command[4096];
+    assert(player_build_reuse_load_command(&vid, &cfg, command, sizeof(command)));
+    assert(strstr(command, "\"loadfile\"") != NULL);
+    assert(strstr(command, "\"replace\"") != NULL);
+    assert(strstr(command, "\"request_id\":4") != NULL);
+    assert(strstr(command, "force-media-title") != NULL);
+    assert(strstr(command, "ytdl-format") != NULL);
+    assert(strchr(command, '\n') == NULL && strchr(command, '\r') == NULL);
+    yyjson_doc *doc = yyjson_read(command, strlen(command), 0);
+    assert(doc != NULL);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *cmd = yyjson_obj_get(root, "command");
+    assert(yyjson_is_arr(cmd) && yyjson_arr_size(cmd) == 5);
+    yyjson_val *opts = yyjson_arr_get(cmd, 4);
+    assert(yyjson_is_obj(opts));
+    yyjson_val *title = yyjson_obj_get(opts, "force-media-title");
+    assert(yyjson_is_str(title));
+    assert(strcmp(yyjson_get_str(title), vid.title) == 0);
+    yyjson_doc_free(doc);
+
+    free(cfg.sub_language);
+    cfg.sub_language = tt_strdup("");
+    assert(player_build_reuse_load_command(&vid, &cfg, command, sizeof(command)));
+    assert(strstr(command, "slang") == NULL);
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+}
+
+#ifndef _WIN32
+static void test_player_reuse_owned_ipc(void) {
+    char path[128];
+    snprintf(path, sizeof(path), "@tuitube-fake-%ld", (long)getpid());
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, path + 1, strlen(path) - 1);
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path));
+    assert(bind(srv, (struct sockaddr *)&addr, addr_len) == 0);
+    assert(listen(srv, 1) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) _exit(2);
+        char buf[8192];
+        size_t len = 0;
+        for (;;) {
+            ssize_t n = read(c, buf + len, sizeof(buf) - len - 1);
+            if (n <= 0) break;
+            len += (size_t)n;
+            buf[len] = '\0';
+            char *nl = strchr(buf, '\n');
+            if (!nl) continue;
+            *nl = '\0';
+            char out[1024];
+            if (strstr(buf, "mpv-version")) {
+                snprintf(out, sizeof(out), "{\"data\":\"mpv v0.42.0\",\"request_id\":1,\"error\":\"success\"}\n");
+            } else if (strstr(buf, "options/input-ipc-server")) {
+                snprintf(out, sizeof(out), "{\"data\":\"%s\",\"request_id\":2,\"error\":\"success\"}\n", path);
+            } else if (strstr(buf, "options/script-opts")) {
+                snprintf(out, sizeof(out), "{\"data\":{\"tuitube_owned\":\"0123456789abcdef0123456789abcdef\"},\"request_id\":3,\"error\":\"success\"}\n");
+            } else if (strstr(buf, "loadfile")) {
+                snprintf(out, sizeof(out), "{\"data\":{\"playlist_entry_id\":1},\"request_id\":4,\"error\":\"success\"}\n");
+            } else if (strstr(buf, "set_property")) {
+                snprintf(out, sizeof(out), "{\"error\":\"success\",\"request_id\":5}\n");
+            } else {
+                snprintf(out, sizeof(out), "{\"error\":\"success\"}\n");
+            }
+            if (write(c, out, strlen(out)) < 0) _exit(3);
+            size_t used = (size_t)(nl + 1 - buf);
+            memmove(buf, nl + 1, len - used);
+            len -= used;
+        }
+        close(c);
+        close(srv);
+        _exit(0);
+    }
+
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    vid.title = tt_strdup("Fake IPC");
+    assert(player_reuse_try_load_for_test(&cfg, &vid, path,
+                                          "0123456789abcdef0123456789abcdef", "mpv"));
+    assert(!player_reuse_try_load_for_test(&cfg, &vid, path,
+                                           "ffffffffffffffffffffffffffffffff", "mpv"));
+    kill(pid, SIGTERM);
+    waitpid(pid, NULL, 0);
+    close(srv);
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+}
+
+#endif
+
+static void test_player_reuse_disabled_state_cleanup(void) {
+    char tmpdir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_reuse_disabled", tmpdir, sizeof(tmpdir));
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", tmpdir);
+    free(cfg.player_path);
+#ifdef _WIN32
+    char *cmd_exe = tt_win32_resolve_exe("cmd");
+    assert(cmd_exe != NULL && tt_file_exists(cmd_exe));
+    free(cmd_exe);
+    cfg.player_path = tt_strdup("where");
+#else
+    cfg.player_path = tt_strdup("true");
+#endif
+    cfg.reuse_player = false;
+#ifdef _WIN32
+    const char *endpoint_fixture = "\\\\.\\pipe\\tuitube-0123456789abcdef0123456789abcdef";
+#else
+    const char *endpoint_fixture = "@tuitube-0123456789abcdef0123456789abcdef";
+#endif
+    assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture,
+                                             "0123456789abcdef0123456789abcdef",
+                                             "mpv", 1));
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    vid.title = tt_strdup("Disabled reuse");
+    char err[256] = {0};
+    assert(player_launch(&cfg, &vid, err, sizeof(err)));
+    char endpoint[256], marker[64], player[PATH_MAX];
+    long long pid = 0;
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                            marker, sizeof(marker),
+                                            player, sizeof(player), &pid));
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+    test_rmdir(tmpdir);
+}
+
+static void test_player_reuse_vlc_no_state(void) {
+    char tmpdir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_reuse_vlc", tmpdir, sizeof(tmpdir));
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", tmpdir);
+    free(cfg.player_path);
+#ifndef _WIN32
+    char fake_vlc[PATH_MAX + 32];
+    snprintf(fake_vlc, sizeof(fake_vlc), "%s/vlc", tmpdir);
+    assert(tt_write_file_atomic(fake_vlc, "#!/bin/sh\nexit 0\n", 17));
+    assert(chmod(fake_vlc, 0755) == 0);
+    cfg.player_path = tt_strdup(fake_vlc);
+#else
+    cfg.player_path = tt_strdup("vlc.exe");
+#endif
+    cfg.reuse_player = true;
+#ifdef _WIN32
+    const char *endpoint_fixture = "\\\\.\\pipe\\tuitube-0123456789abcdef0123456789abcdef";
+#else
+    const char *endpoint_fixture = "@tuitube-0123456789abcdef0123456789abcdef";
+#endif
+    assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture,
+                                             "0123456789abcdef0123456789abcdef",
+                                             "vlc", 1));
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    vid.title = tt_strdup("VLC reuse");
+#ifndef _WIN32
+    char err[256] = {0};
+    assert(player_launch(&cfg, &vid, err, sizeof(err)));
+#endif
+    char endpoint[256], marker[64], player[PATH_MAX];
+    long long pid = 0;
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                            marker, sizeof(marker),
+                                            player, sizeof(player), &pid));
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+#ifndef _WIN32
+    test_unlink_file(fake_vlc);
+#endif
+    test_rmdir(tmpdir);
+}
+
+static void test_player_launch_argv_has_no_ipc_when_disabled(void) {
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    cfg.reuse_player = false;
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    vid.title = tt_strdup("No IPC");
+    char *argv[16] = {0};
+    size_t count = 0;
+    assert(player_build_launch_argv_for_test(&cfg, &vid, "mpv", false, argv, 16, &count));
+    for (size_t i = 0; i < count; i++) {
+        assert(strstr(argv[i], "--input-ipc-server") == NULL);
+        assert(strstr(argv[i], "tuitube_owned") == NULL);
+        free(argv[i]);
+    }
+    memset(argv, 0, sizeof(argv));
+    assert(player_build_launch_argv_for_test(&cfg, &vid, "vlc", true, argv, 16, &count));
+    for (size_t i = 0; i < count; i++) {
+        assert(strstr(argv[i], "--input-ipc-server") == NULL);
+        assert(strstr(argv[i], "tuitube_owned") == NULL);
+        free(argv[i]);
+    }
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+}
+
+static void test_player_reuse_state_roundtrip(void) {
+    char tmpdir[PATH_MAX];
+    test_make_temp_dir("tuitube_test_reuse_state", tmpdir, sizeof(tmpdir));
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", tmpdir);
+    const char *marker = "0123456789abcdef0123456789abcdef";
+#ifdef _WIN32
+    const char *endpoint_fixture = "\\\\.\\pipe\\tuitube-0123456789abcdef0123456789abcdef";
+#else
+    const char *endpoint_fixture = "@tuitube-0123456789abcdef0123456789abcdef";
+#endif
+    assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture, marker, "mpv", 1234));
+    char endpoint[256], got_marker[64], player[PATH_MAX];
+    long long pid = -1;
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                            got_marker, sizeof(got_marker),
+                                            player, sizeof(player), &pid));
+    assert(strcmp(endpoint, endpoint_fixture) == 0);
+    assert(strcmp(got_marker, marker) == 0);
+    assert(strcmp(player, "mpv") == 0);
+    assert(pid == 1234);
+    assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture,
+                                             marker, "mpv", 1234));
+    char state_path_early[PATH_MAX];
+    assert(player_state_path_for(&cfg, state_path_early, sizeof(state_path_early)));
+    size_t state_json_len = 0;
+    char *state_json = tt_read_file(state_path_early, &state_json_len);
+    assert(state_json != NULL);
+    assert(strstr(state_json, "\"load_count\":0") != NULL);
+    free(state_json);
+#ifndef _WIN32
+    char state_path[PATH_MAX];
+    assert(player_state_path_for(&cfg, state_path, sizeof(state_path)));
+    struct stat st;
+    assert(stat(state_path, &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+    assert(tt_write_file_atomic(state_path, "{not json", 9));
+    assert(!player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                             got_marker, sizeof(got_marker),
+                                             player, sizeof(player), &pid));
+    assert(tt_write_file_atomic(state_path, "{\"version\":2,\"endpoint\":\"@x\",\"marker\":\"0123456789abcdef0123456789abcdef\",\"player\":\"mpv\",\"pid\":1}", 96));
+    assert(!player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                             got_marker, sizeof(got_marker),
+                                             player, sizeof(player), &pid));
+#endif
+    config_free(&cfg);
+    char state_path_cleanup[PATH_MAX];
+    char *joined = tt_path_join(tmpdir, "player-state.json");
+    assert(joined != NULL);
+    snprintf(state_path_cleanup, sizeof(state_path_cleanup), "%s", joined);
+    free(joined);
+    test_unlink_file(state_path_cleanup);
+    test_rmdir(tmpdir);
+}
+
 static void test_locale_parsing_and_innertube_headers(void) {
     char hl[16], gl[8];
 
@@ -3069,6 +3402,15 @@ int main(void) {
     RUN_TEST(test_ttf_family_name_parser);
     RUN_TEST(test_mpv_overlay_section_close_win_and_bindings);
     RUN_TEST(test_player_launch_and_exe_resolution);
+    RUN_TEST(test_player_reuse_helpers);
+    RUN_TEST(test_player_reuse_command_and_config);
+    RUN_TEST(test_player_reuse_state_roundtrip);
+#ifndef _WIN32
+    RUN_TEST(test_player_reuse_owned_ipc);
+#endif
+    RUN_TEST(test_player_reuse_disabled_state_cleanup);
+    RUN_TEST(test_player_reuse_vlc_no_state);
+    RUN_TEST(test_player_launch_argv_has_no_ipc_when_disabled);
     RUN_TEST(test_locale_parsing_and_innertube_headers);
     RUN_TEST(test_original_titles);
     RUN_TEST(test_original_title_detail_merge);

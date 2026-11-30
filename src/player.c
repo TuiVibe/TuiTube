@@ -1,6 +1,8 @@
 #include "player.h"
 #include "util.h"
 
+#include <yyjson.h>
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -9,14 +11,34 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
 #define MAX_ACTIVE_DOWNLOADS 8
+#define TT_REUSE_TOKEN_LEN 32
+#define TT_REUSE_IPC_TIMEOUT_MS 250
+#define TT_REUSE_IPC_MAX_LINE 65536
+#define TT_REUSE_STATE_VERSION 1
+#define TT_REUSE_MAX_LOADS 40
+
+typedef struct {
+    char endpoint[256];
+    char marker[TT_REUSE_TOKEN_LEN + 1];
+    char player[PATH_MAX];
+    long long pid;
+    int load_count;
+} PlayerReuseState;
 
 typedef struct {
 #ifdef _WIN32
@@ -147,6 +169,683 @@ static bool is_vlc_path(const char *player_path) {
     const char *base = sep ? sep + 1 : player_path;
     return tt_strcasecmp(base, "vlc") == 0 || tt_strcasecmp(base, "vlc.exe") == 0;
 }
+
+static bool reuse_hex_char(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool player_reuse_token_valid(const char *token) {
+    if (!token) return false;
+    for (size_t i = 0; i < TT_REUSE_TOKEN_LEN; i++) {
+        if (!reuse_hex_char(token[i])) return false;
+    }
+    return token[TT_REUSE_TOKEN_LEN] == '\0';
+}
+
+static bool reuse_endpoint_valid(const char *endpoint) {
+    if (!endpoint) return false;
+#ifdef _WIN32
+    const char *prefix = "\\\\.\\pipe\\tuitube-";
+#else
+    const char *prefix = "@tuitube-";
+#endif
+    size_t plen = strlen(prefix);
+    return strncmp(endpoint, prefix, plen) == 0 &&
+           player_reuse_token_valid(endpoint + plen);
+}
+
+static bool reuse_random_token(char out[TT_REUSE_TOKEN_LEN + 1]) {
+    if (!out) return false;
+    uint8_t bytes[TT_REUSE_TOKEN_LEN / 2];
+#ifdef _WIN32
+    GUID guid;
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = ((const uint8_t *)&guid)[i % sizeof(guid)];
+    }
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < sizeof(bytes)) {
+        ssize_t n = read(fd, bytes + off, sizeof(bytes) - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            return false;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+#endif
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        out[i * 2] = hex[bytes[i] >> 4];
+        out[i * 2 + 1] = hex[bytes[i] & 0x0f];
+    }
+    out[TT_REUSE_TOKEN_LEN] = '\0';
+    return true;
+}
+
+bool player_state_path_for(const TuiTubeConfig *cfg, char *out, size_t out_cap) {
+    if (!cfg || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    if (!cfg->cache_dir[0]) return false;
+    char *path = tt_path_join(cfg->cache_dir, "player-state.json");
+    if (!path) return false;
+    if (strlen(path) >= out_cap) {
+        free(path);
+        return false;
+    }
+    snprintf(out, out_cap, "%s", path);
+    free(path);
+    return true;
+}
+
+static void reuse_state_clear(PlayerReuseState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+static bool reuse_state_valid(const PlayerReuseState *st) {
+    if (!st) return false;
+    if (!player_reuse_token_valid(st->marker)) return false;
+    if (!reuse_endpoint_valid(st->endpoint) || !st->player[0]) return false;
+    if (st->pid < 0) return false;
+    return true;
+}
+
+static bool reuse_state_load(const TuiTubeConfig *cfg, PlayerReuseState *out) {
+    if (!out) return false;
+    reuse_state_clear(out);
+    char path[PATH_MAX];
+    if (!player_state_path_for(cfg, path, sizeof(path))) return false;
+    size_t len = 0;
+    char *raw = tt_read_file(path, &len);
+    if (!raw) return false;
+    yyjson_doc *doc = yyjson_read(raw, len, 0);
+    free(raw);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *ver = yyjson_obj_get(root, "version");
+    yyjson_val *endpoint = yyjson_obj_get(root, "endpoint");
+    yyjson_val *marker = yyjson_obj_get(root, "marker");
+    yyjson_val *player = yyjson_obj_get(root, "player");
+    yyjson_val *pid = yyjson_obj_get(root, "pid");
+    bool ok = yyjson_is_obj(root) &&
+              yyjson_is_int(ver) && yyjson_get_sint(ver) == TT_REUSE_STATE_VERSION &&
+              yyjson_is_str(endpoint) && yyjson_is_str(marker) &&
+              yyjson_is_str(player) && yyjson_is_int(pid);
+    if (ok) {
+        const char *e = yyjson_get_str(endpoint);
+        const char *m = yyjson_get_str(marker);
+        const char *p = yyjson_get_str(player);
+        long long process_id = (long long)yyjson_get_sint(pid);
+        size_t elen = strlen(e), mlen = strlen(m), plen = strlen(p);
+        ok = elen > 0 && elen < sizeof(out->endpoint) &&
+             mlen == TT_REUSE_TOKEN_LEN && plen > 0 && plen < sizeof(out->player) &&
+             process_id >= 0;
+        if (ok) {
+            snprintf(out->endpoint, sizeof(out->endpoint), "%s", e);
+            snprintf(out->marker, sizeof(out->marker), "%s", m);
+            snprintf(out->player, sizeof(out->player), "%s", p);
+            out->pid = process_id;
+            ok = reuse_state_valid(out);
+            yyjson_val *loads = yyjson_obj_get(root, "load_count");
+            out->load_count = yyjson_is_int(loads) ? (int)yyjson_get_sint(loads) : 0;
+            if (out->load_count < 0) out->load_count = 0;
+        }
+    }
+    yyjson_doc_free(doc);
+    if (!ok) reuse_state_clear(out);
+    return ok;
+}
+
+static bool reuse_state_save(const TuiTubeConfig *cfg, const PlayerReuseState *st) {
+    if (!cfg || !reuse_state_valid(st)) return false;
+    char path[PATH_MAX];
+    if (!player_state_path_for(cfg, path, sizeof(path))) return false;
+    tt_mkdir_p(cfg->cache_dir, 0700);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool ok = root &&
+              yyjson_mut_obj_add_int(doc, root, "version", TT_REUSE_STATE_VERSION) &&
+              yyjson_mut_obj_add_str(doc, root, "endpoint", st->endpoint) &&
+              yyjson_mut_obj_add_str(doc, root, "marker", st->marker) &&
+              yyjson_mut_obj_add_str(doc, root, "player", st->player) &&
+              yyjson_mut_obj_add_int(doc, root, "pid", st->pid) &&
+              yyjson_mut_obj_add_int(doc, root, "load_count", st->load_count);
+    size_t len = 0;
+    char *json = ok ? yyjson_mut_write(doc, 0, &len) : NULL;
+    yyjson_mut_doc_free(doc);
+    if (!json) return false;
+    ok = tt_write_file_atomic(path, json, len);
+    free(json);
+#ifndef _WIN32
+    if (ok) chmod(path, 0600);
+#endif
+    return ok;
+}
+
+static void reuse_state_remove(const TuiTubeConfig *cfg) {
+    char path[PATH_MAX];
+    if (!player_state_path_for(cfg, path, sizeof(path))) return;
+#ifdef _WIN32
+    wchar_t *w = tt_utf8_to_wide(path);
+    if (w) {
+        DeleteFileW(w);
+        free(w);
+    }
+#else
+    unlink(path);
+#endif
+}
+
+bool player_reuse_state_write_for_test(const TuiTubeConfig *cfg, const char *endpoint,
+                                       const char *marker, const char *player, long long pid) {
+    PlayerReuseState st;
+    reuse_state_clear(&st);
+    if (!endpoint || !marker || !player) return false;
+    snprintf(st.endpoint, sizeof(st.endpoint), "%s", endpoint);
+    snprintf(st.marker, sizeof(st.marker), "%s", marker);
+    snprintf(st.player, sizeof(st.player), "%s", player);
+    st.pid = pid;
+    return reuse_state_save(cfg, &st);
+}
+
+bool player_reuse_state_read_for_test(const TuiTubeConfig *cfg, char *endpoint, size_t endpoint_cap,
+                                      char *marker, size_t marker_cap, char *player, size_t player_cap,
+                                      long long *out_pid) {
+    PlayerReuseState st;
+    if (!reuse_state_load(cfg, &st)) return false;
+    if (endpoint && endpoint_cap) snprintf(endpoint, endpoint_cap, "%s", st.endpoint);
+    if (marker && marker_cap) snprintf(marker, marker_cap, "%s", st.marker);
+    if (player && player_cap) snprintf(player, player_cap, "%s", st.player);
+    if (out_pid) *out_pid = st.pid;
+    return true;
+}
+
+bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig *cfg,
+                                     char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (!video || !video->id[0] || !cfg || !out || out_cap == 0) return false;
+
+    const char *title = player_video_title_for(video, cfg->original_titles);
+    if (!title || !title[0]) title = video->id;
+    char ytdl_fmt[512];
+    player_map_video_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
+                            ytdl_fmt, sizeof(ytdl_fmt));
+    char ytdl_script_opt[PATH_MAX + 64];
+    bool has_script_opt = player_build_mpv_ytdl_script_opt(cfg, ytdl_script_opt,
+                                                          sizeof(ytdl_script_opt));
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_val *cmd = yyjson_mut_arr(doc);
+    yyjson_mut_val *opts = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    if (!root || !cmd || !opts) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
+    char *url = tt_asprintf("https://www.youtube.com/watch?v=%s", video->id);
+    bool ok = url &&
+              yyjson_mut_arr_add_str(doc, cmd, "loadfile") &&
+              yyjson_mut_arr_add_strcpy(doc, cmd, url) &&
+              yyjson_mut_arr_add_str(doc, cmd, "replace") &&
+              yyjson_mut_arr_add_int(doc, cmd, -1);
+    if (ok) {
+        yyjson_mut_arr_append(cmd, opts);
+        ok = yyjson_mut_obj_add_str(doc, opts, "force-media-title", title) &&
+             yyjson_mut_obj_add_str(doc, opts, "ytdl-format", ytdl_fmt);
+    }
+    if (ok && cfg->sub_language && cfg->sub_language[0]) {
+        ok = yyjson_mut_obj_add_str(doc, opts, "slang", cfg->sub_language);
+    }
+    if (ok && has_script_opt) {
+        ok = yyjson_mut_obj_add_str(doc, opts, "script-opts-append", ytdl_script_opt);
+    }
+    free(url);
+    if (!ok) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
+    if (!yyjson_mut_obj_add_val(doc, root, "command", cmd)) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
+    if (!yyjson_mut_obj_add_int(doc, root, "request_id", 4)) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
+    size_t len = 0;
+    char *json = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+    yyjson_mut_doc_free(doc);
+    if (!json) return false;
+    if (len == 0 || len >= out_cap || strchr(json, '\n') || strchr(json, '\r')) {
+        free(json);
+        return false;
+    }
+    memcpy(out, json, len + 1);
+    free(json);
+    return true;
+}
+
+bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem *video,
+                                       const char *player, bool is_vlc, char **argv,
+                                       size_t argv_cap, size_t *out_count) {
+    if (out_count) *out_count = 0;
+    if (!cfg || !video || !player || !argv || argv_cap == 0) return false;
+    char url[128];
+    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
+    char ytdl_fmt[512];
+    player_map_video_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
+                            ytdl_fmt, sizeof(ytdl_fmt));
+    char *arg_fmt = tt_asprintf("--ytdl-format=%s", ytdl_fmt);
+    char *arg_title_mpv = NULL;
+    char *arg_title_vlc = NULL;
+    if (!arg_fmt || !player_build_title_args_for(video, cfg->original_titles,
+                                                 &arg_title_mpv, &arg_title_vlc)) {
+        free(arg_fmt);
+        free(arg_title_mpv);
+        free(arg_title_vlc);
+        return false;
+    }
+    char *arg_slang = (cfg->sub_language && cfg->sub_language[0])
+                          ? tt_asprintf("--slang=%s", cfg->sub_language) : NULL;
+    char ytdl_script_opt[PATH_MAX + 64];
+    char *arg_ytdl_path = player_build_mpv_ytdl_script_opt(cfg, ytdl_script_opt, sizeof(ytdl_script_opt))
+                              ? tt_asprintf("--script-opts-append=%s", ytdl_script_opt) : NULL;
+    size_t idx = 0;
+    bool ok = true;
+    if (is_vlc) {
+        if (idx + 4 > argv_cap) ok = false;
+        if (ok) argv[idx++] = tt_strdup(player);
+        if (ok) argv[idx++] = tt_strdup(arg_title_vlc);
+        if (ok) argv[idx++] = tt_strdup(url);
+        if (ok) argv[idx] = NULL;
+    } else {
+        if (idx + 8 > argv_cap) ok = false;
+        if (ok) argv[idx++] = tt_strdup(player);
+        if (ok) argv[idx++] = tt_strdup("--ytdl=yes");
+        if (ok) argv[idx++] = tt_strdup("--force-window=immediate");
+        if (ok) argv[idx++] = tt_strdup(arg_fmt);
+        if (ok) argv[idx++] = tt_strdup(arg_title_mpv);
+        if (ok && arg_slang) argv[idx++] = tt_strdup(arg_slang);
+        if (ok && arg_ytdl_path) argv[idx++] = tt_strdup(arg_ytdl_path);
+        if (ok) argv[idx++] = tt_strdup(url);
+        if (ok) argv[idx] = NULL;
+    }
+    free(arg_fmt);
+    free(arg_title_mpv);
+    free(arg_title_vlc);
+    free(arg_slang);
+    free(arg_ytdl_path);
+    if (!ok) {
+        for (size_t i = 0; i < idx; i++) free(argv[i]);
+        return false;
+    }
+    if (out_count) *out_count = idx;
+    return true;
+}
+
+static bool reuse_reply_matches(const char *line, long long expected_id, bool tolerate_unavailable,
+                                bool *out_ok) {
+    if (out_ok) *out_ok = false;
+    if (!line || !line[0]) return false;
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *rid = yyjson_obj_get(root, "request_id");
+    yyjson_val *err = yyjson_obj_get(root, "error");
+    bool matched = yyjson_is_obj(root) && yyjson_is_int(rid) &&
+                   yyjson_get_sint(rid) == expected_id && yyjson_is_str(err);
+    if (matched && out_ok) {
+        *out_ok = strcmp(yyjson_get_str(err), "success") == 0 ||
+                  (tolerate_unavailable && strcmp(yyjson_get_str(err), "property unavailable") == 0);
+    }
+    yyjson_doc_free(doc);
+    return matched;
+}
+
+static bool reuse_reply_data_string(const char *line, char *out, size_t out_cap) {
+    if (!line || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return false;
+    yyjson_val *data = yyjson_obj_get(yyjson_doc_get_root(doc), "data");
+    bool ok = yyjson_is_str(data) && strlen(yyjson_get_str(data)) < out_cap;
+    if (ok) snprintf(out, out_cap, "%s", yyjson_get_str(data));
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool reuse_reply_script_opt_matches(const char *line, const char *marker) {
+    if (!line || !marker) return false;
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *data = yyjson_obj_get(root, "data");
+    yyjson_val *owned = yyjson_is_obj(data) ? yyjson_obj_get(data, "tuitube_owned") : NULL;
+    bool ok = yyjson_is_str(owned) && strcmp(yyjson_get_str(owned), marker) == 0;
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+#ifdef _WIN32
+typedef struct {
+    HANDLE pipe;
+    char buf[TT_REUSE_IPC_MAX_LINE];
+    size_t len;
+} ReuseIpc;
+
+static void reuse_ipc_close(ReuseIpc *ipc) {
+    if (!ipc) return;
+    if (ipc->pipe && ipc->pipe != INVALID_HANDLE_VALUE) CloseHandle(ipc->pipe);
+    ipc->pipe = INVALID_HANDLE_VALUE;
+    ipc->len = 0;
+}
+
+static bool reuse_ipc_connect(ReuseIpc *ipc, const char *endpoint) {
+    if (!ipc || !endpoint || !endpoint[0]) return false;
+    memset(ipc, 0, sizeof(*ipc));
+    ipc->pipe = INVALID_HANDLE_VALUE;
+    wchar_t *wpath = tt_utf8_to_wide(endpoint);
+    if (!wpath) return false;
+    if (!WaitNamedPipeW(wpath, TT_REUSE_IPC_TIMEOUT_MS)) {
+        free(wpath);
+        return false;
+    }
+    ipc->pipe = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    free(wpath);
+    if (ipc->pipe == INVALID_HANDLE_VALUE) return false;
+    return true;
+}
+
+static bool reuse_ipc_send(ReuseIpc *ipc, const char *line) {
+    if (!ipc || ipc->pipe == INVALID_HANDLE_VALUE || !line) return false;
+    size_t len = strlen(line);
+    if (len == 0 || len > TT_REUSE_IPC_MAX_LINE - 2) return false;
+    char *msg = tt_asprintf("%s\n", line);
+    if (!msg) return false;
+    size_t total = len + 1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) {
+        free(msg);
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(ipc->pipe, msg, (DWORD)total, &written, &ov) != 0;
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = WaitForSingleObject(ov.hEvent, TT_REUSE_IPC_TIMEOUT_MS) == WAIT_OBJECT_0 &&
+             GetOverlappedResult(ipc->pipe, &ov, &written, FALSE) != 0;
+    }
+    ok = ok && written == total;
+    CloseHandle(ov.hEvent);
+    free(msg);
+    return ok;
+}
+
+static bool reuse_ipc_read_line(ReuseIpc *ipc, char *out, size_t out_cap) {
+    if (!ipc || ipc->pipe == INVALID_HANDLE_VALUE || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    ULONGLONG deadline = GetTickCount64() + TT_REUSE_IPC_TIMEOUT_MS;
+    while (1) {
+        char *nl = memchr(ipc->buf, '\n', ipc->len);
+        if (nl) {
+            size_t n = (size_t)(nl - ipc->buf);
+            if (n >= out_cap) return false;
+            memcpy(out, ipc->buf, n);
+            out[n] = '\0';
+            if (n > 0 && out[n - 1] == '\r') out[n - 1] = '\0';
+            size_t rest = ipc->len - n - 1;
+            memmove(ipc->buf, nl + 1, rest);
+            ipc->len = rest;
+            return true;
+        }
+        if (ipc->len >= sizeof(ipc->buf)) return false;
+        DWORD avail = 0;
+        if (!PeekNamedPipe(ipc->pipe, NULL, 0, NULL, &avail, NULL)) return false;
+        if (avail == 0) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return false;
+            Sleep((DWORD)(deadline - now > 10 ? 10 : deadline - now));
+            continue;
+        }
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ov.hEvent) return false;
+        DWORD got = 0;
+        bool ok = ReadFile(ipc->pipe, ipc->buf + ipc->len,
+                           (DWORD)(sizeof(ipc->buf) - ipc->len), &got, &ov) != 0;
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            ok = WaitForSingleObject(ov.hEvent, TT_REUSE_IPC_TIMEOUT_MS) == WAIT_OBJECT_0 &&
+                 GetOverlappedResult(ipc->pipe, &ov, &got, FALSE) != 0;
+        }
+        CloseHandle(ov.hEvent);
+        if (!ok || got == 0) return false;
+        ipc->len += got;
+    }
+}
+#else
+typedef struct {
+    int fd;
+    char buf[TT_REUSE_IPC_MAX_LINE];
+    size_t len;
+} ReuseIpc;
+
+static void reuse_ipc_close(ReuseIpc *ipc) {
+    if (!ipc) return;
+    if (ipc->fd >= 0) close(ipc->fd);
+    ipc->fd = -1;
+    ipc->len = 0;
+}
+
+static bool reuse_ipc_connect(ReuseIpc *ipc, const char *endpoint) {
+    if (!ipc || !endpoint || !endpoint[0]) return false;
+    memset(ipc, 0, sizeof(*ipc));
+    ipc->fd = -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const char *path = endpoint;
+    size_t plen = strlen(path);
+    socklen_t addr_len = 0;
+    if (path[0] == '@') {
+        if (plen >= sizeof(addr.sun_path)) return false;
+        addr.sun_path[0] = '\0';
+        memcpy(addr.sun_path + 1, path + 1, plen - 1);
+        addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen);
+    } else {
+        if (plen >= sizeof(addr.sun_path)) return false;
+        memcpy(addr.sun_path, path, plen);
+        addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&addr, addr_len);
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        rc = poll(&pfd, 1, TT_REUSE_IPC_TIMEOUT_MS);
+        if (rc > 0) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            rc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0 ? 0 : -1;
+        } else {
+            rc = -1;
+        }
+    }
+    if (rc != 0) {
+        close(fd);
+        return false;
+    }
+    ipc->fd = fd;
+    return true;
+}
+
+static bool reuse_ipc_send(ReuseIpc *ipc, const char *line) {
+    if (!ipc || ipc->fd < 0 || !line) return false;
+    size_t len = strlen(line);
+    if (len == 0 || len > TT_REUSE_IPC_MAX_LINE - 2) return false;
+    char *msg = tt_asprintf("%s\n", line);
+    if (!msg) return false;
+    size_t total = len + 1, off = 0;
+    bool ok = true;
+    while (off < total) {
+        ssize_t n = write(ipc->fd, msg + off, total - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = {.fd = ipc->fd, .events = POLLOUT};
+            if (poll(&pfd, 1, TT_REUSE_IPC_TIMEOUT_MS) <= 0) {
+                ok = false;
+                break;
+            }
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    free(msg);
+    return ok;
+}
+
+static bool reuse_ipc_read_line(ReuseIpc *ipc, char *out, size_t out_cap) {
+    if (!ipc || ipc->fd < 0 || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    while (1) {
+        char *nl = memchr(ipc->buf, '\n', ipc->len);
+        if (nl) {
+            size_t n = (size_t)(nl - ipc->buf);
+            if (n >= out_cap) return false;
+            memcpy(out, ipc->buf, n);
+            out[n] = '\0';
+            if (n > 0 && out[n - 1] == '\r') out[n - 1] = '\0';
+            size_t rest = ipc->len - n - 1;
+            memmove(ipc->buf, nl + 1, rest);
+            ipc->len = rest;
+            return true;
+        }
+        if (ipc->len >= sizeof(ipc->buf)) return false;
+        struct pollfd pfd = {.fd = ipc->fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, TT_REUSE_IPC_TIMEOUT_MS);
+        if (pr <= 0) return false;
+        ssize_t n = read(ipc->fd, ipc->buf + ipc->len, sizeof(ipc->buf) - ipc->len);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        ipc->len += (size_t)n;
+    }
+}
+#endif
+
+static bool reuse_wait_reply(ReuseIpc *ipc, long long expected_id, bool tolerate_unavailable,
+                             char *out, size_t out_cap) {
+#ifdef _WIN32
+    ULONGLONG deadline = GetTickCount64() + TT_REUSE_IPC_TIMEOUT_MS;
+#else
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+#endif
+    for (;;) {
+#ifdef _WIN32
+        if (GetTickCount64() >= deadline) return false;
+#else
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L +
+                          (now.tv_nsec - start.tv_nsec) / 1000000L;
+        if (elapsed_ms >= TT_REUSE_IPC_TIMEOUT_MS) return false;
+#endif
+        if (!reuse_ipc_read_line(ipc, out, out_cap)) return false;
+        bool ok = false;
+        if (!reuse_reply_matches(out, expected_id, tolerate_unavailable, &ok)) continue;
+        return ok;
+    }
+}
+
+static bool reuse_probe_owned(ReuseIpc *ipc, const PlayerReuseState *st) {
+    char line[TT_REUSE_IPC_MAX_LINE];
+    char value[512];
+    if (!reuse_ipc_send(ipc, "{\"command\":[\"get_property_string\",\"mpv-version\"],\"request_id\":1}") ||
+        !reuse_wait_reply(ipc, 1, false, line, sizeof(line))) {
+        return false;
+    }
+    if (!reuse_ipc_send(ipc, "{\"command\":[\"get_property_string\",\"options/input-ipc-server\"],\"request_id\":2}") ||
+        !reuse_wait_reply(ipc, 2, false, line, sizeof(line))) {
+        return false;
+    }
+    if (!reuse_reply_data_string(line, value, sizeof(value))) return false;
+#ifdef _WIN32
+    const char *a = value, *b = st->endpoint;
+    if (tt_strncasecmp(a, "\\\\.\\pipe\\", 9) == 0) a += 9;
+    if (tt_strncasecmp(b, "\\\\.\\pipe\\", 9) == 0) b += 9;
+    if (tt_strcasecmp(a, b) != 0) return false;
+#else
+    if (strcmp(value, st->endpoint) != 0) return false;
+#endif
+    if (!reuse_ipc_send(ipc, "{\"command\":[\"get_property\",\"options/script-opts\"],\"request_id\":3}") ||
+        !reuse_wait_reply(ipc, 3, false, line, sizeof(line))) {
+        return false;
+    }
+    return reuse_reply_script_opt_matches(line, st->marker);
+}
+
+static bool reuse_try_load(const TuiTubeConfig *cfg, const MediaItem *video,
+                           const PlayerReuseState *st) {
+    ReuseIpc ipc;
+    memset(&ipc, 0, sizeof(ipc));
+#ifdef _WIN32
+    ipc.pipe = INVALID_HANDLE_VALUE;
+#else
+    ipc.fd = -1;
+#endif
+    bool ok = false;
+    char command[TT_REUSE_IPC_MAX_LINE];
+    char line[TT_REUSE_IPC_MAX_LINE];
+    if (!reuse_ipc_connect(&ipc, st->endpoint)) goto done;
+    if (!reuse_probe_owned(&ipc, st)) goto done;
+    if (!player_build_reuse_load_command(video, cfg, command, sizeof(command))) goto done;
+    if (!reuse_ipc_send(&ipc, command)) goto done;
+    if (!reuse_wait_reply(&ipc, 4, false, line, sizeof(line))) goto done;
+    ok = true;
+    if (reuse_ipc_send(&ipc, "{\"command\":[\"set_property\",\"pause\",false],\"request_id\":5}")) {
+        (void)reuse_wait_reply(&ipc, 5, true, line, sizeof(line));
+    }
+done:
+    reuse_ipc_close(&ipc);
+    return ok;
+}
+
+bool player_reuse_try_load_for_test(const TuiTubeConfig *cfg, const MediaItem *video,
+                                    const char *endpoint, const char *marker, const char *player) {
+    PlayerReuseState st;
+    reuse_state_clear(&st);
+    if (!endpoint || !marker || !player) return false;
+    snprintf(st.endpoint, sizeof(st.endpoint), "%s", endpoint);
+    snprintf(st.marker, sizeof(st.marker), "%s", marker);
+    snprintf(st.player, sizeof(st.player), "%s", player);
+    return reuse_try_load(cfg, video, &st);
+}
+
+
 
 #ifdef _WIN32
 static bool win32_file_is_gui_exe(const wchar_t *wpath) {
@@ -679,6 +1378,45 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     }
 
     const char *player = (cfg->player_path && cfg->player_path[0]) ? cfg->player_path : "mpv";
+#ifdef _WIN32
+    char *resolved_player = tt_win32_resolve_exe(player);
+    const char *launch_exe = (resolved_player && resolved_player[0]) ? resolved_player : player;
+    bool is_vlc = is_vlc_path(launch_exe);
+    char reuse_identity[PATH_MAX];
+    snprintf(reuse_identity, sizeof(reuse_identity), "%s", launch_exe);
+#else
+    bool is_vlc = is_vlc_path(player);
+    char reuse_identity[PATH_MAX];
+    snprintf(reuse_identity, sizeof(reuse_identity), "%s", player);
+#endif
+    PlayerReuseState reuse_state;
+    char reuse_endpoint[256] = {0};
+    char reuse_marker[TT_REUSE_TOKEN_LEN + 1] = {0};
+    bool reuse_requested = cfg->reuse_player && !is_vlc && cfg->cache_dir[0];
+    if (reuse_requested) {
+        bool have_state = reuse_state_load(cfg, &reuse_state);
+        if (have_state && strcmp(reuse_state.player, reuse_identity) == 0 &&
+            reuse_state.load_count < TT_REUSE_MAX_LOADS &&
+            reuse_try_load(cfg, video, &reuse_state)) {
+#ifdef _WIN32
+            free(resolved_player);
+#endif
+            reuse_state.load_count++;
+            if (!reuse_state_save(cfg, &reuse_state)) reuse_state_remove(cfg);
+            return true;
+        }
+        if (have_state) reuse_state_remove(cfg);
+        char token[TT_REUSE_TOKEN_LEN + 1];
+        if (!reuse_random_token(token)) {
+            reuse_requested = false;
+        } else {
+            snprintf(reuse_marker, sizeof(reuse_marker), "%s", token);
+            snprintf(reuse_endpoint, sizeof(reuse_endpoint), "@tuitube-%s", token);
+#ifdef _WIN32
+            snprintf(reuse_endpoint, sizeof(reuse_endpoint), "\\\\.\\pipe\\tuitube-%s", token);
+#endif
+        }
+    }
     char url[128];
     snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
 
@@ -692,6 +1430,10 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     if (!player_build_title_args_for(video, cfg->original_titles,
                                      &arg_title_mpv, &arg_title_vlc)) {
         free(arg_fmt);
+        if (reuse_requested) reuse_state_remove(cfg);
+#ifdef _WIN32
+        free(resolved_player);
+#endif
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
         return false;
     }
@@ -702,11 +1444,18 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     char *arg_ytdl_path = player_build_mpv_ytdl_script_opt(cfg, ytdl_script_opt, sizeof(ytdl_script_opt))
                               ? tt_asprintf("--script-opts-append=%s", ytdl_script_opt)
                               : NULL;
+    char *arg_ipc = reuse_endpoint[0] ? tt_asprintf("--input-ipc-server=%s", reuse_endpoint) : NULL;
+    char *arg_marker = reuse_marker[0] ? tt_asprintf("--script-opts-append=tuitube_owned=%s", reuse_marker) : NULL;
+    if (reuse_requested && (!arg_ipc || !arg_marker)) {
+        free(arg_ipc);
+        free(arg_marker);
+        arg_ipc = NULL;
+        arg_marker = NULL;
+        if (reuse_requested) reuse_state_remove(cfg);
+        reuse_requested = false;
+    }
 
 #ifdef _WIN32
-    char *resolved_player = tt_win32_resolve_exe(player);
-    const char *launch_exe = (resolved_player && resolved_player[0]) ? resolved_player : player;
-    bool is_vlc = is_vlc_path(launch_exe);
     if (!is_vlc) {
         char *resolved_ytdlp = player_resolve_ytdlp_path(cfg, NULL);
         if (resolved_ytdlp) {
@@ -719,7 +1468,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         const char *argv_vlc[] = {launch_exe, arg_title_vlc, url, NULL};
         cmdline = tt_win32_build_cmdline(argv_vlc);
     } else {
-        const char *argv_mpv[12];
+        const char *argv_mpv[16];
         int idx = 0;
         argv_mpv[idx++] = launch_exe;
         argv_mpv[idx++] = "--ytdl=yes";
@@ -728,6 +1477,8 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         argv_mpv[idx++] = arg_title_mpv;
         if (arg_slang) argv_mpv[idx++] = arg_slang;
         if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
+        if (arg_ipc) argv_mpv[idx++] = arg_ipc;
+        if (arg_marker) argv_mpv[idx++] = arg_marker;
         argv_mpv[idx++] = url;
         argv_mpv[idx] = NULL;
         cmdline = tt_win32_build_cmdline(argv_mpv);
@@ -738,9 +1489,12 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     free(arg_title_vlc);
     free(arg_slang);
     free(arg_ytdl_path);
+    free(arg_ipc);
+    free(arg_marker);
 
     if (!cmdline) {
         free(resolved_player);
+        if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
         return false;
     }
@@ -753,6 +1507,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     free(resolved_player);
     if (!wcmd) {
         free(wapp);
+        if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
         return false;
     }
@@ -794,6 +1549,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     free(wapp);
     free(wcmd);
     if (!ok) {
+        if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) {
             if (last_err == ERROR_FILE_NOT_FOUND || last_err == ERROR_PATH_NOT_FOUND) {
                 snprintf(err_buf, err_cap, "Failed to launch player: %s (not found in PATH)", player);
@@ -810,6 +1566,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         if (GetExitCodeProcess(pi.hProcess, &ec) && ec >= 0xC0000000u) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
+            if (reuse_requested) reuse_state_remove(cfg);
             if (err_buf && err_cap) {
                 snprintf(err_buf, err_cap, "Failed to start player: %s (error 0x%08lX)",
                          player, (unsigned long)ec);
@@ -818,8 +1575,19 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         }
     }
 
+    DWORD child_pid = pi.dwProcessId;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (reuse_requested && reuse_endpoint[0]) {
+        PlayerReuseState st;
+        reuse_state_clear(&st);
+        snprintf(st.endpoint, sizeof(st.endpoint), "%s", reuse_endpoint);
+        snprintf(st.marker, sizeof(st.marker), "%s", reuse_marker);
+        snprintf(st.player, sizeof(st.player), "%s", reuse_identity);
+        st.pid = (long long)child_pid;
+        st.load_count = 0;
+        if (!reuse_state_save(cfg, &st)) reuse_state_remove(cfg);
+    }
     return true;
 #else
     int err_pipe[2];
@@ -829,6 +1597,8 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         free(arg_title_vlc);
         free(arg_slang);
         free(arg_ytdl_path);
+        free(arg_ipc);
+        free(arg_marker);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create pipe");
         return false;
     }
@@ -843,6 +1613,8 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         free(arg_title_vlc);
         free(arg_slang);
         free(arg_ytdl_path);
+        free(arg_ipc);
+        free(arg_marker);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "Failed to launch player: %s", strerror(saved));
         }
@@ -870,7 +1642,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
             };
             execvp(player, argv_vlc);
         } else {
-            char *argv_mpv[12];
+            char *argv_mpv[16];
             int idx = 0;
             argv_mpv[idx++] = (char *)player;
             argv_mpv[idx++] = "--ytdl=yes";
@@ -879,6 +1651,8 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
             argv_mpv[idx++] = arg_title_mpv;
             if (arg_slang) argv_mpv[idx++] = arg_slang;
             if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
+            if (arg_ipc) argv_mpv[idx++] = arg_ipc;
+            if (arg_marker) argv_mpv[idx++] = arg_marker;
             argv_mpv[idx++] = url;
             argv_mpv[idx] = NULL;
             execvp(player, argv_mpv);
@@ -896,6 +1670,8 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
     free(arg_title_vlc);
     free(arg_slang);
     free(arg_ytdl_path);
+    free(arg_ipc);
+    free(arg_marker);
 
     int child_errno = 0;
     ssize_t n = read(err_pipe[0], &child_errno, sizeof(child_errno));
@@ -907,6 +1683,17 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
             snprintf(err_buf, err_cap, "Failed to launch player: %s", player);
         }
         return false;
+    }
+
+    if (reuse_requested && reuse_endpoint[0]) {
+        PlayerReuseState st;
+        reuse_state_clear(&st);
+        snprintf(st.endpoint, sizeof(st.endpoint), "%s", reuse_endpoint);
+        snprintf(st.marker, sizeof(st.marker), "%s", reuse_marker);
+        snprintf(st.player, sizeof(st.player), "%s", reuse_identity);
+        st.pid = (long long)pid;
+        st.load_count = 0;
+        if (!reuse_state_save(cfg, &st)) reuse_state_remove(cfg);
     }
 
     return true;

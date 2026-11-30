@@ -1,5 +1,7 @@
 # TuiTube
 
+![TuiTube](icon2.svg)
+
 **Watch YouTube without a browser** — a fast, lightweight desktop client for Linux (Wayland) and Windows, written in pure C. No Electron, no Qt, no GTK: just a small native window that starts instantly and stays out of your way.
 
 Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search inside the mpv player you already use.
@@ -114,10 +116,11 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 | `original_titles` | Show uploader-original titles instead of translations | `true` |
 | `theme` | `"dark"`, `"light"`, `"yuuka"`, or `"custom"` | `"dark"` |
 | `video_format` | Quality preference, e.g. `"720p"`, `"1080p60"` | `""` (1080p60) |
+| `reuse_player` | Reuse the TuiTube-owned standalone mpv window for the next video | `true` |
 | `download_dir` | Where `Ctrl+S` downloads go | system Downloads |
 | `ytdlp_path` | Point at a custom/nightly yt-dlp if YouTube changes break playback | `""` (auto) |
 
-All 28 keys, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
+All 29 keys, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
 **Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder.
 

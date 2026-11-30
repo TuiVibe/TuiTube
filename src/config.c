@@ -461,6 +461,7 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->thumb_size = 72;
     cfg->playlist_width = 380;
     cfg->player_path = tt_strdup("mpv");
+    cfg->reuse_player = true;
     cfg->ytdlp_path = tt_strdup("");
     cfg->has_ytdlp_path = false;
     cfg->video_format = tt_strdup("1080p60");
@@ -725,6 +726,7 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
     if (v && yyjson_is_num(v)) cfg->playlist_width = clamp_int((int)yyjson_get_sint(v), 200, 1200);
 
     replace_str_field(root, "player_path", &cfg->player_path);
+    read_bool_field(root, "reuse_player", &cfg->reuse_player);
     replace_str_field(root, "ytdlp_path", &cfg->ytdlp_path);
     trim_ascii_and_outer_quotes_inplace(cfg->ytdlp_path);
     cfg->has_ytdlp_path = (cfg->ytdlp_path && cfg->ytdlp_path[0] != '\0');
