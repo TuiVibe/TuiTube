@@ -191,7 +191,7 @@ make_tool_bin() {
 
 run_installer() {
     make_tool_bin "$CASE/system-bin"
-    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home sh "$INSTALLER" "$@"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_TEST_NONINTERACTIVE=1 sh "$INSTALLER" "$@"
 }
 
 run_installer_no_mpv() {
@@ -203,7 +203,39 @@ run_installer_no_mpv() {
         _ri_full=$(command -v "$_ri_tool" 2>/dev/null || true)
         [ -n "$_ri_full" ] && ln -sf "$_ri_full" "$_ri_path/$_ri_tool"
     done
-    PATH=$_ri_path HOME=$CASE/home sh "$INSTALLER" "$@"
+    PATH=$_ri_path HOME=$CASE/home TUITUBE_TEST_NONINTERACTIVE=1 sh "$INSTALLER" "$@"
+}
+
+write_prompt_input() {
+    _wpi_content=$1
+    rm -f "$CASE/prompt-input"
+    printf '%s\n' "$_wpi_content" > "$CASE/prompt-input"
+}
+
+run_installer_prompt() {
+    make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home \
+        TUITUBE_TEST_FORCE_PROMPT=1 TUITUBE_TEST_PROMPT_INPUT="$CASE/prompt-input" \
+        sh "$INSTALLER" "$@"
+}
+
+run_installer_no_seam() {
+    make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home sh "$INSTALLER" "$@"
+}
+
+run_installer_no_mpv_prompt() {
+    _rnmp_path=$CASE/no-mpv-bin
+    mkdir -p "$_rnmp_path"
+    _rnmp_ytdlp=$(command -v yt-dlp 2>/dev/null || true)
+    [ -n "$_rnmp_ytdlp" ] && ln -sf "$_rnmp_ytdlp" "$_rnmp_path/yt-dlp"
+    for _rnmp_tool in sh uname awk tar gzip sha256sum mktemp curl wget cp mv rm mkdir ln readlink dirname basename find sed grep head sort uniq cmp date chmod tr cat sleep id printf env; do
+        _rnmp_full=$(command -v "$_rnmp_tool" 2>/dev/null || true)
+        [ -n "$_rnmp_full" ] && ln -sf "$_rnmp_full" "$_rnmp_path/$_rnmp_tool"
+    done
+    PATH=$_rnmp_path HOME=$CASE/home \
+        TUITUBE_TEST_FORCE_PROMPT=1 TUITUBE_TEST_PROMPT_INPUT="$CASE/prompt-input" \
+        sh "$INSTALLER" "$@"
 }
 
 test_help() {
@@ -263,11 +295,179 @@ test_happy_path_and_idempotency() {
     check "PATH shim created" test -L "$CASE/root/bin/tuitube"
     check_eq "PATH shim target" "$CASE/root/data/tuitube/tuitube" "$(readlink "$CASE/root/bin/tuitube")"
     check "managed yt-dlp installed" test -x "$CASE/root/config/tuitube/yt-dlp"
+    check "desktop launcher created" test -f "$CASE/root/data/applications/tuitube.desktop"
+    sed "s|__EXEC__|$CASE/root/data/tuitube/tuitube|" "$TEST_DIR/fixtures/tuitube.desktop.expected" > "$CASE/expected.desktop"
+    check "desktop launcher content matches fixture" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        check "generated desktop entry validates" desktop-file-validate "$CASE/root/data/applications/tuitube.desktop"
+    fi
     shim_before=$(readlink "$CASE/root/bin/tuitube")
     check_ok "second identical install exits zero" run_installer --version v0.1.0-test
     check_eq "second install keeps one shim target" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
     backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
     check_eq "no nested backups after idempotent reinstall" 0 "$backups"
+    check "desktop launcher unchanged after reinstall" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
+}
+
+test_prompt_defaults_enter() {
+    setup_case prompt-defaults
+    write_prompt_input '
+
+'
+    check_ok "prompt defaults install exits zero" run_installer_prompt --version v0.1.0-test
+    grep -q 'Install the mpv plugin too?' "$CASE/out" || { not_ok "default prompt asks plugin question"; return 1; }
+    ok "default prompt asks plugin question"
+    grep -q 'Create a desktop app entry' "$CASE/out" || { not_ok "default prompt asks launcher question"; return 1; }
+    ok "default prompt asks launcher question"
+    grep -q 'Proceed with installation? (plugin: No, app entry: Yes)' "$CASE/out" || { not_ok "default prompt proceeds with defaults"; return 1; }
+    ok "default prompt proceeds with defaults"
+    check "default prompt does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+    check "default prompt creates launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
+}
+
+test_prompt_plugin_yes() {
+    setup_case prompt-plugin-yes
+    write_prompt_input '2
+
+'
+    check_ok "plugin Yes prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    check "plugin Yes installs plugin" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
+    grep -q 'Proceed with installation? (plugin: Yes, app entry: Yes)' "$CASE/out" || { not_ok "plugin Yes appears in proceed summary"; return 1; }
+    ok "plugin Yes appears in proceed summary"
+}
+
+test_prompt_launcher_declined_fresh() {
+    setup_case prompt-launcher-no
+    write_prompt_input '
+2
+'
+    check_ok "launcher No prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    check "launcher No skips launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
+    check "app still installs when launcher declined" test -x "$CASE/root/data/tuitube/tuitube"
+    if grep -q '"launcher_managed": false' "$CASE/root/data/tuitube/.tuitube-install.json"; then
+        ok "fresh declined launcher manifest is unmanaged"
+    else
+        not_ok "fresh declined launcher manifest is unmanaged"
+    fi
+}
+
+test_prompt_cancel_proceed_no_changes() {
+    setup_case prompt-cancel
+    write_prompt_input '
+
+2
+'
+    check_ok "cancel at proceed exits zero" run_installer_prompt --version v0.1.0-test
+    grep -q 'Installation cancelled; nothing was changed\.' "$CASE/out" || { not_ok "cancel prints cancellation line"; return 1; }
+    ok "cancel prints cancellation line"
+    check "cancel makes no app install" test ! -e "$CASE/root/data/tuitube"
+    check "cancel makes no launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
+    check "cancel makes no PATH shim" test ! -e "$CASE/root/bin/tuitube"
+    check "cancel creates no temp dirs in test root" test ! -e "$CASE/root/tmp"
+}
+
+test_prompt_invalid_then_valid() {
+    setup_case prompt-invalid
+    write_prompt_input 'bogus
+
+
+'
+    check_ok "invalid then valid prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    grep -q 'Enter 1 or 2 (or q to cancel)\.' "$CASE/out" || { not_ok "invalid input reprints guidance"; return 1; }
+    ok "invalid input reprints guidance"
+    check "invalid then valid still installs app" test -x "$CASE/root/data/tuitube/tuitube"
+    check "invalid then valid launcher uses default" test -f "$CASE/root/data/applications/tuitube.desktop"
+    check "invalid then valid does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+}
+
+test_prompt_yes_skips_prompts() {
+    setup_case prompt-yes
+    check_ok "--yes install exits zero" run_installer --version v0.1.0-test --yes
+    if grep -q 'Choose \[1-2' "$CASE/out"; then
+        not_ok "--yes skips prompts"
+    else
+        ok "--yes skips prompts"
+    fi
+    check "--yes still creates launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
+    check "--yes does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+}
+
+test_prompt_dry_run_and_uninstall_no_prompts() {
+    setup_case prompt-modes
+    write_prompt_input '
+
+'
+    check_ok "forced-prompt dry run exits zero" run_installer_prompt --version v0.1.0-test --dry-run
+    if grep -q 'Choose \[1-2' "$CASE/out"; then
+        not_ok "dry run skips prompts"
+    else
+        ok "dry run skips prompts"
+    fi
+    check_ok "normal install before uninstall prompt check" run_installer --version v0.1.0-test
+    write_prompt_input '
+
+'
+    check_ok "forced-prompt uninstall exits zero" run_installer_prompt --uninstall
+    if grep -q 'Choose \[1-2' "$CASE/out"; then
+        not_ok "uninstall skips prompts"
+    else
+        ok "uninstall skips prompts"
+    fi
+}
+
+test_prompt_missing_mpv_no_prompt() {
+    setup_case prompt-missing-mpv
+    write_prompt_input '
+
+'
+    check_fails "missing mpv with prompt seam exits 4" 4 run_installer_no_mpv_prompt --version v0.1.0-test
+    if grep -q 'Install the mpv plugin too?' "$CASE/out"; then
+        not_ok "missing mpv does not ask plugin question"
+    else
+        ok "missing mpv does not ask plugin question"
+    fi
+}
+
+test_prompt_fallback_line_once() {
+    setup_case prompt-fallback
+    write_prompt_input '
+
+'
+    TUITUBE_TEST_FORCE_PROMPT=1 TUITUBE_TEST_PROMPT_INPUT="$CASE/missing-prompt-input" \
+        run_installer_no_seam --version v0.1.0-test > "$CASE/out" 2> "$CASE/err"
+    _pfl_rc=$?
+    check_eq "unreadable forced prompt falls back and exits zero" 0 "$_pfl_rc"
+    count=$(grep -c 'Non-interactive input; using recommended defaults\.' "$CASE/err" 2>/dev/null || true)
+    check_eq "fallback line printed once" 1 "$count"
+    check "fallback install completes" test -x "$CASE/root/data/tuitube/tuitube"
+}
+
+test_no_seam_redirected_no_prompt() {
+    setup_case prompt-no-seam
+    check_ok "redirected no-seam install exits zero" run_installer_no_seam --version v0.1.0-test
+    if grep -q 'Choose \[1-2' "$CASE/out"; then
+        not_ok "redirected no-seam install does not prompt"
+    else
+        ok "redirected no-seam install does not prompt"
+    fi
+    grep -q 'Non-interactive input; using recommended defaults\.' "$CASE/err" || { not_ok "redirected no-seam prints fallback"; return 1; }
+    ok "redirected no-seam prints fallback"
+}
+
+test_prompt_reinstall_decline_launcher_preserves() {
+    setup_case prompt-reinstall-launcher
+    check_ok "seed install for launcher preservation" run_installer --version v0.1.0-test
+    launcher_before=$(cat "$CASE/root/data/applications/tuitube.desktop")
+    write_prompt_input '
+2
+'
+    check_ok "reinstall with launcher declined exits zero" run_installer_prompt --version v0.1.0-test
+    check_eq "declined launcher leaves existing launcher unchanged" "$launcher_before" "$(cat "$CASE/root/data/applications/tuitube.desktop")"
+    if grep -q '"launcher_managed": true' "$CASE/root/data/tuitube/.tuitube-install.json"; then
+        ok "declined launcher preserves managed ownership"
+    else
+        not_ok "declined launcher preserves managed ownership"
+    fi
 }
 
 test_upgrade_preserves_user_files() {
@@ -416,6 +616,7 @@ test_uninstall_preserves_user_data() {
     check_ok "uninstall exits zero" run_installer --uninstall
     check "app directory removed" test ! -e "$CASE/root/data/tuitube"
     check "PATH shim removed" test ! -L "$CASE/root/bin/tuitube"
+    check "uninstall removes managed desktop launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
     check_eq "uninstall preserves config" '{"user":true}' "$(cat "$CASE/root/config/tuitube/tuitube.json")"
     check_eq "uninstall preserves favorites" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
     check_eq "uninstall preserves history" hist "$(cat "$CASE/root/config/tuitube/history.json")"
@@ -448,6 +649,76 @@ test_manifest_special_paths() {
     if command -v jq >/dev/null 2>&1; then
         check_eq "manifest preserves special install path" "$special" "$(jq -r .install_dir "$special/.tuitube-install.json")"
     fi
+}
+
+test_launcher_special_character_path() {
+    setup_case launcher-special
+    special="$CASE/root/data/with space \"quote\" ü"
+    check_ok "special-character install exits zero" run_installer --version v0.1.0-test --install-dir "$special"
+    check "desktop launcher exists for special path" test -f "$CASE/root/data/applications/tuitube.desktop"
+    grep -F "Exec=" "$CASE/root/data/applications/tuitube.desktop" | grep -F 'with space' >/dev/null 2>&1 &&
+        ok "desktop launcher Exec contains the special path" ||
+        not_ok "desktop launcher Exec contains the special path"
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        check "special-path desktop entry validates" desktop-file-validate "$CASE/root/data/applications/tuitube.desktop"
+    fi
+}
+
+test_launcher_unwritable_dir_nonfatal() {
+    setup_case launcher-unwritable
+    mkdir -p "$CASE/root/data"
+    printf 'not a directory\n' > "$CASE/root/data/applications"
+    check_ok "install with unwritable launcher dir exits zero" run_installer --version v0.1.0-test
+    check "app installed despite launcher failure" test -x "$CASE/root/data/tuitube/tuitube"
+    check_eq "launcher failure leaves no entry" 'not a directory' "$(cat "$CASE/root/data/applications")"
+}
+
+test_uninstall_preserves_modified_launcher() {
+    setup_case launcher-modified
+    check_ok "install for modified launcher test" run_installer --version v0.1.0-test
+    printf '[Desktop Entry]\nType=Application\nName=Custom\nExec=/usr/bin/other\n' > "$CASE/root/data/applications/tuitube.desktop"
+    check_ok "uninstall with modified launcher exits zero" run_installer --uninstall
+    check "modified launcher preserved" test -f "$CASE/root/data/applications/tuitube.desktop"
+    check_eq "modified launcher content unchanged" 'Name=Custom' "$(sed -n '3p' "$CASE/root/data/applications/tuitube.desktop")"
+}
+
+test_uninstall_preserves_foreign_launcher() {
+    setup_case launcher-foreign
+    check_ok "install for foreign launcher test" run_installer --version v0.1.0-test
+    printf '[Desktop Entry]\nType=Application\nName=Foreign\nExec=/usr/bin/foreign\n' > "$CASE/root/data/applications/foreign.desktop"
+    check_ok "uninstall with foreign launcher exits zero" run_installer --uninstall
+    check "foreign launcher preserved" test -f "$CASE/root/data/applications/foreign.desktop"
+    check "managed launcher removed" test ! -e "$CASE/root/data/applications/tuitube.desktop"
+}
+
+test_uninstall_preserves_outside_launcher_path() {
+    setup_case launcher-outside
+    check_ok "install for outside launcher test" run_installer --version v0.1.0-test
+    mkdir -p "$CASE/outside"
+    cp "$CASE/root/data/applications/tuitube.desktop" "$CASE/outside/tuitube.desktop"
+    if command -v jq >/dev/null 2>&1; then
+        _ol_json=$(cat "$CASE/root/data/tuitube/.tuitube-install.json")
+        printf '%s\n' "$_ol_json" | jq --arg lp "$CASE/outside/tuitube.desktop" '.launcher_path = $lp' > "$CASE/manifest-edit.json"
+        cp "$CASE/manifest-edit.json" "$CASE/root/data/tuitube/.tuitube-install.json"
+        check_ok "uninstall with outside launcher path exits zero" run_installer --uninstall
+        check "outside launcher preserved" test -f "$CASE/outside/tuitube.desktop"
+    else
+        say "skip: outside launcher path test requires jq"
+    fi
+}
+
+test_uninstall_pre_launcher_manifest() {
+    setup_case launcher-old-manifest
+    check_ok "install for old manifest test" run_installer --version v0.1.0-test
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s\n' "$(cat "$CASE/root/data/tuitube/.tuitube-install.json")" |
+            jq 'del(.launcher_managed, .launcher_path)' > "$CASE/manifest-old.json"
+        cp "$CASE/manifest-old.json" "$CASE/root/data/tuitube/.tuitube-install.json"
+    else
+        sed -i '/"launcher_managed"/d;/"launcher_path"/d' "$CASE/root/data/tuitube/.tuitube-install.json"
+    fi
+    check_ok "uninstall with pre-launcher manifest exits zero" run_installer --uninstall
+    check "pre-launcher uninstall leaves launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
 }
 
 test_checksum_formats() {
@@ -576,6 +847,17 @@ test_unsupported_arch
 test_color_modes
 test_dry_run_no_write
 test_happy_path_and_idempotency
+test_prompt_defaults_enter
+test_prompt_plugin_yes
+test_prompt_launcher_declined_fresh
+test_prompt_cancel_proceed_no_changes
+test_prompt_invalid_then_valid
+test_prompt_yes_skips_prompts
+test_prompt_dry_run_and_uninstall_no_prompts
+test_prompt_missing_mpv_no_prompt
+test_prompt_fallback_line_once
+test_no_seam_redirected_no_prompt
+test_prompt_reinstall_decline_launcher_preserves
 test_upgrade_preserves_user_files
 test_checksum_mismatch
 test_missing_archive
@@ -591,6 +873,12 @@ test_uninstall_preserves_user_data
 test_uninstall_unmanaged_files_preserved
 test_plugin_install_and_uninstall
 test_manifest_special_paths
+test_launcher_special_character_path
+test_launcher_unwritable_dir_nonfatal
+test_uninstall_preserves_modified_launcher
+test_uninstall_preserves_foreign_launcher
+test_uninstall_preserves_outside_launcher_path
+test_uninstall_pre_launcher_manifest
 test_checksum_formats
 test_duplicate_checksum
 test_archive_traversal

@@ -40,7 +40,9 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 
 TuiTube does not bundle `mpv` or `yt-dlp`. Both standalone and `mpv` plugin targets share a unified `yt-dlp` resolver across startup checks, video playback (`--script-opts-append=ytdl_hook-ytdl_path=...` for standalone `mpv` and file-local `script-opts-append` for the `mpv` plugin), `Ctrl+S` background downloads, and `yt-dlp` search fallback.
 
-> **Installer note:** `install.sh` (Linux/WSL) and `install.ps1` (Windows) set up these runtime binaries for you. Linux downloads the official `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`. See the README's “Install (one line)” section for flags, update, and uninstall behavior.
+> **Installer note:** `install.sh` (Linux/WSL) and `install.ps1` (Windows) set up these runtime binaries for you. Linux downloads the official `yt-dlp_linux` into `~/.config/tuitube/yt-dlp` (or `$XDG_CONFIG_HOME/tuitube/yt-dlp`) when absent. Windows uses the bundled `yt-dlp.exe` beside `tuitube.exe`, unless a usable `yt-dlp` already exists on PATH — that copy is reused in place and the bundled duplicate is dropped during install. See the README's “Install (one line)” section for flags, update, and uninstall behavior.
+>
+> **Download merging:** `Ctrl+S` downloads pass `--ffmpeg-location` to `yt-dlp` when `ffmpeg` is discoverable (on `PATH` or beside the resolved `yt-dlp`), so `bestvideo+bestaudio` selections merge cleanly. Without `ffmpeg`, the download falls back to a muxed-only format (`best[height<=H]/best`), producing one playable lower-quality file instead of orphaned `.f*` fragments.
 
 ### Placement Matrix
 

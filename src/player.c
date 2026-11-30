@@ -528,6 +528,52 @@ const char *player_video_title_for(const MediaItem *video, bool use_original) {
     return (title && title[0]) ? title : video->id;
 }
 
+static char *player_resolve_ffmpeg_path(const char *resolved_ytdlp) {
+#ifdef _WIN32
+    char *found = tt_win32_resolve_exe("ffmpeg");
+    if (found) return found;
+#else
+    char *found = posix_resolve_exe("ffmpeg");
+    if (found) return found;
+#endif
+    if (resolved_ytdlp && resolved_ytdlp[0]) {
+        char *ytdlp_dir = extract_parent_dir(resolved_ytdlp);
+        if (ytdlp_dir) {
+#ifdef _WIN32
+            char *cand = tt_path_join(ytdlp_dir, "ffmpeg.exe");
+#else
+            char *cand = tt_path_join(ytdlp_dir, "ffmpeg");
+#endif
+            free(ytdlp_dir);
+            if (cand) {
+                if (tt_file_exists(cand)) return cand;
+                free(cand);
+            }
+        }
+    }
+    return NULL;
+}
+
+void player_map_download_format(const char *video_format, bool allow_hdr, bool all_codecs,
+                                bool ffmpeg_present, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    if (ffmpeg_present) {
+        player_map_video_format(video_format, allow_hdr, all_codecs, out, out_cap);
+        return;
+    }
+    const char *fmt = (video_format && video_format[0]) ? video_format : "1080p60";
+    if (strchr(fmt, '[') || strchr(fmt, '/')) {
+        snprintf(out, out_cap, "%s", fmt);
+        return;
+    }
+    char *end = NULL;
+    long h = strtol(fmt, &end, 10);
+    if (end == fmt || h <= 0 || h > 8640) {
+        h = 1080;
+    }
+    snprintf(out, out_cap, "best[height<=%ld]/best", h);
+}
+
 const char *player_video_title(const MediaItem *video) {
     return player_video_title_for(video, true);
 }
@@ -962,6 +1008,49 @@ bool player_parse_ytdlp_progress_line(const char *line, double *out_progress) {
     return true;
 }
 
+bool player_utf8_valid(const char *s) {
+    if (!s) return false;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80) {
+            p++;
+        } else if (*p >= 0xC2 && *p <= 0xDF) {
+            if ((p[1] & 0xC0) != 0x80) return false;
+            p += 2;
+        } else if (*p >= 0xE0 && *p <= 0xEF) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+            if (*p == 0xE0 && p[1] < 0xA0) return false;
+            if (*p == 0xED && p[1] >= 0xA0) return false;
+            p += 3;
+        } else if (*p >= 0xF0 && *p <= 0xF4) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return false;
+            if (*p == 0xF0 && p[1] < 0x90) return false;
+            if (*p == 0xF4 && p[1] >= 0x90) return false;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+static char *win32_acp_to_utf8(const char *acp) {
+    if (!acp) return NULL;
+    int wlen = MultiByteToWideChar(CP_ACP, 0, acp, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *wide = malloc((size_t)wlen * sizeof(wchar_t));
+    if (!wide) return NULL;
+    if (MultiByteToWideChar(CP_ACP, 0, acp, -1, wide, wlen) <= 0) {
+        free(wide);
+        return NULL;
+    }
+    char *utf8 = tt_wide_to_utf8(wide);
+    free(wide);
+    return utf8;
+}
+#endif
+
 static bool process_download_line(DownloadSlot *slot, const char *line) {
     if (!line || !line[0]) return false;
     const char *dl_tag = strstr(line, "TT_DL:");
@@ -982,7 +1071,18 @@ static bool process_download_line(DownloadSlot *slot, const char *line) {
         const char *fp = file_tag + 8;
         while (*fp == ' ') fp++;
         if (fp[0]) {
+#ifdef _WIN32
+            char *converted = NULL;
+            const char *src = fp;
+            if (!player_utf8_valid(fp)) {
+                converted = win32_acp_to_utf8(fp);
+                if (converted) src = converted;
+            }
+            snprintf(slot->file_path, sizeof(slot->file_path), "%s", src);
+            free(converted);
+#else
             snprintf(slot->file_path, sizeof(slot->file_path), "%s", fp);
+#endif
             size_t fl = strlen(slot->file_path);
             while (fl > 0 && (slot->file_path[fl - 1] == '\r' ||
                               slot->file_path[fl - 1] == '\n' ||
@@ -1169,38 +1269,57 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         snprintf(out_dir_buf, out_dir_cap, "%s", dir);
     }
 
-    char ytdl_fmt[512];
-    player_map_video_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
-                            ytdl_fmt, sizeof(ytdl_fmt));
-
     char url[128];
     snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
+
+    char *resolved_ffmpeg = player_resolve_ffmpeg_path(resolved_ytdlp);
+    char *ffmpeg_dir = NULL;
+    if (resolved_ffmpeg) {
+        ffmpeg_dir = extract_parent_dir(resolved_ffmpeg);
+        if (!ffmpeg_dir) {
+            ffmpeg_dir = resolved_ffmpeg;
+            resolved_ffmpeg = NULL;
+        }
+    }
+
+    char ytdl_fmt[512];
+    player_map_download_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
+                               ffmpeg_dir != NULL, ytdl_fmt, sizeof(ytdl_fmt));
 
 #ifdef _WIN32
     if (resolved_ytdlp) {
         tt_win32_ensure_dir_in_path(resolved_ytdlp);
     }
     const char *ytdlp_exe = (resolved_ytdlp && resolved_ytdlp[0]) ? resolved_ytdlp : "yt-dlp";
-    const char *argv[] = {
-        ytdlp_exe,
-        "--no-playlist",
-        "--no-simulate",
-        "--progress",
-        "--newline",
-        "--progress-template",
-        "download:TT_DL:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress._percent_str)s",
-        "--print",
-        "after_move:TT_FILE:%(filepath)s",
-        "-f", ytdl_fmt,
-        "-P", dir,
-        "-o", "%(title).200B [%(id)s].%(ext)s",
-        "--",
-        url,
-        NULL
-    };
+    const char *argv[24];
+    int argc = 0;
+    argv[argc++] = ytdlp_exe;
+    argv[argc++] = "--no-playlist";
+    argv[argc++] = "--no-simulate";
+    argv[argc++] = "--progress";
+    argv[argc++] = "--newline";
+    argv[argc++] = "--progress-template";
+    argv[argc++] = "download:TT_DL:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress._percent_str)s";
+    argv[argc++] = "--print";
+    argv[argc++] = "after_move:TT_FILE:%(filepath)s";
+    if (ffmpeg_dir) {
+        argv[argc++] = "--ffmpeg-location";
+        argv[argc++] = ffmpeg_dir;
+    }
+    argv[argc++] = "-f";
+    argv[argc++] = ytdl_fmt;
+    argv[argc++] = "-P";
+    argv[argc++] = dir;
+    argv[argc++] = "-o";
+    argv[argc++] = "%(title).200B [%(id)s].%(ext)s";
+    argv[argc++] = "--";
+    argv[argc++] = url;
+    argv[argc] = NULL;
     char *cmdline = tt_win32_build_cmdline(argv);
     if (!cmdline) {
         free(resolved_ytdlp);
+        free(resolved_ffmpeg);
+        free(ffmpeg_dir);
         free(dir);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
         return false;
@@ -1211,6 +1330,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     wchar_t *wcmd = tt_utf8_to_wide(cmdline);
     free(cmdline);
     free(resolved_ytdlp);
+    free(resolved_ffmpeg);
+    free(ffmpeg_dir);
     if (!wcmd) {
         free(wapp);
         free(dir);
@@ -1234,6 +1355,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
     SetEnvironmentVariableW(L"PYTHONUNBUFFERED", L"1");
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -1287,6 +1409,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     int err_pipe[2];
     if (!make_cloexec_pipe(err_pipe)) {
         free(resolved_ytdlp);
+        free(resolved_ffmpeg);
+        free(ffmpeg_dir);
         free(dir);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create pipe");
         return false;
@@ -1297,6 +1421,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         close(err_pipe[0]);
         close(err_pipe[1]);
         free(resolved_ytdlp);
+        free(resolved_ffmpeg);
+        free(ffmpeg_dir);
         free(dir);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create output pipe");
         return false;
@@ -1316,6 +1442,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         close(out_pipe[0]);
         close(out_pipe[1]);
         free(resolved_ytdlp);
+        free(resolved_ffmpeg);
+        free(ffmpeg_dir);
         free(dir);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "Failed to launch yt-dlp: %s", strerror(saved));
@@ -1342,23 +1470,30 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         setenv("PYTHONUNBUFFERED", "1", 1);
 
         const char *ytdlp_exe = (resolved_ytdlp && resolved_ytdlp[0]) ? resolved_ytdlp : "yt-dlp";
-        char *argv[] = {
-            (char *)ytdlp_exe,
-            "--no-playlist",
-            "--no-simulate",
-            "--progress",
-            "--newline",
-            "--progress-template",
-            "download:TT_DL:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress._percent_str)s",
-            "--print",
-            "after_move:TT_FILE:%(filepath)s",
-            "-f", ytdl_fmt,
-            "-P", dir,
-            "-o", "%(title).200B [%(id)s].%(ext)s",
-            "--",
-            url,
-            NULL
-        };
+        char *argv[24];
+        int argc = 0;
+        argv[argc++] = (char *)ytdlp_exe;
+        argv[argc++] = "--no-playlist";
+        argv[argc++] = "--no-simulate";
+        argv[argc++] = "--progress";
+        argv[argc++] = "--newline";
+        argv[argc++] = "--progress-template";
+        argv[argc++] = "download:TT_DL:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress._percent_str)s";
+        argv[argc++] = "--print";
+        argv[argc++] = "after_move:TT_FILE:%(filepath)s";
+        if (ffmpeg_dir) {
+            argv[argc++] = "--ffmpeg-location";
+            argv[argc++] = ffmpeg_dir;
+        }
+        argv[argc++] = "-f";
+        argv[argc++] = ytdl_fmt;
+        argv[argc++] = "-P";
+        argv[argc++] = dir;
+        argv[argc++] = "-o";
+        argv[argc++] = "%(title).200B [%(id)s].%(ext)s";
+        argv[argc++] = "--";
+        argv[argc++] = url;
+        argv[argc] = NULL;
         execvp(ytdlp_exe, argv);
 
         int err_no = errno;
@@ -1370,6 +1505,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     close(err_pipe[1]);
     close(out_pipe[1]);
     free(resolved_ytdlp);
+    free(resolved_ffmpeg);
+    free(ffmpeg_dir);
     int child_errno = 0;
     ssize_t n = read(err_pipe[0], &child_errno, sizeof(child_errno));
     close(err_pipe[0]);

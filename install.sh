@@ -28,6 +28,11 @@ DRY_RUN=0
 ASSUME_YES=0
 FORCE=0
 SHOW_HELP=0
+LAUNCHER_ENABLED=1
+PROMPT_INPUT_FD=3
+PROMPT_SUPPORTED=0
+PROMPT_OPENED=0
+PROMPT_RESULT=
 COLOR_MODE=auto
 COLOR_OUT=0
 COLOR_ERR=0
@@ -73,6 +78,15 @@ OLD_PLUGIN_MANAGED=0
 OLD_PLUGIN_PATHS_FILE=
 OLD_MANAGED_FILES_FILE=
 OLD_PRESERVED_FILES_FILE=
+LAUNCHER_DIR=
+LAUNCHER_PATH=
+LAUNCHER_MANAGED=0
+LAUNCHER_CHANGED=0
+LAUNCHER_EXISTED=0
+LAUNCHER_OLD_TARGET=
+LAUNCHER_WRITTEN=0
+OLD_LAUNCHER_MANAGED=0
+OLD_LAUNCHER_PATH=
 
 MUTATION_STARTED=0
 INSTALL_SUCCESS=0
@@ -118,7 +132,7 @@ Options:
   --install-plugin      Copy tuitube.so into the user's mpv/scripts directory
   --uninstall           Remove installer-managed files and the PATH shim
   --dry-run             Print planned actions without changing files or PATH
-  --yes                 Confirm non-interactive package-manager installation
+  --yes                 Skip prompts and confirm package-manager installation
   --force               Replace a manual/portable app install or conflicting plugin
   --help                Show this help and exit
 
@@ -127,6 +141,7 @@ Defaults:
   shim:   ${XDG_BIN_HOME:-$HOME/.local/bin}/tuitube
   yt-dlp: ${XDG_CONFIG_HOME:-$HOME/.config}/tuitube/yt-dlp
   plugin: ${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts/tuitube.so
+  launcher: ${XDG_DATA_HOME:-$HOME/.local/share}/applications/tuitube.desktop
 
 Update:
   Re-run the same command. Uninstall with --uninstall.
@@ -192,6 +207,132 @@ usage_error() {
     log_error "$1"
     log_error "Run '$PROG --help' for usage."
     exit 2
+}
+
+prompt_supported() {
+    [ "$ASSUME_YES" -eq 0 ] || return 1
+    [ "$DRY_RUN" -eq 0 ] || return 1
+    [ "$UNINSTALL" -eq 0 ] || return 1
+    [ "${TUITUBE_TEST_NONINTERACTIVE:-0}" != 1 ] || return 1
+    if [ "${TUITUBE_TEST_FORCE_PROMPT:-0}" = 1 ]; then
+        [ -n "${TUITUBE_TEST_PROMPT_INPUT:-}" ] && [ -r "$TUITUBE_TEST_PROMPT_INPUT" ]
+        return $?
+    fi
+    [ -t 1 ] || [ -t 2 ] || return 1
+    [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+prompt_open() {
+    PROMPT_OPENED=0
+    if [ "${TUITUBE_TEST_FORCE_PROMPT:-0}" = 1 ] && [ -n "${TUITUBE_TEST_PROMPT_INPUT:-}" ]; then
+        if [ -r "$TUITUBE_TEST_PROMPT_INPUT" ]; then
+            exec 4< "$TUITUBE_TEST_PROMPT_INPUT"
+            PROMPT_INPUT_FD=4
+            PROMPT_OPENED=1
+            return 0
+        fi
+        return 1
+    fi
+    if (exec 3<>/dev/tty) 2>/dev/null && exec 3<>/dev/tty; then
+        PROMPT_INPUT_FD=3
+        PROMPT_OPENED=1
+        return 0
+    fi
+    exec 3<&- 2>/dev/null || :
+    exec 3>&- 2>/dev/null || :
+    return 1
+}
+
+prompt_close() {
+    if [ "$PROMPT_OPENED" -eq 1 ]; then
+        if [ "$PROMPT_INPUT_FD" -eq 4 ]; then
+            exec 4<&- 2>/dev/null || :
+        else
+            exec 3<&- 2>/dev/null || :
+            exec 3>&- 2>/dev/null || :
+        fi
+        PROMPT_OPENED=0
+    fi
+}
+
+prompt_print() {
+    if [ "$PROMPT_INPUT_FD" -eq 4 ]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "$1" >&3
+    fi
+}
+
+print_welcome() {
+    if [ "$NO_YTDLP" -eq 1 ]; then
+        _pw_ytdlp='yt-dlp will not be installed; downloads/search fallback may be unavailable.'
+    else
+        _pw_ytdlp='yt-dlp will be installed if it is missing.'
+    fi
+    prompt_print 'TuiTube installer'
+    prompt_print ''
+    prompt_print "This will install TuiTube to $INSTALL_DIR and add a 'tuitube' command."
+    prompt_print "$_pw_ytdlp An app menu entry may be created. Press Enter for defaults; q cancels."
+}
+
+ask_choice() {
+    _ac_question=$1
+    _ac_option1=$2
+    _ac_option2=$3
+    _ac_attempt=0
+    _ac_line=
+    PROMPT_RESULT=
+    while [ "$_ac_attempt" -lt 5 ]; do
+        _ac_attempt=$((_ac_attempt + 1))
+        prompt_print ''
+        prompt_print "$_ac_question"
+        prompt_print "  1) $_ac_option1"
+        prompt_print "  2) $_ac_option2"
+        prompt_print 'Choose [1-2, Enter=1]:'
+        if IFS= read -r _ac_line <&$PROMPT_INPUT_FD; then
+            _ac_line=${_ac_line%}
+            while [ "$_ac_line" != "${_ac_line# }" ] || [ "$_ac_line" != "${_ac_line#	}" ]; do
+                _ac_line=${_ac_line# }
+                _ac_line=${_ac_line#	}
+            done
+            while [ "$_ac_line" != "${_ac_line% }" ] || [ "$_ac_line" != "${_ac_line%	}" ]; do
+                _ac_line=${_ac_line% }
+                _ac_line=${_ac_line%	}
+            done
+            case $_ac_line in
+                '')
+                    PROMPT_RESULT=1
+                    return 0
+                    ;;
+                1)
+                    PROMPT_RESULT=1
+                    return 0
+                    ;;
+                2)
+                    PROMPT_RESULT=2
+                    return 0
+                    ;;
+                q|Q|quit|QUIT|Quit|cancel|CANCEL|Cancel)
+                    PROMPT_RESULT=cancel
+                    return 0
+                    ;;
+                *)
+                    prompt_print 'Enter 1 or 2 (or q to cancel).'
+                    ;;
+            esac
+        else
+            PROMPT_RESULT=cancel
+            return 0
+        fi
+    done
+    PROMPT_RESULT=cancel
+    return 0
+}
+
+cancel_install() {
+    prompt_close
+    log_line 'Installation cancelled; nothing was changed.'
+    exit 0
 }
 
 setup_color() {
@@ -337,7 +478,7 @@ parse_args() {
     [ "$WITH_YTDLP" -eq 1 ] && [ "$NO_YTDLP" -eq 1 ] &&
         usage_error "--with-ytdlp and --no-ytdlp cannot be combined"
     [ "$INSTALL_MPV" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] &&
-        usage_error "--install-mpv requires --yes because the installer never prompts on stdin"
+        usage_error "--install-mpv requires --yes to consent to package-manager installation"
     if [ "$UNINSTALL" -eq 1 ]; then
         [ "$INSTALL_PLUGIN" -eq 0 ] ||
             usage_error "--uninstall cannot be combined with --install-plugin"
@@ -393,6 +534,7 @@ setup_paths() {
         INSTALL_DIR=$DATA_HOME/tuitube
         BIN_DIR=$TEST_ROOT/bin
         PLUGIN_DIR=$CONFIG_HOME/mpv/scripts
+        LAUNCHER_DIR=$TEST_ROOT/data/applications
     else
         HOME_DIR=${HOME:-}
         [ -n "$HOME_DIR" ] ||
@@ -419,6 +561,7 @@ setup_paths() {
         case $BIN_DIR in /*) ;; *) fail 4 "XDG_BIN_HOME must be absolute" "Unset it or use an absolute path." ;; esac
         BIN_DIR=$(normalize_path "$BIN_DIR")
         PLUGIN_DIR=$CONFIG_HOME/mpv/scripts
+        LAUNCHER_DIR=$DATA_HOME/applications
     fi
 
     if [ -n "$INSTALL_DIR_OPT" ]; then
@@ -448,6 +591,8 @@ setup_paths() {
         usage_error "--install-dir cannot contain the cache home directory"
     path_is_ancestor_or_same "$INSTALL_DIR" "$DATA_HOME" &&
         usage_error "--install-dir cannot contain the data home directory"
+    path_is_ancestor_or_same "$INSTALL_DIR" "$LAUNCHER_DIR" &&
+        usage_error "--install-dir cannot contain the desktop launcher directory"
 
     if [ -n "$TEST_ROOT" ]; then
         path_within "$INSTALL_DIR" "$TEST_ROOT" ||
@@ -458,9 +603,12 @@ setup_paths() {
             usage_error "config directory escapes TUITUBE_TEST_ROOT"
         path_within "$PLUGIN_DIR" "$TEST_ROOT" ||
             usage_error "plugin directory escapes TUITUBE_TEST_ROOT"
+        path_within "$LAUNCHER_DIR" "$TEST_ROOT" ||
+            usage_error "launcher directory escapes TUITUBE_TEST_ROOT"
     fi
 
     SHIM_PATH=$BIN_DIR/tuitube
+    LAUNCHER_PATH=$LAUNCHER_DIR/tuitube.desktop
     PLUGIN_TARGET=$PLUGIN_DIR/tuitube.so
     YTDLP_TARGET=$CONFIG_DIR/yt-dlp
 }
@@ -1237,6 +1385,15 @@ read_manifest() {
     OLD_YTDLP_PATH=$(manifest_get "$_rm_file" ytdlp_path string || true)
     OLD_PLUGIN_MANAGED=$(manifest_get "$_rm_file" plugin_managed bool || true)
     [ "$OLD_PLUGIN_MANAGED" = true ] && OLD_PLUGIN_MANAGED=1 || OLD_PLUGIN_MANAGED=0
+    OLD_LAUNCHER_MANAGED=$(manifest_get "$_rm_file" launcher_managed bool || true)
+    [ "$OLD_LAUNCHER_MANAGED" = true ] && OLD_LAUNCHER_MANAGED=1 || OLD_LAUNCHER_MANAGED=0
+    OLD_LAUNCHER_PATH=$(manifest_get "$_rm_file" launcher_path string || true)
+    if [ -n "$OLD_LAUNCHER_PATH" ]; then
+        OLD_LAUNCHER_PATH=$(normalize_path "$OLD_LAUNCHER_PATH" 2>/dev/null || true)
+    fi
+    if [ -z "$OLD_LAUNCHER_PATH" ]; then
+        OLD_LAUNCHER_MANAGED=0
+    fi
     OLD_PLUGIN_PATHS_FILE=
     OLD_MANAGED_FILES_FILE=
     OLD_PRESERVED_FILES_FILE=
@@ -1895,6 +2052,103 @@ verify_shim() {
     fi
 }
 
+escape_desktop_exec() {
+    _ede_out=
+    _ede_rest=$1
+    while [ -n "$_ede_rest" ]; do
+        _ede_c=${_ede_rest%"${_ede_rest#?}"}
+        _ede_rest=${_ede_rest#?}
+        case $_ede_c in
+            '"') _ede_out=$_ede_out'\"' ;;
+            '`') _ede_out=$_ede_out'\`' ;;
+            '$') _ede_out=$_ede_out'\$' ;;
+            '%') _ede_out=$_ede_out'%%' ;;
+            *) _ede_out=$_ede_out$_ede_c ;;
+        esac
+    done
+    printf '%s' "$_ede_out"
+}
+
+preserve_failed_launcher_ownership() {
+    [ "$LAUNCHER_WRITTEN" -eq 1 ] && return 0
+    if [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
+        LAUNCHER_MANAGED=1
+        LAUNCHER_PATH=$OLD_LAUNCHER_PATH
+        log_check "Preserving managed desktop launcher: $LAUNCHER_PATH"
+    fi
+}
+
+create_launcher_entry() {
+    if [ -L "$LAUNCHER_PATH" ] || { [ -e "$LAUNCHER_PATH" ] && [ ! -f "$LAUNCHER_PATH" ]; }; then
+        log_warn "Desktop launcher path is not a regular file: $LAUNCHER_PATH"
+        preserve_failed_launcher_ownership
+        return 0
+    fi
+    if ! mkdir -p "$LAUNCHER_DIR" 2>/dev/null; then
+        log_warn "Could not create desktop launcher directory: $LAUNCHER_DIR"
+        preserve_failed_launcher_ownership
+        return 0
+    fi
+    _cl_exec=$(escape_desktop_exec "$INSTALL_DIR/tuitube")
+    _cl_content=$(cat <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TuiTube
+GenericName=YouTube Client
+Comment=Lightweight native Wayland YouTube client
+Exec="$_cl_exec"
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=youtube;video;
+StartupNotify=true
+X-TuiTube-Managed=true
+EOF
+)
+    if [ -f "$LAUNCHER_PATH" ]; then
+        _cl_existing=$(cat "$LAUNCHER_PATH" 2>/dev/null || true)
+        if [ "$_cl_existing" = "$_cl_content" ]; then
+            LAUNCHER_MANAGED=1
+            LAUNCHER_WRITTEN=1
+            log_check "Desktop launcher already up to date: $LAUNCHER_PATH"
+            return 0
+        fi
+        cp "$LAUNCHER_PATH" "$TEMP_DIR/launcher.previous" 2>/dev/null || :
+        LAUNCHER_EXISTED=1
+        LAUNCHER_OLD_TARGET=$TEMP_DIR/launcher.previous
+    fi
+    _cl_tmp=$LAUNCHER_DIR/.tuitube.desktop.tmp.$$
+    if ! printf '%s\n' "$_cl_content" > "$_cl_tmp" 2>/dev/null; then
+        rm -f "$_cl_tmp" 2>/dev/null || :
+        log_warn "Could not write desktop launcher entry: $LAUNCHER_PATH"
+        preserve_failed_launcher_ownership
+        return 0
+    fi
+    chmod 0644 "$_cl_tmp" 2>/dev/null || :
+    if ! mv -f "$_cl_tmp" "$LAUNCHER_PATH" 2>/dev/null; then
+        rm -f "$_cl_tmp" 2>/dev/null || :
+        log_warn "Could not write desktop launcher entry: $LAUNCHER_PATH"
+        preserve_failed_launcher_ownership
+        return 0
+    fi
+    LAUNCHER_CHANGED=1
+    LAUNCHER_MANAGED=1
+    LAUNCHER_WRITTEN=1
+    log_install "Desktop launcher created at $LAUNCHER_PATH"
+}
+
+verify_launcher_entry() {
+    [ "$LAUNCHER_WRITTEN" -eq 1 ] || return 0
+    if [ ! -f "$LAUNCHER_PATH" ]; then
+        log_warn "Desktop launcher verification failed: $LAUNCHER_PATH"
+        return 0
+    fi
+    _vl_exec=$(escape_desktop_exec "$INSTALL_DIR/tuitube")
+    if ! grep -Fqx "Exec=\"$_vl_exec\"" "$LAUNCHER_PATH" 2>/dev/null; then
+        log_warn "Desktop launcher verification failed: $LAUNCHER_PATH"
+    fi
+}
+
 rollback() {
     [ "$ROLLBACK_DONE" -eq 1 ] && return 0
     ROLLBACK_DONE=1
@@ -1905,6 +2159,14 @@ rollback() {
         rm -f "$SHIM_PATH" || _rb_failed=1
         if [ "$SHIM_EXISTED" -eq 1 ] && [ -n "$SHIM_OLD_TARGET" ]; then
             ln -s "$SHIM_OLD_TARGET" "$SHIM_PATH" || _rb_failed=1
+        fi
+    fi
+    if [ "$LAUNCHER_CHANGED" -eq 1 ]; then
+        if [ "$LAUNCHER_EXISTED" -eq 1 ] && [ -n "$LAUNCHER_OLD_TARGET" ] && [ -f "$LAUNCHER_OLD_TARGET" ]; then
+            mkdir -p "$LAUNCHER_DIR" 2>/dev/null || :
+            cp -p "$LAUNCHER_OLD_TARGET" "$LAUNCHER_PATH" || _rb_failed=1
+        else
+            rm -f "$LAUNCHER_PATH" || _rb_failed=1
         fi
     fi
     if [ "$PLUGIN_NEW_INSTALLED" -eq 1 ] && [ -e "$PLUGIN_TARGET" ]; then
@@ -1957,6 +2219,7 @@ cleanup() {
     if [ -n "$TEMP_DIR" ] && [ -e "$TEMP_DIR" ]; then
         rm -rf "$TEMP_DIR" 2>/dev/null || true
     fi
+    prompt_close
     exit "$_cleanup_status"
 }
 
@@ -1999,6 +2262,13 @@ write_manifest() {
             printf '  "plugin_managed": false,\n'
         fi
         printf '  "plugin_paths": %s,\n' "$(json_array_from_file "$PLUGIN_PATHS_FILE")"
+        if [ "$LAUNCHER_MANAGED" -eq 1 ]; then
+            printf '  "launcher_managed": true,\n'
+            printf '  "launcher_path": "%s",\n' "$(json_escape "$LAUNCHER_PATH")"
+        else
+            printf '  "launcher_managed": false,\n'
+            printf '  "launcher_path": "",\n'
+        fi
         printf '  "managed_runtime_dlls": [],\n'
         printf '  "managed_files": %s,\n' "$(json_array_from_file "$MANAGED_FILES_FILE")"
         printf '  "preserved_files": %s\n' "$(json_array_from_file "$PRESERVED_FILES_FILE")"
@@ -2050,7 +2320,12 @@ finalize_success() {
     if ! command -v ffmpeg >/dev/null 2>&1; then
         log_warn "ffmpeg is not installed; it is optional but needed for merging high-resolution downloads"
     fi
-    log_install "Run 'tuitube' (or '$SHIM_PATH') to start."
+    if [ "$LAUNCHER_MANAGED" -eq 1 ]; then
+        log_install "Desktop launcher: $LAUNCHER_PATH"
+        log_install "Launch TuiTube from your application menu, or run 'tuitube' (or '$SHIM_PATH')."
+    else
+        log_install "Run 'tuitube' (or '$SHIM_PATH') to start."
+    fi
     log_install "Re-run the same command to update; use --uninstall to remove managed files."
 }
 
@@ -2078,6 +2353,15 @@ already_installed() {
     fi
     create_shim
     verify_shim
+    if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
+        create_launcher_entry
+        verify_launcher_entry
+    elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
+        preserve_failed_launcher_ownership
+    fi
+    if [ "$LAUNCHER_WRITTEN" -eq 1 ] && [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ] && [ "$OLD_LAUNCHER_PATH" != "$LAUNCHER_PATH" ]; then
+        log_warn "Previous desktop launcher left in place: $OLD_LAUNCHER_PATH"
+    fi
     if [ "$INSTALL_PLUGIN" -eq 1 ]; then
         [ -f "$INSTALL_DIR/tuitube.so" ] ||
             fail 4 "The installed app is missing tuitube.so" \
@@ -2119,6 +2403,7 @@ print_dry_run() {
     log_check "Platform: $OS_NAME $ARCH_NAME"
     log_check "Install directory: $INSTALL_DIR"
     log_check "PATH shim: $SHIM_PATH"
+    log_check "Desktop launcher: $LAUNCHER_PATH"
     log_check "yt-dlp config path: $YTDLP_TARGET"
     if [ "$INSTALL_PLUGIN" -eq 1 ]; then
         log_check "mpv plugin target: $PLUGIN_TARGET"
@@ -2153,6 +2438,7 @@ print_dry_run() {
 print_manual_cleanup_paths() {
     log_error "Managed app directory: $INSTALL_DIR"
     log_error "PATH shim: $SHIM_PATH"
+    log_error "Desktop launcher: $LAUNCHER_PATH"
     log_error "Installer yt-dlp path: $YTDLP_TARGET"
     log_error "mpv plugin path: $PLUGIN_TARGET"
     log_error "Remove only paths you recognize; user config/state and downloads must be preserved."
@@ -2215,6 +2501,10 @@ uninstall_main() {
             log_warn "Leaving yt-dlp outside managed paths: $_um_ytdlp"
         fi
     fi
+
+    _um_launcher_managed=$(manifest_get "$MANIFEST_FILE" launcher_managed bool || true)
+    _um_launcher=$(manifest_get "$MANIFEST_FILE" launcher_path string || true)
+    _um_launcher_install_dir=$(manifest_get "$MANIFEST_FILE" install_dir string || true)
 
     _um_plugin_managed=$(manifest_get "$MANIFEST_FILE" plugin_managed bool || true)
     if [ "$_um_plugin_managed" = true ]; then
@@ -2298,6 +2588,48 @@ uninstall_main() {
     elif [ -e "$SHIM_PATH" ]; then
         log_warn "Leaving non-symlink PATH entry: $SHIM_PATH"
     fi
+
+    if [ "$_um_launcher_managed" = true ]; then
+        if [ -z "$_um_launcher" ]; then
+            _um_launcher=$LAUNCHER_PATH
+        fi
+        _um_launcher=$(normalize_path "$_um_launcher" 2>/dev/null || true)
+        if [ -z "$_um_launcher" ]; then
+            log_warn "Manifest launcher path is invalid; leaving it in place"
+        elif [ "$_um_launcher" != "$LAUNCHER_PATH" ] && ! path_within "$_um_launcher" "$LAUNCHER_DIR"; then
+            log_warn "Leaving desktop launcher outside the managed directory: $_um_launcher"
+        elif [ ! -f "$_um_launcher" ]; then
+            log_check "Desktop launcher already absent: $_um_launcher"
+        elif [ -L "$_um_launcher" ]; then
+            log_warn "Leaving symlinked desktop launcher: $_um_launcher"
+        else
+            _um_install_dir=$(normalize_path "$_um_launcher_install_dir" 2>/dev/null || true)
+            _um_expected_exec=$(escape_desktop_exec "$_um_install_dir/tuitube")
+            _um_expected=$(cat <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TuiTube
+GenericName=YouTube Client
+Comment=Lightweight native Wayland YouTube client
+Exec="$_um_expected_exec"
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=youtube;video;
+StartupNotify=true
+X-TuiTube-Managed=true
+EOF
+)
+            _um_actual=$(cat "$_um_launcher" 2>/dev/null || true)
+            if [ "$_um_actual" = "$_um_expected" ]; then
+                rm -f "$_um_launcher" ||
+                    fail 9 "Could not remove the managed desktop launcher"                         "Remove it manually: $_um_launcher"
+                log_install "Removed managed desktop launcher: $_um_launcher"
+            else
+                log_warn "Leaving modified desktop launcher: $_um_launcher"
+            fi
+        fi
+    fi
     log_install "Uninstall complete. User config/state and downloads were preserved."
 }
 
@@ -2343,11 +2675,56 @@ main() {
         print_dry_run
         exit 0
     fi
+    detect_mpv_initial
+    PROMPT_SUPPORTED=0
+    if prompt_supported; then
+        if prompt_open; then
+            PROMPT_SUPPORTED=1
+        fi
+    fi
+    if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
+        print_welcome
+        if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ]; then
+            ask_choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' \
+                'No  (recommended)' 'Yes'
+            case $PROMPT_RESULT in
+                2) INSTALL_PLUGIN=1 ;;
+                cancel) cancel_install ;;
+            esac
+        fi
+        ask_choice 'Create a desktop app entry so TuiTube appears in your app menu?' \
+            'Yes  (recommended)' 'No'
+        case $PROMPT_RESULT in
+            2) LAUNCHER_ENABLED=0 ;;
+            cancel) cancel_install ;;
+        esac
+        _mi_entry=Yes
+        [ "$LAUNCHER_ENABLED" -eq 1 ] || _mi_entry=No
+        if [ "$MPV_PRESENT" -eq 1 ]; then
+            _mi_plugin=No
+            [ "$INSTALL_PLUGIN" -eq 1 ] && _mi_plugin=Yes
+            _mi_question="Proceed with installation? (plugin: $_mi_plugin, app entry: $_mi_entry)"
+        else
+            _mi_question="Proceed with installation? (app entry: $_mi_entry)"
+        fi
+        ask_choice "$_mi_question" 'Yes  (recommended)' 'No, cancel'
+        case $PROMPT_RESULT in
+            1) ;;
+            *) cancel_install ;;
+        esac
+        prompt_close
+    else
+        if [ "$ASSUME_YES" -eq 0 ] && [ "${TUITUBE_TEST_NONINTERACTIVE:-0}" != 1 ]; then
+            log_error 'Non-interactive input; using recommended defaults.'
+        fi
+    fi
+    if [ "$INSTALL_PLUGIN" -eq 1 ]; then
+        check_writable_target "$PLUGIN_DIR" "mpv plugin directory"
+    fi
     create_temp
     prepare_manifest_state
     resolve_release
     setup_release_urls
-    detect_mpv_initial
     if already_installed; then
         exit 0
     fi
@@ -2370,6 +2747,15 @@ main() {
     run_installed_smoke
     create_shim
     verify_shim
+    if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
+        create_launcher_entry
+        verify_launcher_entry
+    elif [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ]; then
+        preserve_failed_launcher_ownership
+    fi
+    if [ "$LAUNCHER_WRITTEN" -eq 1 ] && [ "$OLD_LAUNCHER_MANAGED" -eq 1 ] && [ -n "$OLD_LAUNCHER_PATH" ] && [ "$OLD_LAUNCHER_PATH" != "$LAUNCHER_PATH" ]; then
+        log_warn "Previous desktop launcher left in place: $OLD_LAUNCHER_PATH"
+    fi
     install_prepared_plugin
     generate_managed_files
     write_manifest

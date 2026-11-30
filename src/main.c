@@ -6,6 +6,7 @@
 #include "wayland.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -17,8 +18,209 @@ static void attach_parent_console(void) {
         (void)freopen("CONOUT$", "w", stderr);
     }
 }
+
+#define TT_INSTALLER_PS1_URL_W L"https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1"
+
+static wchar_t *win32_quote_arg(const wchar_t *arg) {
+    size_t len = wcslen(arg);
+    size_t extra = 2;
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'"') extra += 1;
+    }
+    wchar_t *out = malloc((len + extra + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    wchar_t *w = out;
+    *w++ = L'"';
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L'"') *w++ = L'\\';
+        *w++ = *p;
+    }
+    *w++ = L'"';
+    *w = L'\0';
+    return out;
+}
+
+static int run_installer_passthrough(bool uninstall) {
+    attach_parent_console();
+
+    char exe_dir[PATH_MAX];
+    bool have_exe_dir = tt_get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    wchar_t *wscript = NULL;
+    if (have_exe_dir) {
+        char *local = tt_path_join(exe_dir, "install.ps1");
+        if (local && tt_file_exists(local)) {
+            wscript = tt_utf8_to_wide(local);
+        }
+        free(local);
+    }
+
+    wchar_t *wps = NULL;
+    wchar_t system32[MAX_PATH];
+    UINT sn = GetSystemDirectoryW(system32, MAX_PATH);
+    if (sn > 0 && sn < MAX_PATH) {
+        size_t need = wcslen(system32) + wcslen(L"\\WindowsPowerShell\\v1.0\\powershell.exe") + 1;
+        wps = malloc(need * sizeof(wchar_t));
+        if (wps) {
+            wcscpy(wps, system32);
+            wcscat(wps, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+        }
+    }
+    if (!wps || GetFileAttributesW(wps) == INVALID_FILE_ATTRIBUTES) {
+        free(wps);
+        wps = NULL;
+        const wchar_t *fallback = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        wps = malloc((wcslen(fallback) + 1) * sizeof(wchar_t));
+        if (wps) wcscpy(wps, fallback);
+    }
+    if (!wps) {
+        free(wscript);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+
+    wchar_t *cmdline = NULL;
+    if (wscript) {
+        wchar_t *qscript = win32_quote_arg(wscript);
+        wchar_t *qps = win32_quote_arg(wps);
+        if (qscript && qps) {
+            const wchar_t *extra = uninstall ? L" -Uninstall" : L"";
+            size_t clen = wcslen(qps) + wcslen(L" -NoProfile -ExecutionPolicy Bypass -File ") +
+                          wcslen(qscript) + wcslen(extra) + 1;
+            cmdline = malloc(clen * sizeof(wchar_t));
+            if (cmdline) {
+                wcscpy(cmdline, qps);
+                wcscat(cmdline, L" -NoProfile -ExecutionPolicy Bypass -File ");
+                wcscat(cmdline, qscript);
+                wcscat(cmdline, extra);
+            }
+        }
+        free(qscript);
+        free(qps);
+    } else {
+        wchar_t *qps = win32_quote_arg(wps);
+        if (qps) {
+            const wchar_t *uninstall_expr = uninstall ? L"$true" : L"$false";
+            const wchar_t *boot =
+                L" -NoProfile -ExecutionPolicy Bypass -Command \""
+                L"$ErrorActionPreference='Stop';"
+                L"$tmp=Join-Path $env:TEMP ('tuitube-install-'+[Guid]::NewGuid().ToString('N')+'.ps1');"
+                L"try {"
+                L"Invoke-WebRequest -Uri '" TT_INSTALLER_PS1_URL_W L"' -UseBasicParsing -OutFile $tmp;"
+                L"if ("
+                ;
+            const wchar_t *boot_mid =
+                L") { & $tmp -Uninstall } else { & $tmp }"
+                L"} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }\"";
+            size_t clen = wcslen(qps) + wcslen(boot) + wcslen(uninstall_expr) + wcslen(boot_mid) + 1;
+            cmdline = malloc(clen * sizeof(wchar_t));
+            if (cmdline) {
+                wcscpy(cmdline, qps);
+                wcscat(cmdline, boot);
+                wcscat(cmdline, uninstall_expr);
+                wcscat(cmdline, boot_mid);
+            }
+        }
+        free(qps);
+    }
+    free(wscript);
+
+    if (!cmdline) {
+        free(wps);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    DWORD last_err = ok ? 0 : GetLastError();
+    free(cmdline);
+    free(wps);
+    if (!ok) {
+        fprintf(stderr, "Error: failed to launch PowerShell (error %lu)\n", (unsigned long)last_err);
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)exit_code;
+}
 #else
+#include <errno.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define TT_INSTALLER_SH_URL "https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh"
+
+static int run_installer_passthrough(bool uninstall) {
+    char exe_dir[PATH_MAX];
+    char *local = NULL;
+    if (tt_get_exe_dir(exe_dir, sizeof(exe_dir))) {
+        local = tt_path_join(exe_dir, "install.sh");
+        if (local && !tt_file_exists(local)) {
+            free(local);
+            local = NULL;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "Error: failed to start the installer: %s\n", strerror(errno));
+        free(local);
+        return 1;
+    }
+    if (pid == 0) {
+        if (local) {
+            const char *flag = uninstall ? "--uninstall" : NULL;
+            if (flag) {
+                execl("/bin/sh", "sh", local, flag, (char *)NULL);
+            } else {
+                execl("/bin/sh", "sh", local, (char *)NULL);
+            }
+        } else {
+            const char *script =
+                "set -e\n"
+                "tmp=\"${TMPDIR:-/tmp}/tuitube-install.$$.sh\"\n"
+                "trap 'rm -f \"$tmp\"' EXIT\n"
+                "curl -fsSL \"$TTURL\" -o \"$tmp\"\n"
+                "if [ \"$TTUNINSTALL\" = 1 ]; then\n"
+                "  sh \"$tmp\" --uninstall\n"
+                "else\n"
+                "  sh \"$tmp\"\n"
+                "fi\n";
+            setenv("TTURL", TT_INSTALLER_SH_URL, 1);
+            setenv("TTUNINSTALL", uninstall ? "1" : "0", 1);
+            execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+        }
+        _exit(127);
+    }
+    free(local);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "Error: failed to wait for the installer: %s\n", strerror(errno));
+            return 1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 127) {
+            fprintf(stderr, "Error: failed to launch the installer shell\n");
+            return 1;
+        }
+        return WEXITSTATUS(status);
+    }
+    fprintf(stderr, "Error: installer terminated abnormally\n");
+    return 1;
+}
 
 static volatile sig_atomic_t g_sig_stop = 0;
 
@@ -38,6 +240,8 @@ static void print_help(const char *prog) {
            "%s\n\n"
            "Options:\n"
            "  --config-dir <dir>   Override configuration directory\n"
+           "  --update             Re-run the platform installer to update TuiTube\n"
+           "  --uninstall          Re-run the platform installer to remove TuiTube\n"
            "  -h, --help           Show this help message and exit\n",
            prog, tagline);
 }
@@ -100,6 +304,10 @@ int main(int argc, char **argv) {
                 return 1;
             }
             cli_config_dir = argv[++i];
+        } else if (strcmp(argv[i], "--update") == 0) {
+            return run_installer_passthrough(false);
+        } else if (strcmp(argv[i], "--uninstall") == 0) {
+            return run_installer_passthrough(true);
         } else {
 #ifdef _WIN32
             attach_parent_console();

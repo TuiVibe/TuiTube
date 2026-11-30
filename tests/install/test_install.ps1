@@ -131,9 +131,40 @@ function Set-TestEnv([string]$CaseDir) {
     $env:TUITUBE_YTDLP_SUMS_URL = 'file://' + (Join-Path $CaseDir 'ytdlp/SHA2-256SUMS')
     $env:TUITUBE_TEST_SMOKE_COMMAND = $null
     $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = $null
+    $env:TUITUBE_TEST_NONINTERACTIVE = $null
+    $env:TUITUBE_TEST_FORCE_PROMPT = $null
+    $env:TUITUBE_TEST_PROMPT_INPUT = $null
 }
 
 function Invoke-Installer([string[]]$Arguments) {
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = '1'
+        return (Invoke-InstallerRaw $Arguments)
+    } finally {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+    }
+}
+
+function Invoke-InstallerPrompt([string[]]$Arguments, [string[]]$InputLines) {
+    $inputFile = Join-Path $script:Case 'prompt-input.txt'
+    [IO.File]::WriteAllText($inputFile, (($InputLines | ForEach-Object { [string]$_ }) -join "`n") + "`n")
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    $oldForcePrompt = $env:TUITUBE_TEST_FORCE_PROMPT
+    $oldPromptInput = $env:TUITUBE_TEST_PROMPT_INPUT
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $null
+        $env:TUITUBE_TEST_FORCE_PROMPT = '1'
+        $env:TUITUBE_TEST_PROMPT_INPUT = $inputFile
+        return (Invoke-InstallerRaw $Arguments)
+    } finally {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+        $env:TUITUBE_TEST_FORCE_PROMPT = $oldForcePrompt
+        $env:TUITUBE_TEST_PROMPT_INPUT = $oldPromptInput
+    }
+}
+
+function Invoke-InstallerRaw([string[]]$Arguments) {
     $hostExe = 'powershell.exe'
     if (-not (Get-Command $hostExe -ErrorAction SilentlyContinue)) {
         $hostExe = (Get-Process -Id $PID).Path
@@ -202,6 +233,15 @@ function Test-HappyPath {
     Assert-Exit 'happy path exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     Assert-True 'app exe installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
     Assert-True 'shim created' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd'))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'Start Menu shortcut created' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    $expectedTarget = Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($launcherLnk)
+    Assert-Equal 'Start Menu shortcut target' $expectedTarget $sc.TargetPath
+    Assert-Equal 'Start Menu shortcut workdir' (Join-Path $case 'root\AppData\Local\TuiTube') $sc.WorkingDirectory
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sc)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     Assert-True 'PATH entry added' ($pathRaw -like '*TuiTube\bin*')
     $manifest = Get-Manifest $case
@@ -210,6 +250,113 @@ function Test-HappyPath {
     Assert-Exit 'second install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     $after = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     Assert-Equal 'second install does not duplicate PATH' $before $after
+}
+
+function Add-FakeMpv([string]$CaseDir) {
+    $fakeBin = Join-Path $CaseDir 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'mpv.cmd'), "@exit /b 0`r`n")
+    $env:PATH = $fakeBin + ';' + $env:PATH
+}
+
+function Remove-FakeMpv([string]$CaseDir, [string]$OldPath) {
+    $env:PATH = $OldPath
+}
+
+function Test-PromptDefaultsEnter {
+    $case = Setup-Case 'prompt-defaults'
+    Assert-Exit 'prompt defaults install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'default prompt asks launcher question' ($out -like '*Create a Start Menu shortcut*')
+    Assert-True 'default prompt omits plugin when mpv absent' (-not $out.Contains('Install the mpv plugin too?'))
+    Assert-True 'default prompt proceeds with defaults' ($out.Contains('Proceed with installation? (app entry: Yes)'))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'default prompt creates Start Menu shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+}
+
+function Test-PromptPluginYesWhenMpvPresent {
+    $case = Setup-Case 'prompt-plugin-yes'
+    $oldPath = $env:PATH
+    try {
+        Add-FakeMpv $case
+        Assert-Exit 'plugin Yes prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','','') }
+    } finally {
+        Remove-FakeMpv $case $oldPath
+    }
+    Assert-True 'plugin Yes installs plugin dll' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'plugin Yes appears in proceed summary' ($out.Contains('Proceed with installation? (plugin: Yes, app entry: Yes)'))
+}
+
+function Test-PromptLauncherDeclinedFresh {
+    $case = Setup-Case 'prompt-launcher-no'
+    Assert-Exit 'launcher No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','') }
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'launcher No skips Start Menu shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
+    Assert-True 'app still installs when launcher declined' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+    $manifest = Get-Manifest $case
+    Assert-True 'fresh declined launcher manifest is unmanaged' ($manifest.launcher_managed -eq $false)
+}
+
+function Test-PromptCancelProceedNoChanges {
+    $case = Setup-Case 'prompt-cancel'
+    Assert-Exit 'cancel at proceed exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'cancel prints cancellation line' ($out -like '*Installation cancelled; nothing was changed.*')
+    Assert-True 'cancel makes no app install' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'cancel makes no Start Menu shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
+    Assert-True 'cancel creates no temp dir in test root' (-not (Test-Path -LiteralPath (Join-Path $case 'root\tmp')))
+}
+
+function Test-PromptYesSkipsPrompts {
+    $case = Setup-Case 'prompt-yes'
+    Assert-Exit '-Yes install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-Yes') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True '-Yes skips prompts' (-not $out.Contains('Choose [1-2'))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True '-Yes still creates launcher' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+}
+
+function Test-PromptInvalidThenValid {
+    $case = Setup-Case 'prompt-invalid'
+    Assert-Exit 'invalid then valid prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('bogus','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'invalid input reprints guidance' ($out -like '*Enter 1 or 2 (or q to cancel).*')
+    Assert-True 'invalid then valid installs app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+}
+
+function Test-PromptFallbackWithoutInput {
+    $case = Setup-Case 'prompt-fallback'
+    $missingInput = Join-Path $case 'missing-prompt-input.txt'
+    $oldForcePrompt = $env:TUITUBE_TEST_FORCE_PROMPT
+    $oldPromptInput = $env:TUITUBE_TEST_PROMPT_INPUT
+    $oldNonInteractive = $env:TUITUBE_TEST_NONINTERACTIVE
+    try {
+        $env:TUITUBE_TEST_NONINTERACTIVE = $null
+        $env:TUITUBE_TEST_FORCE_PROMPT = '1'
+        $env:TUITUBE_TEST_PROMPT_INPUT = $missingInput
+        Assert-Exit 'unreadable forced prompt falls back and exits zero' 0 { Invoke-InstallerRaw @('-Version','v0.1.0-test') }
+    } finally {
+        $env:TUITUBE_TEST_FORCE_PROMPT = $oldForcePrompt
+        $env:TUITUBE_TEST_PROMPT_INPUT = $oldPromptInput
+        $env:TUITUBE_TEST_NONINTERACTIVE = $oldNonInteractive
+    }
+    $err = [IO.File]::ReadAllText($script:LastErr)
+    $matches = [regex]::Matches($err, 'Non-interactive input; using recommended defaults\.')
+    Assert-Equal 'fallback line printed once' '1' ([string]$matches.Count)
+    Assert-True 'fallback install completes' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+}
+
+function Test-PromptReinstallDeclineLauncherPreserves {
+    $case = Setup-Case 'prompt-reinstall-launcher'
+    Assert-Exit 'seed install for launcher preservation' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'seed Start Menu shortcut exists' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    Assert-Exit 'reinstall with launcher declined exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','') }
+    Assert-True 'declined launcher leaves existing shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    $manifest = Get-Manifest $case
+    Assert-True 'declined launcher preserves managed ownership' ($manifest.launcher_managed -eq $true)
 }
 
 function Test-ChecksumMismatch {
@@ -258,6 +405,8 @@ function Test-UninstallPreservesData {
     Assert-Exit 'uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
     Assert-True 'app directory removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
     Assert-True 'shim removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'Start Menu shortcut removed on uninstall' (-not (Test-Path -LiteralPath $launcherLnk))
     Assert-Equal 'config preserved' '{"user":true}' ([IO.File]::ReadAllText((Join-Path $config 'tuitube.json')))
     Assert-Equal 'favorites preserved' 'fav' ([IO.File]::ReadAllText((Join-Path $config 'favlist.json')))
     Assert-Equal 'history preserved' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
@@ -388,13 +537,115 @@ function Test-CorruptManifestRefusesUninstall {
 
 function Test-ReinstallPreservesYtdlpOwnership {
     $case = Setup-Case 'reinstall-ytdlp'
-    Assert-Exit 'initial install for ownership test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
-    $manifestBefore = Get-Manifest $case
-    Assert-True 'initial manifest marks yt-dlp managed' ($manifestBefore.ytdlp_managed -eq $true)
-    Assert-Exit 'same-version reinstall exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
-    $manifestAfter = Get-Manifest $case
-    Assert-True 'same-version reinstall preserves yt-dlp ownership' ($manifestAfter.ytdlp_managed -eq $true)
-    Assert-True 'same-version reinstall preserves yt-dlp path' ([string]$manifestAfter.ytdlp_path -like '*yt-dlp.exe')
+    $oldPath = $env:PATH
+    $emptyBin = Join-Path $case 'emptybin'
+    New-Item -ItemType Directory -Path $emptyBin -Force | Out-Null
+    $env:PATH = Get-ScrubbedPath $case $emptyBin
+    try {
+        Assert-Exit 'initial install for ownership test' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        $manifestBefore = Get-Manifest $case
+        Assert-True 'initial manifest marks yt-dlp managed' ($manifestBefore.ytdlp_managed -eq $true)
+        Assert-Exit 'same-version reinstall exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        $manifestAfter = Get-Manifest $case
+        Assert-True 'same-version reinstall preserves yt-dlp ownership' ($manifestAfter.ytdlp_managed -eq $true)
+        Assert-True 'same-version reinstall preserves yt-dlp path' ([string]$manifestAfter.ytdlp_path -like '*yt-dlp.exe')
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Add-FakeYtdlp([string]$CaseDir) {
+    $fakeBin = Join-Path $CaseDir 'fakebin'
+    New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'yt-dlp.cmd'), "@exit /b 0`r`n")
+}
+
+function Get-ScrubbedPath([string]$CaseDir, [string]$PrefixDir) {
+    $systemRoot = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($systemRoot)) { $systemRoot = 'C:\Windows' }
+    $kept = @(
+        (Join-Path $systemRoot 'system32'),
+        $systemRoot,
+        (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0')
+    )
+    $parts = @()
+    if (-not [string]::IsNullOrEmpty($PrefixDir)) { $parts += $PrefixDir }
+    $parts += $kept
+    return ($parts -join ';')
+}
+
+function Test-PathYtdlpReusedNotDuplicated {
+    $case = Setup-Case 'path-ytdlp-reuse'
+    Add-FakeYtdlp $case
+    $oldPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case (Join-Path $case 'fakebin')
+    try {
+        Assert-Exit 'install with PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'app exe installed despite PATH yt-dlp reuse' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+    Assert-True 'no duplicate yt-dlp.exe in install dir' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe')))
+    Assert-True 'bundled mpv.exe still installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\mpv.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'manifest marks yt-dlp unmanaged for PATH reuse' ($manifest.ytdlp_managed -eq $false)
+    Assert-True 'manifest records PATH yt-dlp location' ([string]$manifest.ytdlp_path -like '*yt-dlp*')
+    Assert-True 'managed files exclude yt-dlp.exe' (-not (@($manifest.managed_files) -contains 'yt-dlp.exe'))
+}
+
+function Test-NoPathYtdlpKeepsManagedBehavior {
+    $case = Setup-Case 'no-path-ytdlp'
+    $oldPath = $env:PATH
+    $emptyBin = Join-Path $case 'emptybin'
+    New-Item -ItemType Directory -Path $emptyBin -Force | Out-Null
+    $env:PATH = Get-ScrubbedPath $case $emptyBin
+    try {
+        Assert-Exit 'install without PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'bundled yt-dlp.exe installed when no PATH copy' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'manifest marks yt-dlp managed without PATH copy' ($manifest.ytdlp_managed -eq $true)
+}
+
+function Test-ManagedUpgradeKeepsManagedWithPathYtdlp {
+    $case = Setup-Case 'managed-upgrade-ytdlp'
+    $seedBin = Join-Path $case 'seedbin'
+    New-Item -ItemType Directory -Path $seedBin -Force | Out-Null
+    $oldSeedPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case $seedBin
+    try {
+        Assert-Exit 'seed managed install' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldSeedPath
+    }
+    $manifestSeed = Get-Manifest $case
+    Assert-True 'seed manifest marks yt-dlp managed' ($manifestSeed.ytdlp_managed -eq $true)
+    Add-FakeYtdlp $case
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    $releases = @(
+        [ordered]@{
+            tag_name = 'v0.2.0-test'
+            published_at = '2026-01-03T00:00:00Z'
+            draft = $false
+            assets = @(
+                [ordered]@{ name = 'tuitube-windows-x64-bundled.zip' },
+                [ordered]@{ name = 'SHA256SUMS.txt' }
+            )
+        }
+    )
+    ConvertTo-Json -InputObject $releases -Depth 8 | Set-Content -LiteralPath (Join-Path $case 'releases.json') -Encoding UTF8
+    $oldPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $case (Join-Path $case 'fakebin')
+    try {
+        Assert-Exit 'upgrade with PATH yt-dlp exits zero' 0 { Invoke-Installer @('-Version','v0.2.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    Assert-True 'managed yt-dlp.exe still present after upgrade' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe'))
+    $manifest = Get-Manifest $case
+    Assert-True 'managed upgrade keeps yt-dlp managed despite PATH copy' ($manifest.ytdlp_managed -eq $true)
 }
 
 function Test-PostSwapSmokeRollback {
@@ -550,6 +801,14 @@ try {
     Test-Help
     Test-DryRunNoWrite
     Test-HappyPath
+    Test-PromptDefaultsEnter
+    Test-PromptPluginYesWhenMpvPresent
+    Test-PromptLauncherDeclinedFresh
+    Test-PromptCancelProceedNoChanges
+    Test-PromptYesSkipsPrompts
+    Test-PromptInvalidThenValid
+    Test-PromptFallbackWithoutInput
+    Test-PromptReinstallDeclineLauncherPreserves
     Test-ChecksumMismatch
     Test-MissingArchive
     Test-SmokeRollback
@@ -562,6 +821,9 @@ try {
     Test-UninstallUnmanagedPreserved
     Test-ManifestMissingRefusesUninstall
     Test-ReinstallPreservesYtdlpOwnership
+    Test-PathYtdlpReusedNotDuplicated
+    Test-NoPathYtdlpKeepsManagedBehavior
+    Test-ManagedUpgradeKeepsManagedWithPathYtdlp
     Test-PostSwapSmokeRollback
     Test-DryRunSlimWithoutMpv
     Test-UninstallPreservesUnrelatedPathEntry
