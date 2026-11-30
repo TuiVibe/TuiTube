@@ -501,6 +501,8 @@ function Resolve-InstallerPaths {
     if (-not [string]::IsNullOrEmpty($appDataRoot) -and (Test-PathEqual $script:InstallDir $appDataRoot)) {
         Usage-Error '-InstallDir cannot be the APPDATA directory'
     }
+    $script:LauncherDir = Join-Path $script:AppData 'Microsoft\Windows\Start Menu\Programs'
+    $script:LauncherPath = Join-Path $script:LauncherDir 'TuiTube.lnk'
     if (Test-PathWithin $script:InstallDir $script:LauncherDir) {
         Usage-Error '-InstallDir cannot contain the Start Menu directory'
     }
@@ -514,8 +516,6 @@ function Resolve-InstallerPaths {
 
     $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
     $script:YtdlpTarget = Join-Path $script:InstallDir 'yt-dlp.exe'
-    $script:LauncherDir = Join-Path $script:AppData 'Microsoft\Windows\Start Menu\Programs'
-    $script:LauncherPath = Join-Path $script:LauncherDir 'TuiTube.lnk'
 }
 
 function Assert-WindowsPlatform {
