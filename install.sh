@@ -8,7 +8,7 @@ set -f
 umask 022
 
 PROG=install.sh
-DEFAULT_FALLBACK_TAG=v0.1.1
+DEFAULT_FALLBACK_TAG=v0.1.2
 DEFAULT_RELEASES_API_URL='https://api.github.com/repos/TuiVibe/TuiTube/releases?per_page=20'
 DEFAULT_RELEASES_ATOM_URL='https://github.com/TuiVibe/TuiTube/releases.atom'
 DEFAULT_RELEASES_BASE_URL='https://github.com/TuiVibe/TuiTube/releases/download'
@@ -136,7 +136,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>       Install a specific release tag (for example v0.1.1)
+  --version <tag>       Install a specific release tag (for example v0.1.2)
   --install-dir <dir>   Override the application directory (absolute path)
   --bin-dir <dir>       Override the PATH shim directory (absolute path)
   --with-ytdlp          Compatibility no-op; yt-dlp is installed by default when absent

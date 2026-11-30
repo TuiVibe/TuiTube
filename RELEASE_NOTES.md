@@ -10,14 +10,15 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
 ```
 
-### What's New in v0.1.1
+### What's New in v0.1.2
 
-- **`tuitube --update` / `tuitube --uninstall`** — update or remove TuiTube straight from the app; no need to remember the install one-liner.
-- **Smarter Windows installs** — if you already have `yt-dlp` on your PATH, the installer reuses it instead of dropping a duplicate beside `tuitube.exe` (and never touches it on uninstall).
-- **Interactive installer prompts** — the installer now asks a few yes/no questions (mpv plugin, app-menu entry) with sane defaults before changing anything; `--yes` / `-Yes` still skips them for automation.
-- **App-menu entries** — TuiTube now appears in your Linux application launcher (rofi/GNOME/KDE search) and the Windows Start Menu automatically.
-- **Downloads that actually merge** — when `ffmpeg` is installed, high-quality `Ctrl+S` downloads are merged into a single file via `--ffmpeg-location`; without it you get one playable muxed file instead of orphaned `.f137`/`.f251` fragments.
-- **Garbled filenames fixed** — non-ASCII (e.g. Vietnamese) filenames in the download "Saved: …" status now render correctly on Windows.
+- **App icons everywhere** — Linux desktop entries and Windows Start Menu shortcuts now use the TuiTube logo instead of a generic icon.
+- **ffmpeg install prompt** — when ffmpeg is missing, the installer offers to install it (default Yes) so `Ctrl+S` downloads can merge high-resolution video and audio. `--install-ffmpeg --yes` / `-InstallFfmpeg -Yes` is the non-interactive opt-in.
+- **Accurate download fallback** — without ffmpeg, TuiTube now explicitly requests YouTube's best single-file muxed format and shows `(no ffmpeg; often 360p)` in the status bar instead of silently producing a lower-quality file.
+- **Ownership-aware `tuitube --update`** — update mode checks whether yt-dlp, mpv, and ffmpeg are TuiTube-managed, package-manager-managed, external, or missing. It prompts before updating a managed yt-dlp and never invokes a package manager or requires root.
+- **Reusable mpv window** — TuiTube can reuse its own mpv instance for the next video through JSON IPC, reducing window churn while leaving user-owned mpv/VLC instances untouched.
+
+Plus the v0.1.1 installer improvements: interactive prompts, desktop/Start Menu entries, `--update` / `--uninstall`, PATH yt-dlp reuse, and UTF-8 download-status fixes.
 
 Plus the v0.1.0 feature set: original (untranslated) video titles & descriptions, clickable description links, relative publish age in list rows, localized UI following your OS language, subscription feed, favorites, watch history, and background downloads.
 

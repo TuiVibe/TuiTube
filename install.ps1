@@ -28,7 +28,7 @@ try {
 }
 
 $script:Prog = 'install.ps1'
-$script:DefaultFallbackTag = 'v0.1.1'
+$script:DefaultFallbackTag = 'v0.1.2'
 $script:DefaultReleasesApiUrl = 'https://api.github.com/repos/TuiVibe/TuiTube/releases?per_page=20'
 $script:DefaultReleasesAtomUrl = 'https://github.com/TuiVibe/TuiTube/releases.atom'
 $script:DefaultReleasesBaseUrl = 'https://github.com/TuiVibe/TuiTube/releases/download'
@@ -117,7 +117,7 @@ Usage:
   install.ps1 [options]
 
 Options:
-  -Version <tag>       Install a specific release tag (for example v0.1.1)
+  -Version <tag>       Install a specific release tag (for example v0.1.2)
   -InstallDir <dir>    Override the application directory (absolute path)
   -BinDir <dir>        Override the PATH shim directory (absolute path)
   -WithYtdlp           Compatibility no-op; a usable yt-dlp on PATH is reused, otherwise the bundled copy is installed
