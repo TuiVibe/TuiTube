@@ -177,7 +177,7 @@ need network access on first use. The installer resolves the newest release by d
 `--version` pins one. A same-version re-run repairs the shim and preserves manifest
 ownership without creating a second backup.
 
-The hard-coded fallback tag (`v0.1.0-beta.11`) is used only when both the releases API and
+The hard-coded fallback tag (`v0.1.1`) is used only when both the releases API and
 Atom feed fail. Maintainers should update it at release time. Normal resolution does not
 depend on it.
 
