@@ -51,6 +51,11 @@ tuitube --update       # fetch and install the newest release
 tuitube --uninstall    # remove the app; your config and downloads are kept
 ```
 
+`--update` and `--uninstall` were added in v0.1.1 and `--version` in v0.1.3.
+On older installs where these options report `Unknown option`, update by
+re-running the original install command — it upgrades in place, backs up the
+previous install, and keeps your configuration.
+
 <details>
 <summary>Advanced: manual download, pinning, plugin install, offline inspection</summary>
 
