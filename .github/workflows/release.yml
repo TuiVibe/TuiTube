@@ -57,6 +57,13 @@ jobs:
           ./tuitube --help
           test "$(./tuitube --version)" = "TuiTube $TAG"
 
+      # The installer suite is the safety contract for everything users run after
+      # install: updates, rollback, PATH conflicts. ci.yml runs it in parallel with
+      # this workflow, so a tag could publish while those tests were still red.
+      # Running it here makes publish-release depend on it through needs:.
+      - name: Installer tests (POSIX, hermetic)
+        run: sh tests/install/test_install.sh
+
       - name: Package Linux tarball
         run: |
           TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
@@ -115,6 +122,12 @@ jobs:
           make test
           ./tuitube.exe --help
           test "$(./tuitube.exe --version)" = "TuiTube $TAG"
+
+      # Mirrors the POSIX half: gate the publish job on the hermetic installer
+      # suite instead of hoping parallel CI finishes red before assets upload.
+      - name: Installer tests (PowerShell, hermetic)
+        shell: powershell
+        run: ./tests/install/test_install.ps1
 
       - name: Package Windows slim & bundled zips
         env:
