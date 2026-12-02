@@ -9,27 +9,31 @@ this page explains behavior, safety boundaries, and verification.
 Linux/WSL x86_64:
 
 ```bash
-curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
-bash /tmp/tuitube-install.sh
+curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
 ```
 
 Windows 10/11 x86_64:
 
 ```powershell
-$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
-powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
-Both commands download the script completely before executing it, so a dropped network
-stream cannot run a partial installer. The scripts resolve the newest eligible release,
-verify the archive against `SHA256SUMS.txt`, stage beside the destination, smoke-test,
-and only then swap the app into place.
+Both scripts are safe to pipe. `install.sh` keeps every action inside a function with a
+single `main "$@"` call at the end, so a truncated download fails to parse instead of
+running half an install. `install.ps1` is even safer: `irm` buffers the entire script in
+memory before `iex` parses it — a dropped connection produces no output at all, so
+nothing executes. Prompts never come from the pipe: `install.sh` reads `/dev/tty`, and
+`install.ps1` reads `[Console]::In`, so interactive installs work normally. When piped,
+`install.ps1` does not terminate the host console (it sets `$LASTEXITCODE` instead of
+calling `exit`), since a bare `exit` inside `iex` would close the user's window. Both
+scripts resolve the newest eligible release, verify the archive against
+`SHA256SUMS.txt`, stage beside the destination, smoke-test, and only then swap the app
+into place.
 
 Prefer inspecting first:
 
 ```bash
-curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+curl -fsSL -o /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
 less /tmp/tuitube-install.sh
 bash /tmp/tuitube-install.sh
 ```
@@ -204,18 +208,19 @@ version nor the update/uninstall help markers fails with exit code 8 instead of 
 accepted.
 
 If a machine still runs an older binary after an interrupted upgrade, recover it with the
-download-then-run command below. `--force` replaces the stale app tree after backing it
-up, and `--yes` skips prompts; configuration and downloads are preserved.
+command below — `bash -s --` forwards flags through the pipe. `--force` replaces the
+stale app tree after backing it up, and `--yes` skips prompts; configuration and
+downloads are preserved.
 
 ```bash
-curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
-bash /tmp/tuitube-install.sh --force --yes 2>&1 | tee /tmp/tuitube-install.log
-echo "exit=${PIPESTATUS[0]}"
+curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash -s -- --force --yes 2>&1 | tee /tmp/tuitube-install.log
+echo "exit=${PIPESTATUS[1]}"
 hash -r
 tuitube --version
 ```
 
-Windows PowerShell recovery uses the same download-first pattern:
+Windows PowerShell recovery keeps the download-first form: piped `iex` cannot forward
+`-Force -Yes`, and recovery is exactly when you want the script on disk for retries:
 
 ```powershell
 $installer = Join-Path $env:TEMP 'tuitube-install.ps1'

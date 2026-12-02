@@ -3,15 +3,23 @@
 ### One-Line Install
 **Linux / WSL (`x86_64`):**
 ```bash
-curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
-bash /tmp/tuitube-install.sh
+curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
 ```
 **Windows 10/11 (`x86_64` PowerShell):**
 ```powershell
-$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
-powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
+
+### What's New in v0.1.4-beta.1 (pre-release)
+
+- **Shared Mix links open as playlists** — pasting a `watch?v=…&list=RD…` link (the kind YouTube's Share button produces for Mixes and radio stations) now opens the full Mix instead of just the single seed video.
+- **Mixes load 4× faster** — extraction is capped at 50 entries (~3 hours of continuous playback). YouTube Mixes are endless playlists, so uncapped extraction paged through dozens of API requests and regularly took 12+ seconds.
+- **Windows updates fixed on older PowerShell** — checksums no longer depend on the `Get-FileHash` cmdlet (PowerShell 4.0+); a .NET fallback keeps `--update` working on older setups, and the installer fails fast with a clear message on PowerShell older than 3.0 instead of dying mid-install.
+- **One-line installers, streamlined** — `curl … | bash` on Linux and `irm … | iex` on Windows now paste as single commands. Both installers are structurally safe to pipe: execution is deferred until the script is fully parsed, and interactive prompts read the terminal directly, not the pipe.
+
+If an upgrade was interrupted, run the current installer with `--force --yes`; your
+configuration and downloads are preserved. See `docs/INSTALLER.md` for the recovery
+commands.
 
 ### What's New in v0.1.3
 
@@ -19,19 +27,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 - **Installers verify the running build** — after staging and after the app swap, both installers require the binary to report the resolved release tag. Pre-`--version` builds remain compatible only when their help advertises `--update` and `--uninstall`.
 - **Same-version reinstall repairs stale files** — if the manifest says a release is installed but the binary reports a different version, the installer re-downloads and replaces the app tree instead of reporting success.
 - **`tuitube --version`** — support reports can now identify the running build directly. On Windows, `--version` / `--help` output lands in your pipe or file as expected instead of vanishing into a hidden console.
-- **Download-then-run install commands** — the README and release notes fetch the installer completely before executing it, avoiding partial-script execution on a dropped stream.
 
-If an upgrade was interrupted, run the current installer with `--force --yes`; your
-configuration and downloads are preserved. See `docs/INSTALLER.md` for the recovery
-commands.
-
-### What's New in v0.1.2
-
-- **App icons everywhere** — Linux desktop entries and Windows Start Menu shortcuts now use the TuiTube logo instead of a generic icon.
-- **ffmpeg install prompt** — when ffmpeg is missing, the installer offers to install it (default Yes) so `Ctrl+S` downloads can merge high-resolution video and audio. `--install-ffmpeg --yes` / `-InstallFfmpeg -Yes` is the non-interactive opt-in.
-- **Accurate download fallback** — without ffmpeg, TuiTube now explicitly requests YouTube's best single-file muxed format and shows `(no ffmpeg; often 360p)` in the status bar instead of silently producing a lower-quality file.
-- **Ownership-aware `tuitube --update`** — update mode checks whether yt-dlp, mpv, and ffmpeg are TuiTube-managed, package-manager-managed, external, or missing. It prompts before updating a managed yt-dlp and never invokes a package manager or requires root.
-- **Reusable mpv window** — TuiTube can reuse its own mpv instance for the next video through JSON IPC, reducing window churn while leaving user-owned mpv/VLC instances untouched.
+Plus the v0.1.2 improvements: app icons in desktop entries and the Start Menu, the ffmpeg install prompt, the accurate no-ffmpeg download fallback, ownership-aware `tuitube --update`, and the reusable mpv window.
 
 Plus the v0.1.1 installer improvements: interactive prompts, desktop/Start Menu entries, `--update` / `--uninstall`, PATH yt-dlp reuse, and UTF-8 download-status fixes.
 

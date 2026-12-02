@@ -288,14 +288,11 @@ jobs:
           ### One-Line Install
           **Linux / WSL (`x86_64`):**
           ```bash
-          curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
-          bash /tmp/tuitube-install.sh
+          curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
           ```
           **Windows 10/11 (`x86_64` PowerShell):**
           ```powershell
-          $installer = Join-Path $env:TEMP 'tuitube-install.ps1'
-          Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
-          powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+          irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
           ```
           Both installers verify `SHA256SUMS.txt`, support `--install-plugin` / `-InstallPlugin` and `--uninstall` / `-Uninstall`, and preserve user config/state with atomic rollback on failure (see `docs/INSTALLER.md`).
 
