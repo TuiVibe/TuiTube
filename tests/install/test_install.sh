@@ -343,39 +343,59 @@ test_happy_path_and_idempotency() {
 
 test_prompt_defaults_enter() {
     setup_case prompt-defaults
+    # Answers: operation menu, plugin, launcher, proceed — all Enter (defaults).
     write_prompt_input '
+
+
 
 '
     check_ok "prompt defaults install exits zero" run_installer_prompt --version v0.1.0-test
-    grep -q 'Install the mpv plugin too?' "$CASE/out" || { not_ok "default prompt asks plugin question"; return 1; }
+    grep -q 'Choose your operation:' "$CASE/out" || { not_ok "default prompt asks operation menu"; return 1; }
+    ok "default prompt asks operation menu"
+    grep -q 'do you want to also install the tuitube mpv-plugin?' "$CASE/out" || { not_ok "default prompt asks plugin question"; return 1; }
     ok "default prompt asks plugin question"
     grep -q 'Create a desktop app entry' "$CASE/out" || { not_ok "default prompt asks launcher question"; return 1; }
     ok "default prompt asks launcher question"
-    grep -q 'Proceed with installation? (plugin: No, app entry: Yes)' "$CASE/out" || { not_ok "default prompt proceeds with defaults"; return 1; }
-    ok "default prompt proceeds with defaults"
-    check "default prompt does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+    grep -q 'Installation summary:' "$CASE/out" || { not_ok "default prompt prints installation summary"; return 1; }
+    ok "default prompt prints installation summary"
+    grep -q 'Operation       Install' "$CASE/out" || { not_ok "summary shows operation row"; return 1; }
+    ok "summary shows operation row"
+    grep -q 'mpv plugin      Install' "$CASE/out" || { not_ok "summary defaults plugin to Install"; return 1; }
+    ok "summary defaults plugin to Install"
+    grep -q 'Desktop entry   Yes' "$CASE/out" || { not_ok "summary shows desktop entry row"; return 1; }
+    ok "summary shows desktop entry row"
+    grep -q 'Proceed with installation?' "$CASE/out" || { not_ok "default prompt asks proceed question"; return 1; }
+    ok "default prompt asks proceed question"
+    check "default prompt installs plugin" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
     check "default prompt creates launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
 }
 
-test_prompt_plugin_yes() {
-    setup_case prompt-plugin-yes
-    write_prompt_input '2
+test_prompt_plugin_declined() {
+    setup_case prompt-plugin-no
+    # Answers: menu=Enter, plugin=2 (Skip), launcher=Enter, proceed=Enter.
+    write_prompt_input '
+2
+
 
 '
-    check_ok "plugin Yes prompt install exits zero" run_installer_prompt --version v0.1.0-test
-    check "plugin Yes installs plugin" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
-    grep -q 'Proceed with installation? (plugin: Yes, app entry: Yes)' "$CASE/out" || { not_ok "plugin Yes appears in proceed summary"; return 1; }
-    ok "plugin Yes appears in proceed summary"
+    check_ok "plugin Skip prompt install exits zero" run_installer_prompt --version v0.1.0-test
+    check "plugin Skip does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+    grep -q 'mpv plugin      Skip' "$CASE/out" || { not_ok "plugin Skip appears in summary"; return 1; }
+    ok "plugin Skip appears in summary"
 }
 
 test_prompt_launcher_declined_fresh() {
     setup_case prompt-launcher-no
+    # Answers: menu=Enter, plugin=Enter, launcher=2 (No), proceed=Enter.
     write_prompt_input '
+
 2
 '
     check_ok "launcher No prompt install exits zero" run_installer_prompt --version v0.1.0-test
     check "launcher No skips launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
     check "app still installs when launcher declined" test -x "$CASE/root/data/tuitube/tuitube"
+    grep -q 'Desktop entry   No' "$CASE/out" || { not_ok "declined launcher appears in summary"; return 1; }
+    ok "declined launcher appears in summary"
     if grep -q '"launcher_managed": false' "$CASE/root/data/tuitube/.tuitube-install.json"; then
         ok "fresh declined launcher manifest is unmanaged"
     else
@@ -385,7 +405,9 @@ test_prompt_launcher_declined_fresh() {
 
 test_prompt_cancel_proceed_no_changes() {
     setup_case prompt-cancel
+    # Answers: menu=Enter, plugin=Enter, launcher=Enter, proceed=2 (cancel).
     write_prompt_input '
+
 
 2
 '
@@ -400,22 +422,24 @@ test_prompt_cancel_proceed_no_changes() {
 
 test_prompt_invalid_then_valid() {
     setup_case prompt-invalid
+    # Answers: menu=bogus then Enter (default), plugin=Enter, launcher=Enter, proceed=Enter.
     write_prompt_input 'bogus
+
 
 
 '
     check_ok "invalid then valid prompt install exits zero" run_installer_prompt --version v0.1.0-test
-    grep -q 'Enter 1 or 2 (or q to cancel)\.' "$CASE/out" || { not_ok "invalid input reprints guidance"; return 1; }
+    grep -q 'Enter a number from 1 to 3 (or q to cancel)\.' "$CASE/out" || { not_ok "invalid input reprints guidance"; return 1; }
     ok "invalid input reprints guidance"
     check "invalid then valid still installs app" test -x "$CASE/root/data/tuitube/tuitube"
     check "invalid then valid launcher uses default" test -f "$CASE/root/data/applications/tuitube.desktop"
-    check "invalid then valid does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
+    check "invalid then valid installs plugin by default" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
 }
 
 test_prompt_yes_skips_prompts() {
     setup_case prompt-yes
     check_ok "--yes install exits zero" run_installer --version v0.1.0-test --yes
-    if grep -q 'Choose \[1-2' "$CASE/out"; then
+    if grep -q 'Choose \[1-' "$CASE/out"; then
         not_ok "--yes skips prompts"
     else
         ok "--yes skips prompts"
@@ -430,7 +454,7 @@ test_prompt_dry_run_and_uninstall_no_prompts() {
 
 '
     check_ok "forced-prompt dry run exits zero" run_installer_prompt --version v0.1.0-test --dry-run
-    if grep -q 'Choose \[1-2' "$CASE/out"; then
+    if grep -q 'Choose \[1-' "$CASE/out"; then
         not_ok "dry run skips prompts"
     else
         ok "dry run skips prompts"
@@ -440,7 +464,7 @@ test_prompt_dry_run_and_uninstall_no_prompts() {
 
 '
     check_ok "forced-prompt uninstall exits zero" run_installer_prompt --uninstall
-    if grep -q 'Choose \[1-2' "$CASE/out"; then
+    if grep -q 'Choose \[1-' "$CASE/out"; then
         not_ok "uninstall skips prompts"
     else
         ok "uninstall skips prompts"
@@ -453,7 +477,7 @@ test_prompt_missing_mpv_no_prompt() {
 
 '
     check_fails "missing mpv with prompt seam exits 4" 4 run_installer_no_mpv_prompt --version v0.1.0-test
-    if grep -q 'Install the mpv plugin too?' "$CASE/out"; then
+    if grep -q 'mpv-plugin' "$CASE/out"; then
         not_ok "missing mpv does not ask plugin question"
     else
         ok "missing mpv does not ask plugin question"
@@ -486,19 +510,28 @@ test_no_seam_redirected_no_prompt() {
     ok "redirected no-seam prints fallback"
 }
 
-test_prompt_reinstall_decline_launcher_preserves() {
+test_prompt_reinstall_skips_launcher_question() {
     setup_case prompt-reinstall-launcher
     check_ok "seed install for launcher preservation" run_installer --version v0.1.0-test
     launcher_before=$(cat "$CASE/root/data/applications/tuitube.desktop")
+    # Reinstall with a managed launcher present: the shortcut question must not be
+    # asked at all, and the existing entry stays untouched.
+    # Answers: menu=Enter, plugin=Enter, proceed=Enter (no launcher question consumes input).
     write_prompt_input '
-2
+
+
 '
-    check_ok "reinstall with launcher declined exits zero" run_installer_prompt --version v0.1.0-test
-    check_eq "declined launcher leaves existing launcher unchanged" "$launcher_before" "$(cat "$CASE/root/data/applications/tuitube.desktop")"
-    if grep -q '"launcher_managed": true' "$CASE/root/data/tuitube/.tuitube-install.json"; then
-        ok "declined launcher preserves managed ownership"
+    check_ok "reinstall prompt exits zero" run_installer_prompt --version v0.1.0-test
+    if grep -q 'Create a desktop app entry' "$CASE/out"; then
+        not_ok "reinstall skips launcher question when managed entry exists"
     else
-        not_ok "declined launcher preserves managed ownership"
+        ok "reinstall skips launcher question when managed entry exists"
+    fi
+    check_eq "reinstall leaves existing launcher unchanged" "$launcher_before" "$(cat "$CASE/root/data/applications/tuitube.desktop")"
+    if grep -q '"launcher_managed": true' "$CASE/root/data/tuitube/.tuitube-install.json"; then
+        ok "reinstall preserves managed ownership"
+    else
+        not_ok "reinstall preserves managed ownership"
     fi
 }
 
@@ -680,6 +713,95 @@ exit 0'
     check_ok "update with external yt-dlp exits zero" run_installer --update --version v0.1.0-test
     grep -q 'external copy left unchanged' "$CASE/out" || { not_ok "update reports external yt-dlp"; return 1; }
     ok "update reports external yt-dlp"
+}
+
+test_update_prompt_flow() {
+    setup_case update-prompt
+    check_ok "seed install for update prompt" run_installer --version v0.1.0-test
+    make_release v0.2.0-test "$CASE/release"
+    # Interactive update: only yt-dlp + proceed questions, no upsell prompts.
+    # Answers: yt-dlp=Enter (Yes), proceed=Enter.
+    write_prompt_input '
+
+'
+    check_ok "interactive update exits zero" run_installer_prompt --update --version v0.2.0-test
+    if grep -q 'Choose your operation:' "$CASE/out"; then
+        not_ok "update flag skips operation menu"
+    else
+        ok "update flag skips operation menu"
+    fi
+    if grep -q 'install ffmpeg\|install the tuitube mpv-plugin\|desktop app entry' "$CASE/out"; then
+        not_ok "update never suggests installing additional packages"
+    else
+        ok "update never suggests installing additional packages"
+    fi
+    _up_questions=$(grep -c 'Choose \[1-' "$CASE/out" || true)
+    check_eq "update asks exactly two questions" 2 "$_up_questions"
+    grep -q 'Update TuiTube-managed yt-dlp?' "$CASE/out" || { not_ok "update asks yt-dlp question"; return 1; }
+    ok "update asks yt-dlp question"
+    grep -q 'Update summary:' "$CASE/out" || { not_ok "update prints update summary"; return 1; }
+    ok "update prints update summary"
+    grep -q 'Operation       Update' "$CASE/out" || { not_ok "update summary shows operation row"; return 1; }
+    ok "update summary shows operation row"
+    grep -q 'Proceed with update?' "$CASE/out" || { not_ok "update asks proceed-with-update question"; return 1; }
+    ok "update asks proceed-with-update question"
+    if grep -q 'Proceed with installation?' "$CASE/out"; then
+        not_ok "update does not reuse installation wording"
+    else
+        ok "update does not reuse installation wording"
+    fi
+    check "update applied new version" grep -q '0.2.0-test' "$CASE/root/data/tuitube/.tuitube-install.json"
+}
+
+test_update_prompt_ytdlp_decline() {
+    setup_case update-prompt-no
+    check_ok "seed install for yt-dlp decline" run_installer --version v0.1.0-test
+    make_release v0.2.0-test "$CASE/release"
+    # Answers: yt-dlp=2 (No), proceed=Enter.
+    write_prompt_input '2
+'
+    check_ok "update decline yt-dlp exits zero" run_installer_prompt --update --version v0.2.0-test
+    grep -q 'yt-dlp          Skip' "$CASE/out" || { not_ok "declined yt-dlp shows Skip in summary"; return 1; }
+    ok "declined yt-dlp shows Skip in summary"
+}
+
+test_update_menu_operation() {
+    setup_case update-menu
+    check_ok "seed install for menu update" run_installer --version v0.1.0-test
+    make_release v0.2.0-test "$CASE/release"
+    # Interactive run with no mode flag: pick Update from the operation menu.
+    # Answers: menu=2 (Update), yt-dlp=Enter (Yes), proceed=Enter.
+    write_prompt_input '2
+
+
+'
+    check_ok "menu-driven update exits zero" run_installer_prompt --version v0.2.0-test
+    grep -q 'Update summary:' "$CASE/out" || { not_ok "menu update shows update summary"; return 1; }
+    ok "menu update shows update summary"
+    if grep -q 'install ffmpeg\|install the tuitube mpv-plugin' "$CASE/out"; then
+        not_ok "menu update never upsells packages"
+    else
+        ok "menu update never upsells packages"
+    fi
+}
+
+test_menu_uninstall_operation() {
+    setup_case menu-uninstall
+    check_ok "seed install for menu uninstall" run_installer --version v0.1.0-test
+    # Interactive run with no mode flag: pick Uninstall from the operation menu.
+    # Only one question (the menu) is consumed; uninstall never re-prompts.
+    write_prompt_input '3'
+    check_ok "menu-driven uninstall exits zero" run_installer_prompt --version v0.1.0-test
+    check "menu uninstall removes app directory" test ! -e "$CASE/root/data/tuitube"
+    check "menu uninstall removes PATH shim" test ! -L "$CASE/root/bin/tuitube"
+    check "menu uninstall removes managed desktop launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
+    _mu_questions=$(grep -c 'Choose \[1-' "$CASE/out" || true)
+    check_eq "menu uninstall asks exactly one question" 1 "$_mu_questions"
+    if grep -q 'Proceed with installation?\|Proceed with update?' "$CASE/out"; then
+        not_ok "menu uninstall never shows proceed confirmation"
+    else
+        ok "menu uninstall never shows proceed confirmation"
+    fi
 }
 
 test_update_never_invokes_package_manager() {
@@ -970,13 +1092,17 @@ test_ffmpeg_prompt_default_yes() {
 exec "$@"'
     write_executable "$CASE/fakebin/pacman" "#!/bin/sh
 printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
+    # Answers: menu=Enter, plugin=Enter, ffmpeg=Enter (Install), launcher=Enter, proceed=Enter.
     write_prompt_input '
+
+
 
 
 '
     check_ok "ffmpeg default prompt install exits zero" run_installer_prompt --version v0.1.0-test
-    check "ffmpeg prompt shown" grep -q 'Install ffmpeg for higher-quality' "$CASE/out"
+    check "ffmpeg prompt shown" grep -q 'install ffmpeg for high-quality video download?' "$CASE/out"
     check "ffmpeg install invoked" test -s "$CASE/pacman.log"
+    check "ffmpeg row in summary" grep -q 'ffmpeg          Install' "$CASE/out"
 }
 
 test_ffmpeg_prompt_no_and_yes_flag() {
@@ -986,12 +1112,16 @@ test_ffmpeg_prompt_no_and_yes_flag() {
 exec "$@"'
     write_executable "$CASE/fakebin/pacman" "#!/bin/sh
 printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
-    write_prompt_input '2
+    # Answers: menu=Enter, plugin=Enter, ffmpeg=2 (No), launcher=Enter, proceed=Enter.
+    write_prompt_input '
+
+2
 
 
 '
     check_ok "ffmpeg No prompt install exits zero" run_installer_prompt --version v0.1.0-test
     check "ffmpeg No skips package manager" test ! -s "$CASE/pacman.log"
+    check "ffmpeg Skip row in summary" grep -q 'ffmpeg          Skip' "$CASE/out"
     check_fails "install-ffmpeg without yes exits 2" 2 run_installer --install-ffmpeg
 }
 
@@ -1007,7 +1137,7 @@ test_color_modes
 test_dry_run_no_write
 test_happy_path_and_idempotency
 test_prompt_defaults_enter
-test_prompt_plugin_yes
+test_prompt_plugin_declined
 test_prompt_launcher_declined_fresh
 test_prompt_cancel_proceed_no_changes
 test_prompt_invalid_then_valid
@@ -1016,7 +1146,7 @@ test_prompt_dry_run_and_uninstall_no_prompts
 test_prompt_missing_mpv_no_prompt
 test_prompt_fallback_line_once
 test_no_seam_redirected_no_prompt
-test_prompt_reinstall_decline_launcher_preserves
+test_prompt_reinstall_skips_launcher_question
 test_upgrade_preserves_user_files
 test_checksum_mismatch
 test_missing_archive
@@ -1032,6 +1162,10 @@ test_staged_version_mismatch_rejected
 test_legacy_binary_accepted
 test_incompatible_binary_rejected
 test_update_skips_external_ytdlp
+test_update_prompt_flow
+test_update_prompt_ytdlp_decline
+test_update_menu_operation
+test_menu_uninstall_operation
 test_update_never_invokes_package_manager
 test_update_rejects_install_flags
 test_uninstall_preserves_unrelated_shim

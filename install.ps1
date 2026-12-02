@@ -105,6 +105,11 @@ $script:IconAvailable = $false
 $script:PromptTestReader = $null
 $script:MpvInstalledByInstaller = $false
 $script:FfmpegInstalledByInstaller = $false
+$script:YtdlpUpdateConsent = $false
+$script:YtdlpUpdateAvailable = $false
+$script:YtdlpUpdateCurrent = ''
+$script:YtdlpUpdateLatest = ''
+$script:ManifestStateReady = $false
 $script:ExitCode = 0
 $script:ColorOut = $false
 $script:ColorErr = $false
@@ -299,22 +304,39 @@ function Show-PromptLine([string]$Message) {
     [void][Console]::Out.WriteLine($Message)
 }
 
-function Show-Choice([string]$Question, [string]$Option1, [string]$Option2) {
+# Show-Menu <question> <option1> [option2 ...]
+# Renders N numbered options; Enter or empty input selects option 1 everywhere.
+# q/EOF cancels (returns $null). Returns the 1-based option number.
+function Show-Menu([string]$Question, [string[]]$Options) {
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         Show-PromptLine ''
         Show-PromptLine $Question
-        Show-PromptLine "  1) $Option1"
-        Show-PromptLine "  2) $Option2"
-        Show-PromptLine 'Choose [1-2, Enter=1]:'
+        for ($i = 0; $i -lt $Options.Count; $i++) {
+            Show-PromptLine ("  {0}) {1}" -f ($i + 1), $Options[$i])
+        }
+        Show-PromptLine ("Choose [1-{0}, Enter=1]:" -f $Options.Count)
         $line = Read-PromptLine
         if ($null -eq $line) { return $null }
         $line = ([string]$line).Trim()
-        if ($line -eq '' -or $line -eq '1') { return 1 }
-        if ($line -eq '2') { return 2 }
+        if ($line -eq '') { return 1 }
         if ($line -match '^(?i:q|quit|cancel)$') { return $null }
-        Show-PromptLine 'Enter 1 or 2 (or q to cancel).'
+        if ($line -match '^[0-9]+$') {
+            $n = [int]$line
+            if ($n -ge 1 -and $n -le $Options.Count) { return $n }
+        }
+        Show-PromptLine ("Enter a number from 1 to {0} (or q to cancel)." -f $Options.Count)
     }
     return $null
+}
+
+function Show-Choice([string]$Question, [string]$Option1, [string]$Option2) {
+    return Show-Menu $Question @($Option1, $Option2)
+}
+
+# Write-SummaryRow <label> <value> — aligned two-column row for the proceed summary.
+# The column is 20 wide because the longest Windows label is 'Start Menu shortcut' (19 chars).
+function Write-SummaryRow([string]$Label, [string]$Value) {
+    Show-PromptLine ("  {0,-20}{1}" -f $Label, $Value)
 }
 
 function Show-Welcome {
@@ -971,6 +993,7 @@ function Get-YtdlpUrls {
 }
 
 function New-TempDir {
+    if (-not [string]::IsNullOrEmpty($script:TempDir)) { return }
     if ([string]::IsNullOrEmpty($script:TempRoot)) {
         $script:TempRoot = [IO.Path]::GetTempPath()
     }
@@ -1038,6 +1061,8 @@ function Get-ManifestArray([object]$Manifest, [string]$Name) {
 }
 
 function Prepare-ManifestState {
+    if ($script:ManifestStateReady) { return }
+    $script:ManifestStateReady = $true
     $script:ManifestPath = Join-Path $script:InstallDir '.tuitube-install.json'
     $script:OldManifest = $null
     $script:OldManifestOk = $false
@@ -1211,6 +1236,32 @@ function Get-DependencyClass([string]$Path, [bool]$Managed) {
     return 'external'
 }
 
+# Probe-YtdlpUpdate — read-only check run before the interactive prompt batch so the
+# yt-dlp question can be asked (and answered) up front, before any mutation. When a
+# TuiTube-managed yt-dlp update is available, sets YtdlpUpdateAvailable plus the
+# current/latest version strings used in the question and the summary.
+function Probe-YtdlpUpdate {
+    $script:YtdlpUpdateAvailable = $false
+    $script:YtdlpUpdateCurrent = ''
+    $script:YtdlpUpdateLatest = ''
+    if (-not $script:OldManifestOk -or $null -eq $script:OldManifest) { return }
+    $path = [string]$script:OldManifest.ytdlp_path
+    $managed = ($script:OldManifest.ytdlp_managed -eq $true) -and
+               -not [string]::IsNullOrEmpty($path) -and
+               (Test-PathEqual $path $script:YtdlpTarget)
+    if ((Get-DependencyClass $path $managed) -ne 'tuitube-managed') { return }
+    $current = ''
+    try { $current = (& $path --version 2>$null | Select-Object -First 1) } catch { $current = '' }
+    $urls = Get-YtdlpUrls
+    $latest = $env:TUITUBE_YTDLP_VERSION
+    if ([string]::IsNullOrEmpty($latest)) { $latest = Split-Path -Leaf $urls.Base }
+    if ($latest -eq 'download') { $latest = 'unknown' }
+    if (-not [string]::IsNullOrEmpty($current) -and $current -eq $latest) { return }
+    $script:YtdlpUpdateAvailable = $true
+    $script:YtdlpUpdateCurrent = $(if ([string]::IsNullOrEmpty($current)) { 'unknown' } else { $current })
+    $script:YtdlpUpdateLatest = $latest
+}
+
 function Update-ManagedYtdlp {
     if (-not $script:OldManifestOk -or $null -eq $script:OldManifest) { return }
     $path = [string]$script:OldManifest.ytdlp_path
@@ -1230,13 +1281,14 @@ function Update-ManagedYtdlp {
                 Write-Check "yt-dlp is already current ($current)"
                 return
             }
-            if (-not (Test-PromptSupported)) {
-                Write-Check 'yt-dlp update skipped in non-interactive mode'
-                return
-            }
-            $choice = Show-Choice "Update TuiTube-managed yt-dlp? ($current -> $latest)" 'Yes  (recommended)' 'No'
-            if ($choice -ne 1) {
-                Write-Check 'yt-dlp update declined'
+            # Consent is collected up front in the interactive prompt batch;
+            # this function never prompts itself.
+            if (-not $script:YtdlpUpdateConsent) {
+                if (Test-PromptSupported) {
+                    Write-Check 'yt-dlp update declined'
+                } else {
+                    Write-Check 'yt-dlp update skipped in non-interactive mode'
+                }
                 return
             }
             $download = Join-Path $script:TempDir 'yt-dlp.exe'
@@ -2154,6 +2206,16 @@ function Cleanup {
     if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
         try { Remove-Item -LiteralPath $script:TempDir -Recurse -Force } catch { }
     }
+    # Remove the now-empty test tmp parent so cancelled/failed runs leave nothing
+    # behind. (-Force without -Recurse only removes empty directories; a non-empty
+    # tmp parent errors and is left untouched.)
+    if ($script:TestRoot) {
+        $tmpParent = Join-Path $script:TestRoot 'tmp'
+        if ((Test-Path -LiteralPath $tmpParent -PathType Container) -and
+            -not @(Get-ChildItem -LiteralPath $tmpParent -Force -ErrorAction SilentlyContinue)) {
+            try { Remove-Item -LiteralPath $tmpParent -Force } catch { }
+        }
+    }
     Close-PromptReader
     $script:ExitCode = $status
 }
@@ -2701,56 +2763,130 @@ function Invoke-Main {
         Test-DestinationPreflight
         if (Test-PromptSupported) {
             Show-Welcome
-            if (-not $script:Update -and -not (Test-CommandAvailable 'ffmpeg') -and -not $script:InstallFfmpeg -and
-                ((Test-CommandAvailable 'winget') -or (Test-CommandAvailable 'scoop'))) {
-                $ffmpegChoice = Show-Choice 'Install ffmpeg for higher-quality merged downloads? (recommended; runs your system package manager)' 'Yes  (recommended)' 'No'
-                if ($null -eq $ffmpegChoice) {
+            # Manifest state is needed early: the launcher question is skipped when a
+            # managed shortcut already exists, and the yt-dlp question needs ownership info.
+            New-TempDir
+            Prepare-ManifestState
+            if ($script:Update) {
+                Probe-YtdlpUpdate
+            }
+
+            # Question 1: operation menu — only when no mode flag was passed on the CLI.
+            # (install/update/uninstall selection here behaves exactly like the flags.)
+            if (-not $script:Update) {
+                $opChoice = Show-Menu 'Choose your operation:' @('Install/Reinstall (recommended)', 'Update', 'Uninstall')
+                if ($null -eq $opChoice) {
                     Write-Log 'Installation cancelled; nothing was changed.'
                     return
                 }
-                if ($ffmpegChoice -eq 1) { $script:InstallFfmpeg = $true }
-            }
-            $mpvAvailableBeforeInstall = Test-CommandAvailable 'mpv'
-            if ($mpvAvailableBeforeInstall -and -not $script:InstallPlugin) {
-                $pluginChoice = Show-Choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' 'No  (recommended)' 'Yes'
-                if ($null -eq $pluginChoice) {
-                    Write-Log 'Installation cancelled; nothing was changed.'
+                if ($opChoice -eq 2) {
+                    $script:Update = $true
+                    Probe-YtdlpUpdate
+                } elseif ($opChoice -eq 3) {
+                    Invoke-Uninstall
                     return
                 }
-                if ($pluginChoice -eq 2) { $script:InstallPlugin = $true }
             }
-            $launcherChoice = Show-Choice 'Create a Start Menu shortcut so TuiTube appears in search?' 'Yes  (recommended)' 'No'
-            if ($null -eq $launcherChoice) {
-                Write-Log 'Installation cancelled; nothing was changed.'
-                return
-            }
-            if ($launcherChoice -eq 2) { $script:LauncherEnabled = $false }
-            $entrySummary = if ($script:LauncherEnabled) { 'Yes' } else { 'No' }
-            $ffmpegSummary = $null
-            if (-not (Test-CommandAvailable 'ffmpeg')) {
-                $ffmpegSummary = if ($script:InstallFfmpeg) { 'Yes' } else { 'No' }
-            }
-            if ($mpvAvailableBeforeInstall) {
-                $pluginSummary = if ($script:InstallPlugin) { 'Yes' } else { 'No' }
-                if ($null -ne $ffmpegSummary) {
-                    $proceedQuestion = "Proceed with installation? (ffmpeg: $ffmpegSummary, plugin: $pluginSummary, app entry: $entrySummary)"
-                } else {
-                    $proceedQuestion = "Proceed with installation? (plugin: $pluginSummary, app entry: $entrySummary)"
+
+            # HARD RULE: update mode never suggests installing additional packages.
+            # The plugin, ffmpeg and shortcut questions are install-mode only; update
+            # mode only refreshes TuiTube and (optionally) the managed yt-dlp.
+            if (-not $script:Update) {
+                # Question 2: mpv plugin — default flipped to Install; skipped when the
+                # manifest already records an installer-managed plugin (nothing to decide).
+                # The bundled archive supplies mpv, so the question is also reachable
+                # when mpv is not yet on PATH but will ship with TuiTube.
+                $mpvUsable = (Test-CommandAvailable 'mpv') -or $script:ArchiveIsBundled
+                $oldPluginManaged = $script:OldManifestOk -and $null -ne $script:OldManifest -and
+                    ($script:OldManifest.plugin_managed -eq $true)
+                if ($mpvUsable -and -not $script:InstallPlugin -and -not $oldPluginManaged) {
+                    $pluginChoice = Show-Menu 'Mpv detected, do you want to also install the tuitube mpv-plugin?' @('Install (recommended)', 'Skip for now')
+                    if ($null -eq $pluginChoice) {
+                        Write-Log 'Installation cancelled; nothing was changed.'
+                        return
+                    }
+                    if ($pluginChoice -eq 1) { $script:InstallPlugin = $true }
+                }
+                # Question 3: ffmpeg — install mode only, only when missing and a
+                # package manager is available.
+                if (-not (Test-CommandAvailable 'ffmpeg') -and -not $script:InstallFfmpeg -and
+                    ((Test-CommandAvailable 'winget') -or (Test-CommandAvailable 'scoop'))) {
+                    $ffmpegChoice = Show-Menu 'Do you wish to install ffmpeg for high-quality video download?' @('Install (recommended)', 'No')
+                    if ($null -eq $ffmpegChoice) {
+                        Write-Log 'Installation cancelled; nothing was changed.'
+                        return
+                    }
+                    if ($ffmpegChoice -eq 1) { $script:InstallFfmpeg = $true }
+                }
+                # Question 4: Start Menu shortcut — skipped when a managed shortcut
+                # already exists (reinstall of an existing install keeps it as-is).
+                $oldLauncherManaged = $script:OldManifestOk -and $null -ne $script:OldManifest -and
+                    ($script:OldManifest.launcher_managed -eq $true)
+                if (-not $oldLauncherManaged) {
+                    $launcherChoice = Show-Menu 'Do you wish to pin this on Start Menu?' @('Yes  (recommended)', 'No')
+                    if ($null -eq $launcherChoice) {
+                        Write-Log 'Installation cancelled; nothing was changed.'
+                        return
+                    }
+                    if ($launcherChoice -eq 2) { $script:LauncherEnabled = $false }
                 }
             } else {
-                if ($null -ne $ffmpegSummary) {
-                    $proceedQuestion = "Proceed with installation? (ffmpeg: $ffmpegSummary, app entry: $entrySummary)"
-                } else {
-                    $proceedQuestion = "Proceed with installation? (app entry: $entrySummary)"
+                # Question 5 (update mode only): managed yt-dlp refresh, asked up front.
+                if ($script:YtdlpUpdateAvailable) {
+                    $ytdlpChoice = Show-Menu "Update TuiTube-managed yt-dlp? ($($script:YtdlpUpdateCurrent) -> $($script:YtdlpUpdateLatest))" @('Yes  (recommended)', 'No')
+                    if ($null -eq $ytdlpChoice) {
+                        Write-Log 'Installation cancelled; nothing was changed.'
+                        return
+                    }
+                    if ($ytdlpChoice -eq 1) { $script:YtdlpUpdateConsent = $true }
                 }
             }
-            $proceedChoice = Show-Choice $proceedQuestion 'Yes  (recommended)' 'No, cancel'
+
+            # Question 6: aligned two-column summary + proceed confirmation.
+            $proceedChoice = $null
+            if ($script:Update) {
+                Show-PromptLine ''
+                Show-PromptLine 'Update summary:'
+                Write-SummaryRow 'Operation' 'Update'
+                if ($script:YtdlpUpdateAvailable) {
+                    if ($script:YtdlpUpdateConsent) {
+                        Write-SummaryRow 'yt-dlp' "Yes ($($script:YtdlpUpdateCurrent) -> $($script:YtdlpUpdateLatest))"
+                    } else {
+                        Write-SummaryRow 'yt-dlp' 'Skip'
+                    }
+                }
+                $proceedChoice = Show-Menu 'Proceed with update?' @('Yes  (recommended)', 'No, cancel')
+            } else {
+                Show-PromptLine ''
+                Show-PromptLine 'Installation summary:'
+                Write-SummaryRow 'Operation' 'Install'
+                if ($mpvUsable) {
+                    if ($script:InstallPlugin) {
+                        Write-SummaryRow 'mpv plugin' 'Install'
+                    } else {
+                        Write-SummaryRow 'mpv plugin' 'Skip'
+                    }
+                }
+                if (-not (Test-CommandAvailable 'ffmpeg')) {
+                    if ($script:InstallFfmpeg) {
+                        Write-SummaryRow 'ffmpeg' 'Install'
+                    } else {
+                        Write-SummaryRow 'ffmpeg' 'Skip'
+                    }
+                }
+                if ($script:LauncherEnabled) {
+                    Write-SummaryRow 'Start Menu shortcut' 'Yes'
+                } else {
+                    Write-SummaryRow 'Start Menu shortcut' 'No'
+                }
+                $proceedChoice = Show-Menu 'Proceed with installation?' @('Yes  (recommended)', 'No, cancel')
+            }
             if ($proceedChoice -ne 1) {
                 Write-Log 'Installation cancelled; nothing was changed.'
                 return
             }
         } elseif (-not $script:Yes -and $env:TUITUBE_TEST_NONINTERACTIVE -ne '1') {
-            Write-Err 'Non-interactive input; using recommended defaults.'
+            Write-Warn 'Non-interactive input; using recommended defaults.'
         }
         if ($script:InstallPlugin) {
             Test-WritableTarget $script:PluginDir 'mpv plugin directory'

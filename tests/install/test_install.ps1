@@ -308,42 +308,49 @@ function Remove-FakeMpv([string]$CaseDir, [string]$OldPath) {
 
 function Test-PromptDefaultsEnter {
     $case = Setup-Case 'prompt-defaults'
-    Assert-Exit 'prompt defaults install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','') }
+    # ffmpeg is present in fakebin, so the question order is: operation menu,
+    # plugin, launcher, proceed — all Enter (defaults).
+    Assert-Exit 'prompt defaults install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','','') }
     $out = [IO.File]::ReadAllText($script:LastOut)
-    Assert-True 'default prompt asks launcher question' ($out -like '*Create a Start Menu shortcut*')
-    Assert-True 'default prompt omits plugin when mpv absent' (-not $out.Contains('Install the mpv plugin too?'))
-    Assert-True 'default prompt proceeds with defaults' ($out.Contains('Proceed with installation? (app entry: Yes)'))
+    Assert-True 'default prompt asks operation menu' ($out -like '*Choose your operation:*')
+    Assert-True 'default prompt asks plugin question' ($out -like '*do you want to also install the tuitube mpv-plugin?*')
+    Assert-True 'default prompt asks launcher question' ($out -like '*Do you wish to pin this on Start Menu?*')
+    Assert-True 'default prompt prints installation summary' ($out.Contains('Installation summary:'))
+    Assert-True 'summary shows operation row' ($out.Contains('  Operation           Install'))
+    Assert-True 'summary defaults plugin to Install' ($out.Contains('  mpv plugin          Install'))
+    Assert-True 'summary shows shortcut row' ($out.Contains('  Start Menu shortcut Yes'))
+    Assert-True 'default prompt asks proceed question' ($out.Contains('Proceed with installation?'))
+    Assert-True 'default prompt installs plugin' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'default prompt creates Start Menu shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
 }
 
-function Test-PromptPluginYesWhenMpvPresent {
-    $case = Setup-Case 'prompt-plugin-yes'
-    $oldPath = $env:PATH
-    try {
-        Add-FakeMpv $case
-        Assert-Exit 'plugin Yes prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','','') }
-    } finally {
-        Remove-FakeMpv $case $oldPath
-    }
-    Assert-True 'plugin Yes installs plugin dll' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
+function Test-PromptPluginDeclined {
+    $case = Setup-Case 'prompt-plugin-no'
+    # Answers: menu=Enter, plugin=2 (Skip for now), launcher=Enter, proceed=Enter.
+    Assert-Exit 'plugin Skip prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2','','') }
+    Assert-True 'plugin Skip does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
     $out = [IO.File]::ReadAllText($script:LastOut)
-    Assert-True 'plugin Yes appears in proceed summary' ($out.Contains('Proceed with installation? (plugin: Yes, app entry: Yes)'))
+    Assert-True 'plugin Skip appears in summary' ($out.Contains('  mpv plugin          Skip'))
 }
 
 function Test-PromptLauncherDeclinedFresh {
     $case = Setup-Case 'prompt-launcher-no'
-    Assert-Exit 'launcher No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','') }
+    # Answers: menu=Enter, plugin=Enter, launcher=2 (No), proceed=Enter.
+    Assert-Exit 'launcher No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','2','') }
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'launcher No skips Start Menu shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
     Assert-True 'app still installs when launcher declined' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'declined launcher appears in summary' ($out.Contains('  Start Menu shortcut No'))
     $manifest = Get-Manifest $case
     Assert-True 'fresh declined launcher manifest is unmanaged' ($manifest.launcher_managed -eq $false)
 }
 
 function Test-PromptCancelProceedNoChanges {
     $case = Setup-Case 'prompt-cancel'
-    Assert-Exit 'cancel at proceed exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2') }
+    # Answers: menu=Enter, plugin=Enter, launcher=Enter, proceed=2 (cancel).
+    Assert-Exit 'cancel at proceed exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','','2') }
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'cancel prints cancellation line' ($out -like '*Installation cancelled; nothing was changed.*')
     Assert-True 'cancel makes no app install' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
@@ -356,26 +363,33 @@ function Test-PromptYesSkipsPrompts {
     $case = Setup-Case 'prompt-yes'
     Assert-Exit '-Yes install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-Yes') }
     $out = [IO.File]::ReadAllText($script:LastOut)
-    Assert-True '-Yes skips prompts' (-not $out.Contains('Choose [1-2'))
+    Assert-True '-Yes skips prompts' (-not $out.Contains('Choose [1-'))
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True '-Yes still creates launcher' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    Assert-True '-Yes does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
 }
 
 function Test-PromptInvalidThenValid {
     $case = Setup-Case 'prompt-invalid'
-    Assert-Exit 'invalid then valid prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('bogus','','') }
+    # Answers: menu=bogus then Enter (default), plugin=Enter, launcher=Enter, proceed=Enter.
+    Assert-Exit 'invalid then valid prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('bogus','','','','') }
     $out = [IO.File]::ReadAllText($script:LastOut)
-    Assert-True 'invalid input reprints guidance' ($out -like '*Enter 1 or 2 (or q to cancel).*')
+    Assert-True 'invalid input reprints guidance' ($out -like '*Enter a number from 1 to 3 (or q to cancel).*')
     Assert-True 'invalid then valid installs app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'invalid then valid launcher uses default' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    Assert-True 'invalid then valid installs plugin by default' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
 }
 
 function Test-FfmpegPromptDefaultYes {
     $case = Setup-Case 'ffmpeg-default'
     Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd') -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText((Join-Path $case 'fakebin\winget.cmd'), "@echo off`r`necho %*>>`"$case\winget.log`"`r`nexit /b 0`r`n")
-    Assert-Exit 'ffmpeg default prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','') }
+    # Answers: menu=Enter, plugin=Enter, ffmpeg=Enter (Install default), launcher=Enter, proceed=Enter.
+    Assert-Exit 'ffmpeg default prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','','','') }
     $out = [IO.File]::ReadAllText($script:LastOut)
-    Assert-True 'ffmpeg default prompt shown' ($out -like '*Install ffmpeg for higher-quality*')
+    Assert-True 'ffmpeg default prompt shown' ($out -like '*Do you wish to install ffmpeg for high-quality video download?*')
+    Assert-True 'summary shows ffmpeg Install row' ($out.Contains('  ffmpeg              Install'))
     Assert-True 'ffmpeg default invokes package manager' ((Test-Path -LiteralPath (Join-Path $case 'winget.log') -PathType Leaf) -or ((Test-Path -LiteralPath $script:LastOut) -and ([IO.File]::ReadAllText($script:LastOut) -like '*Installing ffmpeg with*')))
 }
 
@@ -383,8 +397,11 @@ function Test-FfmpegPromptNo {
     $case = Setup-Case 'ffmpeg-no'
     Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd') -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText((Join-Path $case 'fakebin\winget.cmd'), "@echo off`r`necho %*>>`"$case\winget.log`"`r`nexit /b 0`r`n")
-    Assert-Exit 'ffmpeg No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','','') }
+    # Answers: menu=Enter, plugin=Enter, ffmpeg=2 (No), launcher=Enter, proceed=Enter.
+    Assert-Exit 'ffmpeg No prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','2','','') }
     Assert-True 'ffmpeg No skips package manager' (-not (Test-Path -LiteralPath (Join-Path $case 'winget.log')))
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'ffmpeg No shows Skip in summary' ($out.Contains('  ffmpeg              Skip'))
 }
 
 function Test-PromptFallbackWithoutInput {
@@ -409,15 +426,108 @@ function Test-PromptFallbackWithoutInput {
     Assert-True 'fallback install completes' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
 }
 
-function Test-PromptReinstallDeclineLauncherPreserves {
+function Test-PromptReinstallSkipsLauncherQuestion {
     $case = Setup-Case 'prompt-reinstall-launcher'
     Assert-Exit 'seed install for launcher preservation' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'seed Start Menu shortcut exists' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
-    Assert-Exit 'reinstall with launcher declined exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('2','') }
-    Assert-True 'declined launcher leaves existing shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
+    # Reinstall with a managed shortcut present: the launcher question must not be
+    # asked at all, and the existing entry stays untouched.
+    # Answers: menu=Enter, plugin=Enter, proceed=Enter (no launcher question consumes input).
+    Assert-Exit 'reinstall prompt exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'reinstall skips launcher question when managed entry exists' (-not $out.Contains('Do you wish to pin this on Start Menu?'))
+    Assert-True 'reinstall leaves existing shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
     $manifest = Get-Manifest $case
-    Assert-True 'declined launcher preserves managed ownership' ($manifest.launcher_managed -eq $true)
+    Assert-True 'reinstall preserves managed ownership' ($manifest.launcher_managed -eq $true)
+}
+
+# Install with a scrubbed PATH (no yt-dlp on PATH) so the bundled yt-dlp.exe is
+# installed as TuiTube-managed, then stage the yt-dlp download fixture the
+# interactive update flow needs when consent is given.
+function Initialize-ManagedYtdlpCase([string]$CaseDir) {
+    $oldPath = $env:PATH
+    $env:PATH = Get-ScrubbedPath $CaseDir ''
+    try {
+        Assert-Exit 'seed managed install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    } finally {
+        $env:PATH = $oldPath
+    }
+    $manifest = Get-Manifest $CaseDir
+    Assert-True 'seed manifest marks yt-dlp managed' ($manifest.ytdlp_managed -eq $true)
+    $exe = Join-Path $CaseDir 'ytdlp\yt-dlp.exe'
+    [IO.File]::WriteAllText($exe, 'fixture ytdlp new')
+    $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $CaseDir 'ytdlp\SHA2-256SUMS'), "$hash  yt-dlp.exe`n")
+}
+
+function Test-UpdatePromptFlow {
+    $case = Setup-Case 'update-prompt'
+    Initialize-ManagedYtdlpCase $case
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    # Interactive update: only yt-dlp + proceed questions, no upsell prompts.
+    # Answers: yt-dlp=Enter (Yes), proceed=Enter.
+    Assert-Exit 'interactive update exits zero' 0 { Invoke-InstallerPrompt @('-Update','-Version','v0.2.0-test') @('','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'update flag skips operation menu' (-not $out.Contains('Choose your operation:'))
+    Assert-True 'update never suggests installing additional packages' (
+        -not ($out -like '*install ffmpeg*') -and
+        -not ($out -like '*install the tuitube mpv-plugin*') -and
+        -not ($out -like '*pin this on Start Menu*'))
+    $questionCount = [regex]::Matches($out, 'Choose \[1-').Count
+    Assert-Equal 'update asks exactly two questions' '2' ([string]$questionCount)
+    Assert-True 'update asks yt-dlp question' ($out -like '*Update TuiTube-managed yt-dlp?*')
+    Assert-True 'update prints update summary' ($out.Contains('Update summary:'))
+    Assert-True 'update summary shows operation row' ($out.Contains('  Operation           Update'))
+    Assert-True 'update asks proceed-with-update question' ($out.Contains('Proceed with update?'))
+    Assert-True 'update does not reuse installation wording' (-not $out.Contains('Proceed with installation?'))
+    $manifest = Get-Manifest $case
+    Assert-True 'update applied new version' ([string]$manifest.version -like '*0.2.0-test*')
+}
+
+function Test-UpdatePromptYtdlpDecline {
+    $case = Setup-Case 'update-prompt-no'
+    Initialize-ManagedYtdlpCase $case
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    # Answers: yt-dlp=2 (No), proceed=Enter.
+    Assert-Exit 'update decline yt-dlp exits zero' 0 { Invoke-InstallerPrompt @('-Update','-Version','v0.2.0-test') @('2','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'declined yt-dlp shows Skip in summary' ($out.Contains('  yt-dlp              Skip'))
+    Assert-True 'declined yt-dlp keeps old binary' ([IO.File]::ReadAllText((Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe')) -eq 'fixture ytdlp')
+}
+
+function Test-UpdateMenuOperation {
+    $case = Setup-Case 'update-menu'
+    Initialize-ManagedYtdlpCase $case
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    # Interactive run with no mode flag: pick Update from the operation menu.
+    # Answers: menu=2 (Update), yt-dlp=Enter (Yes), proceed=Enter.
+    Assert-Exit 'menu-driven update exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.2.0-test') @('2','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'menu update shows update summary' ($out.Contains('Update summary:'))
+    Assert-True 'menu update never upsells packages' (
+        -not ($out -like '*install ffmpeg*') -and
+        -not ($out -like '*install the tuitube mpv-plugin*'))
+    $manifest = Get-Manifest $case
+    Assert-True 'menu update applied new version' ([string]$manifest.version -like '*0.2.0-test*')
+}
+
+function Test-MenuUninstallOperation {
+    $case = Setup-Case 'menu-uninstall'
+    Assert-Exit 'seed install for menu uninstall' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    # Interactive run with no mode flag: pick Uninstall from the operation menu.
+    # Only one question (the menu) is consumed; uninstall never re-prompts.
+    Assert-Exit 'menu-driven uninstall exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('3') }
+    Assert-True 'menu uninstall removes app directory' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
+    Assert-True 'menu uninstall removes PATH shim' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
+    $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
+    Assert-True 'menu uninstall removes managed shortcut' (-not (Test-Path -LiteralPath $launcherLnk))
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    $questionCount = [regex]::Matches($out, 'Choose \[1-').Count
+    Assert-Equal 'menu uninstall asks exactly one question' '1' ([string]$questionCount)
+    Assert-True 'menu uninstall never shows proceed confirmation' (
+        -not $out.Contains('Proceed with installation?') -and
+        -not $out.Contains('Proceed with update?'))
 }
 
 function Test-ChecksumMismatch {
@@ -941,7 +1051,7 @@ try {
     Test-DryRunNoWrite
     Test-HappyPath
     Test-PromptDefaultsEnter
-    Test-PromptPluginYesWhenMpvPresent
+    Test-PromptPluginDeclined
     Test-PromptLauncherDeclinedFresh
     Test-PromptCancelProceedNoChanges
     Test-PromptYesSkipsPrompts
@@ -949,7 +1059,11 @@ try {
     Test-FfmpegPromptDefaultYes
     Test-FfmpegPromptNo
     Test-PromptFallbackWithoutInput
-    Test-PromptReinstallDeclineLauncherPreserves
+    Test-PromptReinstallSkipsLauncherQuestion
+    Test-UpdatePromptFlow
+    Test-UpdatePromptYtdlpDecline
+    Test-UpdateMenuOperation
+    Test-MenuUninstallOperation
     Test-ChecksumMismatch
     Test-Sha256FallbackWithoutGetFileHash
     Test-MissingArchive

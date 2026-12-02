@@ -79,7 +79,7 @@ PATH, never the machine PATH, and broadcasts `WM_SETTINGCHANGE`; open a new shel
 
 On a real interactive terminal, a normal install prints a short welcome before any
 download or mutation and asks numbered-choice questions with safe defaults. Pressing
-Enter selects option 1:
+Enter always selects option 1:
 
 ```text
 TuiTube installer
@@ -87,30 +87,75 @@ TuiTube installer
 This will install TuiTube to <app directory> and add a 'tuitube' command.
 yt-dlp will be installed if it is missing. An app menu entry may be created. Press Enter for defaults; q cancels.
 
-Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)
-  1) No  (recommended)
-  2) Yes
-Choose [1-2, Enter=1]:
+Choose your operation:
+  1) Install/Reinstall (recommended)
+  2) Update
+  3) Uninstall
+Choose [1-3, Enter=1]:
 ```
 
-The installer asks at most four questions:
+The first question is the **operation menu**, shown only when no mode flag was passed.
+Choosing **Update** or **Uninstall** behaves exactly as if `--update` / `-Update` or
+`--uninstall` / `-Uninstall` had been passed on the command line; passing one of those
+flags skips the menu entirely.
 
-1. **ffmpeg**: only when `ffmpeg` is missing and a supported package manager is available.
-   Default is **Yes** because merged downloads need it. Choosing Yes is explicit consent
-   to run the package manager; choosing No continues without ffmpeg.
-2. **mpv plugin**: only when `mpv` is already on PATH before installation. Default is
-   **No** because the plugin is optional. `--install-plugin` / `-InstallPlugin` skips
-   this question and means Yes.
-3. **App entry**: Linux asks about the desktop app-menu entry; Windows asks about the
-   Start Menu shortcut. Default is **Yes**. Choosing No skips creation or updating, but
-   does not remove an existing managed entry and does not drop manifest ownership of it.
-4. **Proceed confirmation**: repeats the effective choices and defaults to **Yes**.
-   Choosing No or cancel exits 0 before downloads, temp directories, manifest work, or
-   installation changes.
+In **install mode** the installer then asks, skipping any question whose precondition
+does not apply:
 
-Invalid input is re-asked up to five times. `q`, `quit`, `cancel`, EOF, or a read failure
-prints `Installation cancelled; nothing was changed.` and exits 0. Ctrl+C uses the normal
-POSIX interrupt path and exits 130 without applying partial choices.
+1. **mpv plugin** — only when mpv is available (Linux: on PATH; Windows: on PATH or
+   supplied by the bundled archive) and the manifest does not already record an
+   installer-managed plugin. `Mpv detected, do you want to also install the tuitube
+   mpv-plugin?` — default is **Install (recommended)**; the alternative is `Skip for
+   now`. `--install-plugin` / `-InstallPlugin` skips this question and means Install.
+2. **ffmpeg** — only when `ffmpeg` is missing and a supported package manager is
+   available. `Do you wish to install ffmpeg for high-quality video download?` —
+   default is **Install (recommended)** because merged downloads need it. Choosing
+   Install is explicit consent to run the package manager; choosing No continues
+   without ffmpeg.
+3. **App entry** — Linux asks `Create a desktop app entry so TuiTube appears in your
+   app menu?`; Windows asks `Do you wish to pin this on Start Menu?`. Default is
+   **Yes**. Choosing No skips creation but does not remove an existing managed entry
+   and does not drop manifest ownership of it. The question is not asked at all when a
+   managed entry already exists (reinstall keeps it as-is).
+
+In **update mode** none of those questions is ever asked — update mode never suggests
+installing additional packages. It refreshes TuiTube and, when the manifest records a
+TuiTube-managed yt-dlp with an update available, asks one question instead:
+
+4. **yt-dlp** — `Update TuiTube-managed yt-dlp? (<current> -> <latest>)`, default
+   **Yes (recommended)**. This consent is collected up front, before any download or
+   mutation.
+
+Finally, every path ends with an aligned summary and the proceed confirmation:
+
+```text
+Installation summary:
+  Operation       Install
+  mpv plugin      Install
+  ffmpeg          Skip
+  Desktop entry   Yes
+
+Proceed with installation?
+  1) Yes  (recommended)
+  2) No, cancel
+```
+
+```text
+Update summary:
+  Operation       Update
+  yt-dlp          Yes (2025.12.01 -> 2026.01.01)
+
+Proceed with update?
+```
+
+Rows appear only when applicable: no ffmpeg row when ffmpeg is already installed, no
+plugin row when mpv is unavailable or the plugin is already managed, no yt-dlp row when
+the copy is not TuiTube-managed. Windows uses `Start Menu shortcut` in place of
+`Desktop entry`. Choosing No, `q`, `quit`, `cancel`, or EOF at any prompt prints
+`Installation cancelled; nothing was changed.` and exits 0 before downloads, temp
+directories, manifest work, or installation changes. Invalid input is re-asked up to
+five times. Ctrl+C uses the normal POSIX interrupt path and exits 130 without applying
+partial choices.
 
 Prompting is skipped in explicit non-interactive modes: `--yes` / `-Yes`, `--dry-run` /
 `-DryRun`, `--uninstall` / `-Uninstall`, and `--help` / `-Help`. `--yes` / `-Yes` means
@@ -118,8 +163,8 @@ Prompting is skipped in explicit non-interactive modes: `--yes` / `-Yes`, `--dry
 `--install-mpv` / `-InstallMpv` and `--install-ffmpeg` / `-InstallFfmpeg`; it does not
 install either package without its explicit flag, and does not enable the mpv plugin
 unless the plugin flag is also passed. When no prompt channel is available, the installer
-prints `Non-interactive input; using recommended defaults.` once and continues with ffmpeg
-off, plugin off, app entry on, and proceed yes.
+prints `Non-interactive input; using recommended defaults.` once as a warning and
+continues with ffmpeg off, plugin off, app entry on, and proceed yes.
 
 Linux prompts use `/dev/tty`, not stdin, so `curl ... | bash` can still prompt when run
 from a terminal. If `/dev/tty` is unavailable or neither stdout nor stderr is a terminal,

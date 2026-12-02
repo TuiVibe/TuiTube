@@ -124,6 +124,11 @@ YTDLP_NEED_INSTALL=0
 YTDLP_SOURCE=
 YTDLP_READY=0
 YTDLP_FORCE_REPLACE=0
+YTDLP_UPDATE_CONSENT=0
+YTDLP_UPDATE_AVAILABLE=0
+YTDLP_UPDATE_CURRENT=
+YTDLP_UPDATE_LATEST=
+MANIFEST_STATE_READY=0
 PLUGIN_MANAGED=0
 PLUGIN_PATHS_FILE=
 MANAGED_FILES_FILE=
@@ -293,49 +298,55 @@ print_welcome() {
     fi
 }
 
-ask_choice() {
-    _ac_question=$1
-    _ac_option1=$2
-    _ac_option2=$3
-    _ac_attempt=0
-    _ac_line=
+# ask_menu <question> <option1> [option2 ...]
+# Renders N numbered options; Enter or empty input selects option 1 everywhere.
+# q/EOF cancels. Result lands in PROMPT_RESULT as the 1-based option number or 'cancel'.
+ask_menu() {
+    _am_question=$1
+    shift
+    _am_count=$#
+    _am_attempt=0
+    _am_line=
     PROMPT_RESULT=
-    while [ "$_ac_attempt" -lt 5 ]; do
-        _ac_attempt=$((_ac_attempt + 1))
+    while [ "$_am_attempt" -lt 5 ]; do
+        _am_attempt=$((_am_attempt + 1))
         prompt_print ''
-        prompt_print "$_ac_question"
-        prompt_print "  1) $_ac_option1"
-        prompt_print "  2) $_ac_option2"
-        prompt_print 'Choose [1-2, Enter=1]:'
-        if IFS= read -r _ac_line <&$PROMPT_INPUT_FD; then
-            _ac_line=${_ac_line%}
-            while [ "$_ac_line" != "${_ac_line# }" ] || [ "$_ac_line" != "${_ac_line#	}" ]; do
-                _ac_line=${_ac_line# }
-                _ac_line=${_ac_line#	}
+        prompt_print "$_am_question"
+        _am_n=0
+        for _am_option in "$@"; do
+            _am_n=$((_am_n + 1))
+            prompt_print "  $_am_n) $_am_option"
+        done
+        prompt_print "Choose [1-$_am_count, Enter=1]:"
+        if IFS= read -r _am_line <&$PROMPT_INPUT_FD; then
+            _am_line=${_am_line%
+}
+            while [ "$_am_line" != "${_am_line# }" ] || [ "$_am_line" != "${_am_line#	}" ]; do
+                _am_line=${_am_line# }
+                _am_line=${_am_line#	}
             done
-            while [ "$_ac_line" != "${_ac_line% }" ] || [ "$_ac_line" != "${_ac_line%	}" ]; do
-                _ac_line=${_ac_line% }
-                _ac_line=${_ac_line%	}
+            while [ "$_am_line" != "${_am_line% }" ] || [ "$_am_line" != "${_am_line%	}" ]; do
+                _am_line=${_am_line% }
+                _am_line=${_am_line%	}
             done
-            case $_ac_line in
+            case $_am_line in
                 '')
                     PROMPT_RESULT=1
-                    return 0
-                    ;;
-                1)
-                    PROMPT_RESULT=1
-                    return 0
-                    ;;
-                2)
-                    PROMPT_RESULT=2
                     return 0
                     ;;
                 q|Q|quit|QUIT|Quit|cancel|CANCEL|Cancel)
                     PROMPT_RESULT=cancel
                     return 0
                     ;;
+                *[!0-9]*)
+                    prompt_print "Enter a number from 1 to $_am_count (or q to cancel)."
+                    ;;
                 *)
-                    prompt_print 'Enter 1 or 2 (or q to cancel).'
+                    if [ "$_am_line" -ge 1 ] && [ "$_am_line" -le "$_am_count" ]; then
+                        PROMPT_RESULT=$_am_line
+                        return 0
+                    fi
+                    prompt_print "Enter a number from 1 to $_am_count (or q to cancel)."
                     ;;
             esac
         else
@@ -345,6 +356,15 @@ ask_choice() {
     done
     PROMPT_RESULT=cancel
     return 0
+}
+
+ask_choice() {
+    ask_menu "$1" "$2" "$3"
+}
+
+# print_summary_row <label> <value> — aligned two-column row for the proceed summary.
+print_summary_row() {
+    prompt_print "$(printf '  %-16s%s' "$1" "$2")"
 }
 
 cancel_install() {
@@ -1446,6 +1466,7 @@ read_manifest() {
 }
 
 create_temp() {
+    [ -z "$TEMP_DIR" ] || return 0
     if [ -n "$TEST_ROOT" ]; then
         mkdir -p "$TEST_ROOT/tmp" ||
             fail 9 "Could not create test temporary directory" \
@@ -1467,6 +1488,8 @@ create_temp() {
 }
 
 prepare_manifest_state() {
+    [ "$MANIFEST_STATE_READY" -eq 0 ] || return 0
+    MANIFEST_STATE_READY=1
     MANIFEST_FILE=$INSTALL_DIR/.tuitube-install.json
     OLD_MANIFEST_OK=0
     if [ -f "$MANIFEST_FILE" ]; then
@@ -1644,6 +1667,35 @@ dependency_class_for_path() {
     esac
 }
 
+# probe_ytdlp_update — read-only check, run before the interactive prompt batch so the
+# yt-dlp question can be asked (and answered) up front, before any mutation. When a
+# TuiTube-managed yt-dlp update is available, sets YTDLP_UPDATE_AVAILABLE=1 plus the
+# current/latest version strings used in the question and the summary.
+probe_ytdlp_update() {
+    YTDLP_UPDATE_AVAILABLE=0
+    YTDLP_UPDATE_CURRENT=
+    YTDLP_UPDATE_LATEST=
+    [ "$OLD_MANIFEST_OK" -eq 1 ] || return 0
+    _pu_managed=$OLD_YTDLP_MANAGED
+    if [ "$_pu_managed" -eq 1 ] &&
+        [ "$(normalize_path "$OLD_YTDLP_PATH" 2>/dev/null || true)" != "$YTDLP_TARGET" ]; then
+        _pu_managed=0
+    fi
+    [ "$(dependency_class_for_path "$OLD_YTDLP_PATH" "$_pu_managed")" = tuitube-managed ] || return 0
+    _pu_current=$("$OLD_YTDLP_PATH" --version 2>/dev/null | head -n 1)
+    ytdlp_resolve_urls
+    _pu_latest=${TUITUBE_YTDLP_VERSION:-$(printf '%s\n' "${YTDLP_BASE##*/}")}
+    case $_pu_latest in
+        download) _pu_latest=unknown ;;
+    esac
+    if [ -n "$_pu_current" ] && [ "$_pu_current" = "$_pu_latest" ]; then
+        return 0
+    fi
+    YTDLP_UPDATE_AVAILABLE=1
+    YTDLP_UPDATE_CURRENT=${_pu_current:-unknown}
+    YTDLP_UPDATE_LATEST=$_pu_latest
+}
+
 update_managed_ytdlp() {
     [ "$OLD_MANIFEST_OK" -eq 1 ] || return 0
     _umy_managed=$OLD_YTDLP_MANAGED
@@ -1664,15 +1716,14 @@ update_managed_ytdlp() {
                 log_check "yt-dlp is already current ($_umy_current)"
                 return 0
             fi
-            if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
-                ask_choice "Update TuiTube-managed yt-dlp? ($_umy_current -> $_umy_latest)" \
-                    'Yes  (recommended)' 'No'
-                case $PROMPT_RESULT in
-                    1) ;;
-                    *) log_check "yt-dlp update declined"; return 0 ;;
-                esac
-            else
-                log_check "yt-dlp update skipped in non-interactive mode"
+            # Consent is collected up front in the interactive prompt batch;
+            # this function never prompts itself.
+            if [ "$YTDLP_UPDATE_CONSENT" -ne 1 ]; then
+                if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
+                    log_check "yt-dlp update declined"
+                else
+                    log_check "yt-dlp update skipped in non-interactive mode"
+                fi
                 return 0
             fi
             fetch_required "$YTDLP_BASE/yt-dlp_linux" "$TEMP_DIR/yt-dlp_linux" "yt-dlp" 3
@@ -2567,6 +2618,11 @@ cleanup() {
     if [ -n "$TEMP_DIR" ] && [ -e "$TEMP_DIR" ]; then
         rm -rf "$TEMP_DIR" 2>/dev/null || true
     fi
+    # Remove the now-empty test tmp parent so cancelled/failed runs leave nothing behind.
+    # (rm -d only removes empty directories; a non-empty tmp parent is left untouched.)
+    if [ -n "$TEST_ROOT" ]; then
+        rm -d "$TEST_ROOT/tmp" 2>/dev/null || true
+    fi
     prompt_close
     exit "$_cleanup_status"
 }
@@ -3061,6 +3117,31 @@ EOF
     log_install "Uninstall complete. User config/state and downloads were preserved."
 }
 
+# run_uninstall_flow — shared by the --uninstall flag and the interactive operation menu.
+# Assumes trap/parse_args are done; performs its own preflight then uninstalls.
+run_uninstall_flow() {
+    detect_platform
+    setup_paths
+    command -v awk >/dev/null 2>&1 ||
+        fail 4 "awk is required" "Install awk (usually provided by gawk or mawk) and re-run."
+    if command -v sha256sum >/dev/null 2>&1; then
+        SHA256_TOOL=sha256sum
+    elif command -v shasum >/dev/null 2>&1; then
+        SHA256_TOOL=shasum
+    else
+        fail 4 "No SHA-256 tool is available" \
+            "Install coreutils (sha256sum) or Perl shasum and re-run."
+    fi
+    command -v jq >/dev/null 2>&1 && HAVE_JQ=1 || HAVE_JQ=0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        print_uninstall_dry_run
+        exit 0
+    fi
+    create_temp
+    uninstall_main
+    exit 0
+}
+
 main() {
     CLEANED=0
     ROLLBACK_DONE=0
@@ -3074,26 +3155,7 @@ main() {
         exit 0
     fi
     if [ "$UNINSTALL" -eq 1 ]; then
-        detect_platform
-        setup_paths
-        command -v awk >/dev/null 2>&1 ||
-            fail 4 "awk is required" "Install awk (usually provided by gawk or mawk) and re-run."
-        if command -v sha256sum >/dev/null 2>&1; then
-            SHA256_TOOL=sha256sum
-        elif command -v shasum >/dev/null 2>&1; then
-            SHA256_TOOL=shasum
-        else
-            fail 4 "No SHA-256 tool is available" \
-                "Install coreutils (sha256sum) or Perl shasum and re-run."
-        fi
-        command -v jq >/dev/null 2>&1 && HAVE_JQ=1 || HAVE_JQ=0
-        if [ "$DRY_RUN" -eq 1 ]; then
-            print_uninstall_dry_run
-            exit 0
-        fi
-        create_temp
-        uninstall_main
-        exit 0
+        run_uninstall_flow
     fi
     if [ -n "${TUITUBE_TEST_SMOKE_COMMAND:-}" ]; then
         case $TUITUBE_TEST_SMOKE_COMMAND in
@@ -3120,51 +3182,114 @@ main() {
     fi
     if [ "$PROMPT_SUPPORTED" -eq 1 ]; then
         print_welcome
-        if [ "$UPDATE_MODE" -eq 0 ] && ! command -v ffmpeg >/dev/null 2>&1 && [ "$INSTALL_FFMPEG" -eq 0 ] && [ -n "$(ffmpeg_package_manager)" ]; then
-            ask_choice 'Install ffmpeg for higher-quality merged downloads? (recommended; runs your system package manager)' \
-                'Yes  (recommended)' 'No'
+        # Manifest state is needed early: the launcher question is skipped when a
+        # managed entry already exists, and the yt-dlp question needs ownership info.
+        create_temp
+        prepare_manifest_state
+        if [ "$UPDATE_MODE" -eq 1 ]; then
+            probe_ytdlp_update
+        fi
+
+        # Question 1: operation menu — only when no mode flag was passed on the CLI.
+        # (install/update/uninstall selection here behaves exactly like the flags.)
+        if [ "$UPDATE_MODE" -eq 0 ]; then
+            ask_menu 'Choose your operation:' \
+                'Install/Reinstall (recommended)' 'Update' 'Uninstall'
             case $PROMPT_RESULT in
-                1) INSTALL_FFMPEG=1 ;;
+                1) ;;
+                2) UPDATE_MODE=1
+                   probe_ytdlp_update
+                   ;;
+                3) prompt_close
+                   run_uninstall_flow ;;
                 cancel) cancel_install ;;
             esac
         fi
-        if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ]; then
-            ask_choice 'Install the mpv plugin too? (optional; only needed to run TuiTube inside mpv)' \
-                'No  (recommended)' 'Yes'
-            case $PROMPT_RESULT in
-                2) INSTALL_PLUGIN=1 ;;
-                cancel) cancel_install ;;
-            esac
-        fi
-        ask_choice 'Create a desktop app entry so TuiTube appears in your app menu?' \
-            'Yes  (recommended)' 'No'
-        case $PROMPT_RESULT in
-            2) LAUNCHER_ENABLED=0 ;;
-            cancel) cancel_install ;;
-        esac
-        _mi_entry=Yes
-        [ "$LAUNCHER_ENABLED" -eq 1 ] || _mi_entry=No
-        _mi_ffmpeg=
-        if ! command -v ffmpeg >/dev/null 2>&1; then
-            _mi_ffmpeg=No
-            [ "$INSTALL_FFMPEG" -eq 1 ] && _mi_ffmpeg=Yes
-        fi
-        if [ "$MPV_PRESENT" -eq 1 ]; then
-            _mi_plugin=No
-            [ "$INSTALL_PLUGIN" -eq 1 ] && _mi_plugin=Yes
-            if [ -n "$_mi_ffmpeg" ]; then
-                _mi_question="Proceed with installation? (ffmpeg: $_mi_ffmpeg, plugin: $_mi_plugin, app entry: $_mi_entry)"
-            else
-                _mi_question="Proceed with installation? (plugin: $_mi_plugin, app entry: $_mi_entry)"
+
+        # HARD RULE: update mode never suggests installing additional packages.
+        # The plugin, ffmpeg and shortcut questions are install-mode only; update
+        # mode only refreshes TuiTube and (optionally) the managed yt-dlp.
+        if [ "$UPDATE_MODE" -eq 0 ]; then
+            # Question 2: mpv plugin — default flipped to Install; skipped when the
+            # manifest already records an installer-managed plugin (nothing to decide).
+            if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ] && [ "$OLD_PLUGIN_MANAGED" -ne 1 ]; then
+                ask_menu 'Mpv detected, do you want to also install the tuitube mpv-plugin?' \
+                    'Install (recommended)' 'Skip for now'
+                case $PROMPT_RESULT in
+                    1) INSTALL_PLUGIN=1 ;;
+                    cancel) cancel_install ;;
+                esac
+            fi
+            # Question 3: ffmpeg — install mode only, only when missing and a
+            # package manager is available.
+            if ! command -v ffmpeg >/dev/null 2>&1 && [ "$INSTALL_FFMPEG" -eq 0 ] && [ -n "$(ffmpeg_package_manager)" ]; then
+                ask_menu 'Do you wish to install ffmpeg for high-quality video download?' \
+                    'Install (recommended)' 'No'
+                case $PROMPT_RESULT in
+                    1) INSTALL_FFMPEG=1 ;;
+                    cancel) cancel_install ;;
+                esac
+            fi
+            # Question 4: desktop entry — skipped when a managed launcher already
+            # exists (reinstall/update of an existing install keeps it as-is).
+            if [ "$OLD_LAUNCHER_MANAGED" -ne 1 ]; then
+                ask_menu 'Create a desktop app entry so TuiTube appears in your app menu?' \
+                    'Yes  (recommended)' 'No'
+                case $PROMPT_RESULT in
+                    2) LAUNCHER_ENABLED=0 ;;
+                    cancel) cancel_install ;;
+                esac
             fi
         else
-            if [ -n "$_mi_ffmpeg" ]; then
-                _mi_question="Proceed with installation? (ffmpeg: $_mi_ffmpeg, app entry: $_mi_entry)"
-            else
-                _mi_question="Proceed with installation? (app entry: $_mi_entry)"
+            # Question 5 (update mode only): managed yt-dlp refresh, asked up front.
+            if [ "$YTDLP_UPDATE_AVAILABLE" -eq 1 ]; then
+                ask_menu "Update TuiTube-managed yt-dlp? ($YTDLP_UPDATE_CURRENT -> $YTDLP_UPDATE_LATEST)" \
+                    'Yes  (recommended)' 'No'
+                case $PROMPT_RESULT in
+                    1) YTDLP_UPDATE_CONSENT=1 ;;
+                    cancel) cancel_install ;;
+                esac
             fi
         fi
-        ask_choice "$_mi_question" 'Yes  (recommended)' 'No, cancel'
+
+        # Question 6: aligned two-column summary + proceed confirmation.
+        if [ "$UPDATE_MODE" -eq 1 ]; then
+            prompt_print ''
+            prompt_print 'Update summary:'
+            print_summary_row 'Operation' 'Update'
+            if [ "$YTDLP_UPDATE_AVAILABLE" -eq 1 ]; then
+                if [ "$YTDLP_UPDATE_CONSENT" -eq 1 ]; then
+                    print_summary_row 'yt-dlp' "Yes ($YTDLP_UPDATE_CURRENT -> $YTDLP_UPDATE_LATEST)"
+                else
+                    print_summary_row 'yt-dlp' 'Skip'
+                fi
+            fi
+            ask_menu 'Proceed with update?' 'Yes  (recommended)' 'No, cancel'
+        else
+            prompt_print ''
+            prompt_print 'Installation summary:'
+            print_summary_row 'Operation' 'Install'
+            if [ "$MPV_PRESENT" -eq 1 ]; then
+                if [ "$INSTALL_PLUGIN" -eq 1 ]; then
+                    print_summary_row 'mpv plugin' 'Install'
+                else
+                    print_summary_row 'mpv plugin' 'Skip'
+                fi
+            fi
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+                if [ "$INSTALL_FFMPEG" -eq 1 ]; then
+                    print_summary_row 'ffmpeg' 'Install'
+                else
+                    print_summary_row 'ffmpeg' 'Skip'
+                fi
+            fi
+            if [ "$LAUNCHER_ENABLED" -eq 1 ]; then
+                print_summary_row 'Desktop entry' 'Yes'
+            else
+                print_summary_row 'Desktop entry' 'No'
+            fi
+            ask_menu 'Proceed with installation?' 'Yes  (recommended)' 'No, cancel'
+        fi
         case $PROMPT_RESULT in
             1) ;;
             *) cancel_install ;;
@@ -3172,7 +3297,7 @@ main() {
         prompt_close
     else
         if [ "$ASSUME_YES" -eq 0 ] && [ "${TUITUBE_TEST_NONINTERACTIVE:-0}" != 1 ]; then
-            log_error 'Non-interactive input; using recommended defaults.'
+            log_warn 'Non-interactive input; using recommended defaults.'
         fi
     fi
     if [ "$INSTALL_PLUGIN" -eq 1 ]; then

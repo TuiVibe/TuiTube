@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
-The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Open a new terminal afterwards and run `tuitube`.
+The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Run interactively, it first asks what you want to do — install/reinstall, update, or uninstall — then offers the optional extras (mpv plugin, ffmpeg) and confirms a summary before changing anything; Enter accepts the recommended default at every step. Open a new terminal afterwards and run `tuitube`.
 
 **Requirements:** on Windows, nothing — mpv and yt-dlp are bundled. On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`); yt-dlp is fetched automatically. `ffmpeg` is optional; the installer offers to install it for merged high-resolution downloads.
 
