@@ -2034,6 +2034,22 @@ run_staged_smoke() {
             fail 8 "Staged smoke test failed" \
                 "Inspect the binary/loader error above, then re-run with a compatible release."
         }
+        if ( cd "$STAGED_APP" && ./tuitube --version ) \
+            >"$TEMP_DIR/version.out" 2>"$TEMP_DIR/version.err"; then
+            _rss_version=$(head -n 1 "$TEMP_DIR/version.out" | tr -d '\r')
+            [ "$_rss_version" = "TuiTube $RESOLVED_VERSION" ] || {
+                log_error "Staged TuiTube reports '$_rss_version', expected 'TuiTube $RESOLVED_VERSION'."
+                fail 8 "Staged binary does not match release $RESOLVED_VERSION" \
+                    "Report the release; the archive binary is not the requested version."
+            }
+            log_verify "Staged TuiTube version matches $RESOLVED_VERSION"
+        elif grep -Fq -- '--update' "$TEMP_DIR/smoke.out" && grep -Fq -- '--uninstall' "$TEMP_DIR/smoke.out"; then
+            log_check "Staged TuiTube predates --version; CLI update/uninstall support confirmed"
+        else
+            log_error "Staged TuiTube lacks --version and does not advertise --update/--uninstall."
+            fail 8 "Staged binary is not a compatible TuiTube build" \
+                "Report the release; the archive binary is stale or incomplete."
+        fi
     fi
     log_verify "Staged TuiTube --help smoke test passed"
 }
@@ -2055,6 +2071,22 @@ run_installed_smoke() {
             fail 8 "Installed smoke test failed" \
                 "The previous install will be restored; report the release if the binary cannot run."
         }
+        if ( cd "$INSTALL_DIR" && ./tuitube --version ) \
+            >"$TEMP_DIR/version.out" 2>"$TEMP_DIR/version.err"; then
+            _ris_version=$(head -n 1 "$TEMP_DIR/version.out" | tr -d '\r')
+            [ "$_ris_version" = "TuiTube $RESOLVED_VERSION" ] || {
+                log_error "Installed TuiTube reports '$_ris_version', expected 'TuiTube $RESOLVED_VERSION'."
+                fail 8 "Installed binary does not match release $RESOLVED_VERSION" \
+                    "The previous install will be restored; report the release if the binary cannot run."
+            }
+            log_verify "Installed TuiTube version matches $RESOLVED_VERSION"
+        elif grep -Fq -- '--update' "$TEMP_DIR/smoke.out" && grep -Fq -- '--uninstall' "$TEMP_DIR/smoke.out"; then
+            log_check "Installed TuiTube predates --version; CLI update/uninstall support confirmed"
+        else
+            log_error "Installed TuiTube lacks --version and does not advertise --update/--uninstall."
+            fail 8 "Installed binary is not a compatible TuiTube build" \
+                "The previous install will be restored; report the release if the binary cannot run."
+        fi
     fi
     log_verify "Installed TuiTube --help smoke test passed"
 }
@@ -2666,6 +2698,21 @@ already_installed() {
     [ "$OLD_VERSION" = "$RESOLVED_VERSION" ] || return 1
     [ "$FORCE" -eq 0 ] || return 1
     [ -x "$INSTALL_DIR/tuitube" ] || return 1
+    _ai_version=
+    if ( cd "$INSTALL_DIR" && ./tuitube --version ) \
+        >"$TEMP_DIR/installed-version.out" 2>/dev/null; then
+        _ai_version=$(head -n 1 "$TEMP_DIR/installed-version.out" | tr -d '\r')
+    fi
+    if [ "$_ai_version" != "TuiTube $RESOLVED_VERSION" ]; then
+        if [ -z "$_ai_version" ] &&
+            ( cd "$INSTALL_DIR" && ./tuitube --help 2>/dev/null ) |
+            grep -Fq -- '--update'; then
+            log_check "Installed TuiTube predates --version; accepting compatible legacy binary"
+        else
+            log_check "Installed tuitube reports '$_ai_version'; reinstalling $RESOLVED_VERSION"
+            return 1
+        fi
+    fi
     log_check "TuiTube $RESOLVED_VERSION is already installed at $INSTALL_DIR"
     run_installed_smoke
     if [ "$MPV_PENDING" -eq 1 ]; then

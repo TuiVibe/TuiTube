@@ -3,6 +3,7 @@
 #include "player.h"
 #include "ui.h"
 #include "util.h"
+#include "version.h"
 #include "wayland.h"
 
 #include <stdio.h>
@@ -26,11 +27,25 @@ static const char *installer_flag_for_mode(InstallerMode mode) {
     }
 }
 
+/* GUI-subsystem binaries start without a console. When stdout is already
+   redirected (pipe/file) the inherited handle works as-is — and MUST be used,
+   because reopening CONOUT$ would write to the console screen buffer and
+   bypass the pipe entirely, leaving callers that capture output (the
+   installer's version probe, CI smoke tests) with nothing. Only attach to
+   the parent console for interactive use, when stdout is not redirected. */
+static bool std_stream_redirected(DWORD std_handle) {
+    HANDLE h = GetStdHandle(std_handle);
+    if (!h || h == INVALID_HANDLE_VALUE) return false;
+    return GetFileType(h) != FILE_TYPE_CHAR;
+}
+
 static void attach_parent_console(void) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        (void)freopen("CONOUT$", "w", stdout);
-        (void)freopen("CONOUT$", "w", stderr);
-    }
+    bool out_redirected = std_stream_redirected(STD_OUTPUT_HANDLE);
+    bool err_redirected = std_stream_redirected(STD_ERROR_HANDLE);
+    if (out_redirected && err_redirected) return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    if (!out_redirected) (void)freopen("CONOUT$", "w", stdout);
+    if (!err_redirected) (void)freopen("CONOUT$", "w", stderr);
 }
 
 #define TT_INSTALLER_PS1_URL_W L"https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1"
@@ -277,6 +292,7 @@ static void print_help(const char *prog) {
            "  --config-dir <dir>   Override configuration directory\n"
            "  --update             Re-run the platform installer to update TuiTube\n"
            "  --uninstall          Re-run the platform installer to remove TuiTube\n"
+           "  --version            Print the TuiTube version and exit\n"
            "  -h, --help           Show this help message and exit\n",
            prog, tagline);
 }
@@ -343,6 +359,12 @@ int main(int argc, char **argv) {
             return run_installer_passthrough(INSTALLER_MODE_UPDATE);
         } else if (strcmp(argv[i], "--uninstall") == 0) {
             return run_installer_passthrough(INSTALLER_MODE_UNINSTALL);
+        } else if (strcmp(argv[i], "--version") == 0) {
+#ifdef _WIN32
+            attach_parent_console();
+#endif
+            printf("TuiTube %s\n", TT_VERSION);
+            return 0;
         } else {
 #ifdef _WIN32
             attach_parent_console();

@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # git describe --tags needs full history for TT_VERSION
 
       - name: Install build dependencies
         run: |
@@ -42,6 +44,7 @@ jobs:
       - name: Smoke test CLI & reproducibility
         run: |
           ./tuitube --help
+          ./tuitube --version | grep -Eq '^TuiTube v?[0-9]'
           h1=$(sha256sum ./tuitube | awk '{print $1}')
           make clean && make release
           h2=$(sha256sum ./tuitube | awk '{print $1}')
@@ -57,6 +60,24 @@ jobs:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # git describe --tags needs full history for TT_VERSION
+
+      - name: Resolve TT_VERSION for the Makefile
+        shell: powershell
+        # MSYS2's own git is unreliable here: it may not be installed in the
+        # UCRT64 env, and when present it can refuse the checkout with
+        # "dubious ownership" because the Makefile swallows git's stderr the
+        # failure is invisible — TT_VERSION silently falls back to "dev" and
+        # the --version smoke test fails. Resolve with Git for Windows (which
+        # actions/checkout already configures as safe) and export it so the
+        # Makefile's `TT_VERSION ?=` picks it up in every later step.
+        run: |
+          git config --global --add safe.directory "$env:GITHUB_WORKSPACE"
+          $v = git describe --tags --always 2>$null
+          if (-not $v) { $v = 'dev' }
+          echo "TT_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "Resolved TT_VERSION: $v"
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -84,7 +105,10 @@ jobs:
         run: make test
 
       - name: Smoke test CLI
-        run: ./tuitube.exe --help
+        run: |
+          ./tuitube.exe --help
+          ./tuitube.exe --version
+          ./tuitube.exe --version | grep -Eq '^TuiTube v?[0-9]'
 
       - name: Stage Windows portable bundle
         run: |

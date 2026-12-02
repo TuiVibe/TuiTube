@@ -3,12 +3,32 @@
 ### One-Line Install
 **Linux / WSL (`x86_64`):**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+bash /tmp/tuitube-install.sh
 ```
 **Windows 10/11 (`x86_64` PowerShell):**
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
+
+### Hotfix: Verified Installs and Stale-Install Recovery
+
+- **Installers verify the running build** — after staging and after the app swap, both
+  installers require the binary to report the resolved release tag. Pre-`--version`
+  builds remain compatible only when their help advertises `--update` and `--uninstall`.
+- **Same-version reinstall repairs stale files** — if the manifest says a release is
+  installed but the binary reports a different version, the installer re-downloads and
+  replaces the app tree instead of reporting success.
+- **`tuitube --version`** — support reports can now identify the running build directly.
+- **Download-then-run install commands** — the README and release notes fetch the
+  installer completely before executing it, avoiding partial-script execution on a
+  dropped stream.
+
+If an upgrade was interrupted, run the current installer with `--force --yes`; your
+configuration and downloads are preserved. See `docs/INSTALLER.md` for the recovery
+commands.
 
 ### What's New in v0.1.2
 

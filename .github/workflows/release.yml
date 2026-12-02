@@ -46,13 +46,20 @@ jobs:
 
       - name: Lint, build, and test
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            echo "Error: release tag is empty" >&2
+            exit 1
+          fi
           make lint
-          make release
+          make release TT_VERSION="$TAG"
           make test
           ./tuitube --help
+          test "$(./tuitube --version)" = "TuiTube $TAG"
 
       - name: Package Linux tarball
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           mkdir -p dist/tuitube-linux-x64/docs dist/tuitube-linux-x64/examples
           cp tuitube tuitube.so README.md LICENSE dist/tuitube-linux-x64/
           cp assets/tuitube-256.png dist/tuitube-linux-x64/tuitube.png
@@ -60,6 +67,9 @@ jobs:
           cp docs/CONFIGURATION.md dist/tuitube-linux-x64/docs/CONFIGURATION.md
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-linux-x64/examples/
           tar -C dist -czf dist/tuitube-linux-x64.tar.gz tuitube-linux-x64
+          mkdir -p dist/linux-verify
+          tar -xzf dist/tuitube-linux-x64.tar.gz -C dist/linux-verify
+          test "$(dist/linux-verify/tuitube-linux-x64/tuitube --version)" = "TuiTube $TAG"
 
       - name: Upload Linux release tarball
         uses: actions/upload-artifact@v4
@@ -95,15 +105,22 @@ jobs:
 
       - name: Lint, build, and test
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            echo "Error: release tag is empty" >&2
+            exit 1
+          fi
           make lint
-          make release
+          make release TT_VERSION="$TAG"
           make test
           ./tuitube.exe --help
+          test "$(./tuitube.exe --version)" = "TuiTube $TAG"
 
       - name: Package Windows slim & bundled zips
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           mkdir -p dist/tuitube-windows-x64/docs dist/tuitube-windows-x64/examples
           cp tuitube.exe tuitube.dll README.md LICENSE dist/tuitube-windows-x64/
           cp assets/tuitube.ico dist/tuitube-windows-x64/tuitube.ico
@@ -200,6 +217,11 @@ jobs:
           EOF
 
           (cd dist && zip -r9 tuitube-windows-x64-bundled.zip tuitube-windows-x64-bundled)
+          mkdir -p dist/windows-verify
+          bsdtar -xf dist/tuitube-windows-x64.zip -C dist/windows-verify
+          bsdtar -xf dist/tuitube-windows-x64-bundled.zip -C dist/windows-verify
+          test "$(dist/windows-verify/tuitube-windows-x64/tuitube.exe --version)" = "TuiTube $TAG"
+          test "$(dist/windows-verify/tuitube-windows-x64-bundled/tuitube.exe --version)" = "TuiTube $TAG"
 
       - name: Upload Windows release zips
         uses: actions/upload-artifact@v4
@@ -266,11 +288,14 @@ jobs:
           ### One-Line Install
           **Linux / WSL (`x86_64`):**
           ```bash
-          curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+          curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+          bash /tmp/tuitube-install.sh
           ```
           **Windows 10/11 (`x86_64` PowerShell):**
           ```powershell
-          powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+          $installer = Join-Path $env:TEMP 'tuitube-install.ps1'
+          Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
+          powershell -NoProfile -ExecutionPolicy Bypass -File $installer
           ```
           Both installers verify `SHA256SUMS.txt`, support `--install-plugin` / `-InstallPlugin` and `--uninstall` / `-Uninstall`, and preserve user config/state with atomic rollback on failure (see `docs/INSTALLER.md`).
 

@@ -1,5 +1,7 @@
 CC ?= gcc
 WAYLAND_SCANNER ?= wayland-scanner
+TT_VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+VERSION_FILE := build/version.h
 
 ifndef TARGET_OS
 UNAME_S := $(shell uname -s 2>/dev/null)
@@ -17,7 +19,7 @@ endif
 CORE_SRCS := src/util.c src/config.c src/model.c src/http.c src/innertube.c src/image.c src/player.c
 TEST_SRCS := $(CORE_SRCS) tests/test_runner.c
 
-.PHONY: all release plugin debug test lint clean
+.PHONY: all release plugin debug test lint clean FORCE
 
 all: release
 
@@ -28,7 +30,7 @@ WIN_PKG_CFLAGS := $(shell pkg-config --cflags $(WIN_PKG_DEPS))
 WIN_PKG_LIBS := $(shell pkg-config --libs $(WIN_PKG_DEPS))
 WIN_SYS_LIBS := -lgdi32 -luser32 -ladvapi32 -limm32 -ldwmapi -lshell32 -lole32 -luuid -lm
 
-WIN_CFLAGS_BASE := -std=c17 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -D_CRT_SECURE_NO_WARNINGS -Isrc $(WIN_PKG_CFLAGS) -Wall -Wextra -Wpedantic
+WIN_CFLAGS_BASE := -std=c17 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -D_CRT_SECURE_NO_WARNINGS -Isrc -Ibuild $(WIN_PKG_CFLAGS) -Wall -Wextra -Wpedantic
 WIN_CFLAGS_RELEASE := $(WIN_CFLAGS_BASE) -O2
 WIN_CFLAGS_DEBUG := $(WIN_CFLAGS_BASE) -g -O1
 WIN_PLUGIN_CFLAGS := $(WIN_CFLAGS_BASE) -O2 -DMPV_CPLUGIN_DYNAMIC_SYM
@@ -66,23 +68,23 @@ test: build/test_runner.exe tuitube.dll
 	objdump -p ./tuitube.dll | grep -qE '\bpfn_mpv_wait_event\b'
 	! objdump -p ./tuitube.dll | grep -qiE 'DLL Name:.*(mpv|wayland|fontconfig|xkbcommon)'
 
-lint:
+lint: $(VERSION_FILE)
 	$(CC) $(WIN_CFLAGS_BASE) -Werror -fsyntax-only $(ALL_SRCS_WIN) tests/test_runner.c
 	$(CC) $(WIN_CFLAGS_BASE) -DMPV_CPLUGIN_DYNAMIC_SYM -Werror -fsyntax-only src/mpv_plugin.c
 
-build/win-release/%.o: %.c
+build/win-release/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIN_CFLAGS_RELEASE) -MMD -MP -c -o $@ $<
 
-build/win-debug/%.o: %.c
+build/win-debug/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIN_CFLAGS_DEBUG) -MMD -MP -c -o $@ $<
 
-build/win-plugin/%.o: %.c
+build/win-plugin/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIN_PLUGIN_CFLAGS) -MMD -MP -c -o $@ $<
 
-build/win-test/%.o: %.c
+build/win-test/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIN_CFLAGS_DEBUG) -MMD -MP -c -o $@ $<
 
@@ -98,7 +100,7 @@ PLUGIN_PKG_DEPS := xkbcommon cairo pangocairo fontconfig libcurl yyjson libjpeg 
 PLUGIN_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc $(shell pkg-config --cflags $(PLUGIN_PKG_DEPS)) -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic
 PLUGIN_LIBS := $(shell pkg-config --libs $(PLUGIN_PKG_DEPS)) -lpthread -lm -ldl
 
-CFLAGS_BASE := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc -Ibuild/gen $(PKG_CFLAGS)
+CFLAGS_BASE := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc -Ibuild -Ibuild/gen $(PKG_CFLAGS)
 CFLAGS_RELEASE := $(CFLAGS_BASE) -O2 -Wall -Wextra -Wpedantic
 CFLAGS_DEBUG := $(CFLAGS_BASE) -g -O1 -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
 LDFLAGS_DEBUG := -fsanitize=address,undefined
@@ -145,7 +147,7 @@ test: build/test_runner tuitube.so
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'
 	! readelf -d ./tuitube.so | grep -qE 'NEEDED.*(libmpv|libwayland)'
 
-lint: $(GEN_HDRS)
+lint: $(GEN_HDRS) $(VERSION_FILE)
 	$(CC) $(CFLAGS_BASE) -fsyntax-only -Wall -Wextra -Wpedantic -Werror $(ALL_SRCS) tests/test_runner.c
 	$(CC) $(PLUGIN_CFLAGS) -fsyntax-only -Wall -Wextra -Wpedantic -Werror src/mpv_plugin.c
 
@@ -189,25 +191,35 @@ $(GEN_DIR)/fractional-scale-v1-client-protocol.c: $(FRAC_SCALE_XML)
 	@mkdir -p $(dir $@)
 	$(WAYLAND_SCANNER) private-code $< $@
 
-build/release/%.o: %.c $(GEN_HDRS)
+build/release/%.o: %.c $(GEN_HDRS) | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_RELEASE) -MMD -MP -c -o $@ $<
 
-build/debug/%.o: %.c $(GEN_HDRS)
+build/debug/%.o: %.c $(GEN_HDRS) | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) -MMD -MP -c -o $@ $<
 
-build/plugin/%.o: %.c
+build/plugin/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(PLUGIN_CFLAGS) -MMD -MP -c -o $@ $<
 
-build/test/%.o: %.c
+build/test/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_DEBUG) -MMD -MP -c -o $@ $<
 
 -include $(REL_OBJS:.o=.d) $(DBG_OBJS:.o=.d) $(PLG_OBJS:.o=.d) $(TST_OBJS:.o=.d)
 
 endif
+
+# Shared by both the Windows and Linux branches above: every object rule lists
+# $(VERSION_FILE) as an order-only prerequisite, so this rule must exist for
+# both TARGET_OS variants.
+$(VERSION_FILE): FORCE
+	@mkdir -p $(dir $@)
+	@printf '#define TT_VERSION "%s"\n' '$(TT_VERSION)' > $@.tmp.$$$$ && \
+		{ cmp -s $@.tmp.$$$$ $@ || mv -f $@.tmp.$$$$ $@; } && rm -f $@.tmp.$$$$
+
+FORCE:
 
 clean:
 	rm -rf build tuitube tuitube-debug tuitube.so tuitube.exe tuitube-debug.exe tuitube.dll dist

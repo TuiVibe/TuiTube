@@ -101,6 +101,7 @@ make_release() {
     write_executable "$_mr_src/tuitube-linux-x64/tuitube" '#!/bin/sh
 case "${1:-}" in
     --help) printf "TuiTube fixture '"$_mr_version"'\n"; exit 0 ;;
+    --version) printf "TuiTube '"$_mr_version"'\n"; exit 0 ;;
 esac
 exit 0'
     printf 'plugin-%s\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.so"
@@ -111,6 +112,30 @@ exit 0'
     mkdir -p "$_mr_dir"
     ( cd "$_mr_src" && tar -czf "$_mr_dir/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
     ( cd "$_mr_dir" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
+}
+
+make_release_custom() {
+    _mrc_version=$1
+    _mrc_dir=$2
+    _mrc_help=$3
+    _mrc_version_out=$4
+    _mrc_version_rc=$5
+    _mrc_src=$CASE/src-$_mrc_version
+    mkdir -p "$_mrc_src/tuitube-linux-x64/docs" "$_mrc_src/tuitube-linux-x64/examples"
+    write_executable "$_mrc_src/tuitube-linux-x64/tuitube" "#!/bin/sh
+case \"\${1:-}\" in
+    --help) printf '%s\\n' '$_mrc_help'; exit 0 ;;
+    --version) printf '%s\\n' '$_mrc_version_out'; exit $_mrc_version_rc ;;
+esac
+exit 0"
+    printf 'plugin-%s\n' "$_mrc_version" > "$_mrc_src/tuitube-linux-x64/tuitube.so"
+    cp "$REPO_ROOT/assets/tuitube-256.png" "$_mrc_src/tuitube-linux-x64/tuitube.png"
+    printf '{"fixture":"%s"}\n' "$_mrc_version" > "$_mrc_src/tuitube-linux-x64/tuitube.json"
+    printf '# fixture docs\n' > "$_mrc_src/tuitube-linux-x64/docs/CONFIGURATION.md"
+    printf '{}\n' > "$_mrc_src/tuitube-linux-x64/examples/tuitube.json"
+    mkdir -p "$_mrc_dir"
+    ( cd "$_mrc_src" && tar -czf "$_mrc_dir/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
+    ( cd "$_mrc_dir" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
 }
 
 setup_case() {
@@ -603,6 +628,45 @@ test_same_version_preserves_ownership() {
     check_eq "same-version repair preserves yt-dlp path" "$CASE/root/config/tuitube/yt-dlp" "$(jq -r .ytdlp_path "$CASE/root/data/tuitube/.tuitube-install.json")"
 }
 
+test_same_version_repairs_stale_binary() {
+    setup_case stale-same-version
+    check_ok "seed install for stale repair" run_installer --version v0.1.0-test
+    write_executable "$CASE/root/data/tuitube/tuitube" '#!/bin/sh
+printf "TuiTube v0.0.1-old\n"'
+    check_ok "same-version stale binary repairs" run_installer --version v0.1.0-test
+    grep -q 'reinstalling v0.1.0-test' "$CASE/out" || { not_ok "stale repair reports reinstall"; return 1; }
+    ok "stale repair reports reinstall"
+    check_eq "stale repair installs expected binary" "TuiTube v0.1.0-test" "$("$CASE/root/data/tuitube/tuitube" --version)"
+}
+
+test_staged_version_mismatch_rejected() {
+    setup_case staged-version-mismatch
+    make_release_custom v0.1.0-test "$CASE/release" 'TuiTube fixture
+  --update
+  --uninstall' 'TuiTube v0.0.1-old' 0
+    check_fails "staged version mismatch exits 8" 8 run_installer --version v0.1.0-test
+    [ ! -e "$CASE/root/data/tuitube/tuitube" ] || { not_ok "staged version mismatch installs nothing"; return 1; }
+    ok "staged version mismatch installs nothing"
+}
+
+test_legacy_binary_accepted() {
+    setup_case legacy-binary
+    make_release_custom v0.1.0-test "$CASE/release" 'TuiTube fixture
+  --update
+  --uninstall' 'Unknown option: --version' 2
+    check_ok "legacy binary install exits zero" run_installer --version v0.1.0-test
+    grep -q 'predates --version' "$CASE/out" || { not_ok "legacy binary reports compatibility"; return 1; }
+    ok "legacy binary reports compatibility"
+}
+
+test_incompatible_binary_rejected() {
+    setup_case incompatible-binary
+    make_release_custom v0.1.0-test "$CASE/release" 'TuiTube fixture' 'Unknown option: --version' 2
+    check_fails "incompatible binary exits 8" 8 run_installer --version v0.1.0-test
+    [ ! -e "$CASE/root/data/tuitube/tuitube" ] || { not_ok "incompatible binary installs nothing"; return 1; }
+    ok "incompatible binary installs nothing"
+}
+
 test_update_skips_external_ytdlp() {
     setup_case update-external
     check_ok "seed install for external yt-dlp" run_installer --version v0.1.0-test
@@ -963,6 +1027,10 @@ test_smoke_failure_rolls_back
 test_uninstall_dry_run_no_write
 test_post_swap_smoke_rollback
 test_same_version_preserves_ownership
+test_same_version_repairs_stale_binary
+test_staged_version_mismatch_rejected
+test_legacy_binary_accepted
+test_incompatible_binary_rejected
 test_update_skips_external_ytdlp
 test_update_never_invokes_package_manager
 test_update_rejects_install_flags

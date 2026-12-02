@@ -27,22 +27,26 @@ Press `F1` inside the app anytime to see all shortcuts.
 **Linux / WSL:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+bash /tmp/tuitube-install.sh
 ```
 
 **Windows 10/11 (PowerShell):**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
 
-The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Open a new terminal afterwards and run `tuitube`.
+The script is downloaded completely before it runs, so a dropped connection cannot execute a partial installer. The installer then downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Open a new terminal afterwards and run `tuitube`.
 
 **Requirements:** on Windows, nothing — mpv and yt-dlp are bundled. On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`); yt-dlp is fetched automatically. `ffmpeg` is optional; the installer offers to install it for merged high-resolution downloads.
 
 **Update or remove:**
 
 ```bash
+tuitube --version      # show the installed version
 tuitube --update       # fetch and install the newest release
 tuitube --uninstall    # remove the app; your config and downloads are kept
 ```
@@ -65,7 +69,7 @@ sh install.sh --install-ffmpeg --yes # install ffmpeg non-interactively
 sh install.sh --yes                 # skip all prompts, accept defaults
 ```
 
-Prefer not to pipe a remote script? Download `install.sh` / `install.ps1` first, inspect it, then run it locally. The full installer reference — prompts, custom directories, rollback behavior, troubleshooting — lives in **[docs/INSTALLER.md](docs/INSTALLER.md)**.
+The primary commands already download the script first; you can inspect `/tmp/tuitube-install.sh` or `$env:TEMP\tuitube-install.ps1` before running it. The full installer reference — prompts, custom directories, rollback behavior, troubleshooting — lives in **[docs/INSTALLER.md](docs/INSTALLER.md)**.
 
 > **Windows unsigned-binary note:** release binaries are unsigned. SmartScreen: click *More info → Run anyway* (or `Unblock-File` the zip first). Windows 11 Smart App Control must be **Off** to run unsigned builds.
 

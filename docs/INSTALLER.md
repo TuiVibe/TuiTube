@@ -9,26 +9,32 @@ this page explains behavior, safety boundaries, and verification.
 Linux/WSL x86_64:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
+curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+bash /tmp/tuitube-install.sh
 ```
 
 Windows 10/11 x86_64:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex"
+$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 ```
 
-Both scripts are fetched from `main`, resolve the newest eligible release, verify the
-archive against `SHA256SUMS.txt`, stage beside the destination, smoke-test, and only
-then swap the app into place.
+Both commands download the script completely before executing it, so a dropped network
+stream cannot run a partial installer. The scripts resolve the newest eligible release,
+verify the archive against `SHA256SUMS.txt`, stage beside the destination, smoke-test,
+and only then swap the app into place.
 
 Prefer inspecting first:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
-less install.sh
-sh install.sh
+curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+less /tmp/tuitube-install.sh
+bash /tmp/tuitube-install.sh
 ```
+
+On Windows, inspect `$env:TEMP\tuitube-install.ps1` before running it.
 
 ## Default Locations
 
@@ -183,8 +189,39 @@ only) or remove the plugin file manually.
 Re-run the same install command to update, or run `tuitube --update`, which downloads and
 re-invokes the platform installer. `tuitube --uninstall` does the same for removal. Both
 need network access on first use. The installer resolves the newest release by default;
-`--version` pins one. A same-version re-run repairs the shim and preserves manifest
+the installer's `--version <tag>` flag pins one. A same-version re-run repairs the shim and preserves manifest
 ownership without creating a second backup.
+
+`tuitube --version` prints the installed release. During install and update, the installer
+checks the binary it actually installed: newer builds must report the requested tag, while
+pre-`--version` builds are accepted only when their help advertises `--update` and
+`--uninstall`. A same-version run that finds a stale or mismatched binary reinstalls the
+archive instead of reporting success.
+
+The legacy marker path exists because the published `v0.1.2` archive predates
+`tuitube --version`. It remains compatible for this hotfix; a binary with neither a valid
+version nor the update/uninstall help markers fails with exit code 8 instead of being
+accepted.
+
+If a machine still runs an older binary after an interrupted upgrade, recover it with the
+download-then-run command below. `--force` replaces the stale app tree after backing it
+up, and `--yes` skips prompts; configuration and downloads are preserved.
+
+```bash
+curl -fsSLo /tmp/tuitube-install.sh https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh
+bash /tmp/tuitube-install.sh --force --yes 2>&1 | tee /tmp/tuitube-install.log
+echo "exit=${PIPESTATUS[0]}"
+hash -r
+tuitube --version
+```
+
+Windows PowerShell recovery uses the same download-first pattern:
+
+```powershell
+$installer = Join-Path $env:TEMP 'tuitube-install.ps1'
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 -OutFile $installer
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Force -Yes
+```
 
 `tuitube --update` additionally checks dependency ownership. A TuiTube-managed yt-dlp is
 prompted for update when upstream changed (default Yes); a package-manager-managed copy is
@@ -257,7 +294,9 @@ Coverage includes happy path, idempotent reinstall, upgrades, checksum mismatch,
 archive, corrupt/unsafe archives, missing mpv, `--no-ytdlp`, yt-dlp checksum failure,
 PATH conflicts, post-swap rollback, unrelated-shim preservation, plugin install/conflict,
 manifest special characters, uninstall preservation, prompt defaults/cancellation,
-declined launcher ownership preservation, invalid input, and non-interactive fallback.
+declined launcher ownership preservation, invalid input, non-interactive fallback,
+staged/installed version mismatch, legacy `v0.1.2` compatibility, and same-version stale
+binary repair.
 
 ## Troubleshooting
 
@@ -271,9 +310,10 @@ declined launcher ownership preservation, invalid input, and non-interactive fal
   installer cannot bypass that.
 - The desktop launcher entry may not appear in GNOME/KDE until the next login or
   `update-desktop-database`; rofi reads it live.
-- If prompts do not appear when piping to POSIX `sh`, run the downloaded script from a
-  terminal so `/dev/tty` is available; `q`/EOF exits 0 unchanged and Ctrl+C exits 130.
-  On Windows, `irm ... | iex` intentionally uses defaults; run a downloaded
+- If an upgrade stops after staging, re-run the downloaded script with `--force --yes`.
+  The installer re-downloads the archive and replaces the stale app tree after backup.
+- Run the downloaded script from a terminal so `/dev/tty` is available for prompts;
+  `q`/EOF exits 0 unchanged and Ctrl+C exits 130. On Windows, run the downloaded
   `install.ps1` interactively to answer prompts.
 - If `XDG_DATA_HOME` or `APPDATA` changed between install and uninstall, the old launcher
   entry is left in place with a warning because it falls outside the managed directory.

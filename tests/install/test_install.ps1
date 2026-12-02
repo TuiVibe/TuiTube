@@ -96,6 +96,7 @@ function New-TestZip([string]$ZipPath, [string]$Top, [hashtable]$Entries) {
 }
 
 function New-Release([string]$Version, [string]$Dir) {
+    [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $Dir) 'expected-version.txt'), $Version, (New-Object System.Text.UTF8Encoding($false)))
     $entries = [ordered]@{
         'tuitube.exe' = 'fixture exe'
         'tuitube.dll' = 'fixture dll'
@@ -133,6 +134,7 @@ function Set-TestEnv([string]$CaseDir) {
     $env:TUITUBE_YTDLP_SUMS_URL = 'file://' + (Join-Path $CaseDir 'ytdlp/SHA2-256SUMS')
     $env:TUITUBE_TEST_SMOKE_COMMAND = $null
     $env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY = $null
+    $env:TUITUBE_TEST_APP_PROBE = $null
     $env:TUITUBE_TEST_NONINTERACTIVE = $null
     $env:TUITUBE_TEST_FORCE_PROMPT = $null
     $env:TUITUBE_TEST_PROMPT_INPUT = $null
@@ -199,6 +201,7 @@ function Setup-Case([string]$Name) {
     [IO.File]::WriteAllText((Join-Path $fakeBin 'ffmpeg.cmd'), "@exit /b 0`r`n")
     $env:PATH = $fakeBin + ';' + $script:OriginalPath
     New-Release 'v0.1.0-test' (Join-Path $case 'release')
+    New-AppProbe $case 'match' | Out-Null
     $releases = @(
         [ordered]@{
             tag_name = 'v0.1.0-test'
@@ -258,6 +261,36 @@ function Test-HappyPath {
     Assert-Exit 'second install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
     $after = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))
     Assert-Equal 'second install does not duplicate PATH' $before $after
+}
+
+function New-AppProbe([string]$CaseDir, [string]$Mode, [string]$Version = 'v0.1.0-test') {
+    $path = Join-Path $CaseDir 'app-probe.ps1'
+    $expectedFile = Join-Path $CaseDir 'expected-version.txt'
+    $installed = "`$args[0] -notmatch '\\.staging\\.'"
+    $versionBody = if ($Mode -eq 'match') {
+        $escapedFile = $expectedFile -replace "'", "''"
+        "`$expected = [IO.File]::ReadAllText('$escapedFile').Trim()`r`nWrite-Output ('TuiTube ' + `$expected)`r`n"
+    } elseif ($Mode -eq 'legacy') {
+        "Write-Output 'Unknown option: --version'`r`nthrow 'unsupported version'`r`n"
+    } elseif ($Mode -eq 'stale-installed') {
+        "if ($installed) {`r`n  `$content = [IO.File]::ReadAllText(`$args[0])`r`n  if (`$content -eq 'stale exe') { Write-Output 'TuiTube v0.0.1-old' } else { Write-Output 'TuiTube $Version' }`r`n} else { Write-Output 'TuiTube $Version' }`r`n"
+    } elseif ($Mode -eq 'stale-staged') {
+        "if ($installed) { Write-Output 'TuiTube $Version' } else { Write-Output 'TuiTube v0.0.1-old' }`r`n"
+    } elseif ($Mode -eq 'incompatible') {
+        "Write-Output 'Unknown option: --version'`r`nthrow 'unsupported version'`r`n"
+    } else {
+        "Write-Output 'TuiTube $Version'`r`n"
+    }
+    $helpBody = if ($Mode -eq 'incompatible') {
+        "Write-Output 'TuiTube fixture'`r`nreturn`r`n"
+    } else {
+        "Write-Output 'TuiTube fixture'; Write-Output '  --update'; Write-Output '  --uninstall'; return`r`n"
+    }
+    $helpTest = "`$args[1] -eq '--help'"
+    $body = "if ($helpTest) {`r`n$helpBody}`r`n" + $versionBody
+    [IO.File]::WriteAllText($path, $body, (New-Object System.Text.UTF8Encoding($false)))
+    $env:TUITUBE_TEST_APP_PROBE = $path
+    return $path
 }
 
 function Add-FakeMpv([string]$CaseDir) {
@@ -581,6 +614,39 @@ function Test-ReinstallPreservesYtdlpOwnership {
     }
 }
 
+function Test-SameVersionRepairsStaleBinary {
+    $case = Setup-Case 'stale-same-version'
+    Assert-Exit 'seed install for stale repair' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $exe = Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'
+    [IO.File]::WriteAllText($exe, 'stale exe', (New-Object System.Text.UTF8Encoding($false)))
+    New-AppProbe $case 'stale-installed' | Out-Null
+    Assert-Exit 'same-version stale binary repairs' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'stale repair reports reinstall' ($out -like '*reinstalling v0.1.0-test*')
+    Assert-Equal 'stale repair installs expected binary' 'fixture exe' ([IO.File]::ReadAllText($exe))
+}
+
+function Test-StagedVersionMismatch {
+    $case = Setup-Case 'staged-version-mismatch'
+    New-AppProbe $case 'stale-staged' | Out-Null
+    Assert-Exit 'staged version mismatch exits 8' 8 { Invoke-Installer @('-Version','v0.1.0-test') }
+    Assert-True 'staged version mismatch installs nothing' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe')))
+}
+
+function Test-LegacyBinaryCompatibility {
+    $case = Setup-Case 'legacy-binary'
+    New-AppProbe $case 'legacy' | Out-Null
+    Assert-Exit 'legacy binary install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+    Assert-True 'legacy binary accepted' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
+}
+
+function Test-IncompatibleBinaryRejected {
+    $case = Setup-Case 'incompatible-binary'
+    New-AppProbe $case 'incompatible' | Out-Null
+    Assert-Exit 'incompatible binary exits 8' 8 { Invoke-Installer @('-Version','v0.1.0-test') }
+    Assert-True 'incompatible binary installs nothing' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe')))
+}
+
 function Test-UpdateDoesNotInvokePackageManager {
     $case = Setup-Case 'update-no-pm'
     $fakeBin = Join-Path $case 'fakebin'
@@ -876,6 +942,10 @@ try {
     Test-UninstallUnmanagedPreserved
     Test-ManifestMissingRefusesUninstall
     Test-ReinstallPreservesYtdlpOwnership
+    Test-SameVersionRepairsStaleBinary
+    Test-StagedVersionMismatch
+    Test-LegacyBinaryCompatibility
+    Test-IncompatibleBinaryRejected
     Test-UpdateDoesNotInvokePackageManager
     Test-UpdateRejectsInstallFlags
     Test-PathYtdlpReusedNotDuplicated

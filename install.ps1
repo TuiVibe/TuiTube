@@ -1313,6 +1313,101 @@ function Test-StagedExecutable([string]$Path, [string]$Arguments, [string]$Label
     return $result.StdOut
 }
 
+function Get-AppProbe([string]$AppPath) {
+    $result = [pscustomobject]@{
+        Version = $null
+        Help = ''
+        VersionSucceeded = $false
+    }
+    if ($env:TUITUBE_TEST_ROOT) {
+        $probe = $env:TUITUBE_TEST_APP_PROBE
+        if ([string]::IsNullOrEmpty($probe)) { return $result }
+        if (-not [IO.Path]::IsPathRooted($probe) -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            return $result
+        }
+        $oldErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $helpOutput = & $probe $AppPath '--help' 2>$null
+        } catch {
+            return $result
+        } finally {
+            $ErrorActionPreference = $oldErrorActionPreference
+        }
+        $result.Help = (@($helpOutput | ForEach-Object { [string]$_ }) -join "`n")
+        $oldErrorActionPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $versionOutput = & $probe $AppPath '--version' 2>$null
+        } catch {
+            return $result
+        } finally {
+            $ErrorActionPreference = $oldErrorActionPreference
+        }
+        $result.VersionSucceeded = $true
+        $lines = @($versionOutput | ForEach-Object { [string]$_ })
+        if ($lines.Count -gt 0) {
+            $first = $lines[0].TrimEnd("`r")
+            if ($first -match '^TuiTube (.+)$') { $result.Version = $Matches[1] }
+        }
+        return $result
+    }
+    try {
+        $help = Invoke-TestProcess $AppPath '--help' (Split-Path -Parent $AppPath)
+        $result.Help = [string]$help.StdOut
+    } catch {
+        return $result
+    }
+    try {
+        $version = Invoke-TestProcess $AppPath '--version' (Split-Path -Parent $AppPath)
+        if ($version.ExitCode -eq 0) {
+            $result.VersionSucceeded = $true
+            $first = ([string]$version.StdOut).Trim() -split "`r?`n" | Select-Object -First 1
+            if ($first -match '^TuiTube (.+)$') { $result.Version = $Matches[1] }
+        }
+    } catch {
+    }
+    return $result
+}
+
+function Test-AppVersion([string]$AppPath, [string]$Label, [string]$Recovery) {
+    $probe = Get-AppProbe $AppPath
+    if ($probe.VersionSucceeded) {
+        if ($null -eq $probe.Version) {
+            Write-Err "$Label --version output was not 'TuiTube <version>'."
+            Fail 8 "$Label reported an invalid version" $Recovery
+        }
+        if ($probe.Version -ceq $script:ResolvedVersion) {
+            Write-Verify "$Label version matches $($script:ResolvedVersion)"
+            return $true
+        }
+        Write-Err "$Label reports 'TuiTube $($probe.Version)', expected 'TuiTube $($script:ResolvedVersion)'."
+        Fail 8 "$Label does not match release $($script:ResolvedVersion)" $Recovery
+    }
+    if ($probe.Help.Contains('--update') -and $probe.Help.Contains('--uninstall')) {
+        Write-Check "$Label predates --version; CLI update/uninstall support confirmed"
+        return $true
+    }
+    Write-Err "$Label lacks --version and does not advertise --update/--uninstall."
+    Fail 8 "$Label is not a compatible TuiTube build" $Recovery
+}
+
+function Test-InstalledMatchesRelease {
+    $app = Join-Path $script:InstallDir 'tuitube.exe'
+    if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { return $true }
+    $probe = Get-AppProbe $app
+    if ($probe.VersionSucceeded) {
+        if ($probe.Version -ceq $script:ResolvedVersion) { return $true }
+        $script:InstalledVersionReported = if ($null -ne $probe.Version) { "'TuiTube $($probe.Version)'" } else { 'an invalid version' }
+        return $false
+    }
+    if ($probe.Help.Contains('--update') -and $probe.Help.Contains('--uninstall')) {
+        return $true
+    }
+    $script:InstalledVersionReported = 'no version'
+    return $false
+}
+
 function Test-StagedSmoke {
     $testCommand = $env:TUITUBE_TEST_SMOKE_COMMAND
     if (-not [string]::IsNullOrEmpty($testCommand)) {
@@ -1335,6 +1430,7 @@ function Test-StagedSmoke {
         return
     }
     [void](Test-StagedExecutable (Join-Path $script:StagedApp 'tuitube.exe') '--help' 'Staged TuiTube')
+    [void](Test-AppVersion (Join-Path $script:StagedApp 'tuitube.exe') 'Staged TuiTube' 'Report the release; the archive binary is not the requested version.')
     Write-Verify 'Staged TuiTube --help smoke test passed'
 }
 
@@ -1356,6 +1452,7 @@ function Test-InstalledSmoke {
         return
     }
     [void](Test-StagedExecutable (Join-Path $script:InstallDir 'tuitube.exe') '--help' 'Installed TuiTube')
+    [void](Test-AppVersion (Join-Path $script:InstallDir 'tuitube.exe') 'Installed TuiTube' 'The previous install will be restored; report the release if the binary cannot run.')
     Write-Verify 'Installed TuiTube --help smoke test passed'
 }
 
@@ -2351,7 +2448,7 @@ function Invoke-Install {
         $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
         if (-not (Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.exe') -PathType Leaf)) {
             Write-Check "Manifest says $($script:ResolvedVersion) is installed, but tuitube.exe is missing; repairing"
-        } else {
+        } elseif (Test-InstalledMatchesRelease) {
             Write-Check "TuiTube $($script:ResolvedVersion) is already installed at $($script:InstallDir)"
             Test-InstalledSmoke
             $script:MutationStarted = $true
@@ -2450,6 +2547,8 @@ function Invoke-Install {
             $script:InstallSuccess = $true
             Write-Install 'Already installed; app files were not changed'
             return
+        } else {
+            Write-Check "Installed tuitube reports $($script:InstalledVersionReported); reinstalling $($script:ResolvedVersion)"
         }
     }
 
