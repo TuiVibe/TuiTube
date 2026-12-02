@@ -615,6 +615,16 @@ function Resolve-InstallerPaths {
     $script:YtdlpTarget = Join-Path $script:InstallDir 'yt-dlp.exe'
 }
 
+function Assert-PowerShellVersion {
+    # Invoke-WebRequest/Invoke-RestMethod require PowerShell 3.0+. Fail fast with a
+    # clear message instead of a confusing "term is not recognized" error mid-install.
+    $ver = $PSVersionTable.PSVersion
+    if ($null -eq $ver -or $ver.Major -lt 3) {
+        $shown = if ($null -ne $ver) { $ver.ToString() } else { 'unknown' }
+        Fail 3 "PowerShell $shown is too old" 'Install Windows Management Framework 5.1 (or run on Windows 10/11, which include it) and re-run the installer.'
+    }
+}
+
 function Assert-WindowsPlatform {
     if (-not [string]::IsNullOrEmpty($env:TUITUBE_TEST_ROOT)) {
         return
@@ -890,12 +900,30 @@ function Get-ExpectedChecksum([string]$SumsPath, [string]$Target) {
     return $digest
 }
 
+function Get-Sha256FileHash([string]$LiteralPath) {
+    # Get-FileHash requires PowerShell 4.0; fall back to .NET so updates keep
+    # working on older Windows PowerShell installs (returns uppercase hex like Get-FileHash).
+    if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) {
+        return (Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256).Hash
+    }
+    $sha = [System.Security.Cryptography.SHA256Managed]::Create()
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($LiteralPath)
+        $bytes = $sha.ComputeHash($stream)
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes)).Replace('-', '')
+}
+
 function Verify-Checksum([string]$FilePath, [string]$SumsPath, [string]$Name, [string]$Label) {
     $expected = Get-ExpectedChecksum $SumsPath $Name
     if ([string]::IsNullOrEmpty($expected)) {
         Fail 6 "No unique valid checksum for $Name" 'Verify SHA256SUMS.txt was published for this release; do not bypass verification.'
     }
-    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = (Get-Sha256FileHash $FilePath).ToLowerInvariant()
     if ($actual -ne $expected) {
         Fail 6 "$Label checksum mismatch" 'Delete the partial download and re-run; report the release if this persists.'
     }
@@ -1704,8 +1732,8 @@ function Prepare-Plugin {
                 }
             }
             $entry.Managed = $oldManaged
-            $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
-            $dstHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+            $srcHash = Get-Sha256FileHash $src
+            $dstHash = Get-Sha256FileHash $target
             if ($srcHash -eq $dstHash) {
                 $entry.Skip = $true
                 if ($oldManaged) {
@@ -1808,7 +1836,7 @@ function Install-StagedIcon {
     if ($script:OldManifestOk -and $null -ne $script:OldManifest -and
         $script:OldManifest.icon_managed -eq $true -and
         -not [string]::IsNullOrEmpty([string]$script:OldManifest.icon_sha256)) {
-        $newHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+        $newHash = (Get-Sha256FileHash $target).ToLowerInvariant()
         if ($newHash -ne [string]$script:OldManifest.icon_sha256) {
             Write-Install "Desktop icon updated at $target"
             return
@@ -2161,7 +2189,7 @@ function Write-Manifest {
         launcher_path = $(if ($script:LauncherManaged) { [string]$script:LauncherPath } else { '' })
         icon_managed = [bool]$script:IconAvailable
         icon_path = $(if ($script:IconAvailable) { [string]$script:IconPath } else { '' })
-        icon_sha256 = $(if ($script:IconAvailable -and (Test-Path -LiteralPath $script:IconPath -PathType Leaf)) { (Get-FileHash -LiteralPath $script:IconPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' })
+        icon_sha256 = $(if ($script:IconAvailable -and (Test-Path -LiteralPath $script:IconPath -PathType Leaf)) { (Get-Sha256FileHash $script:IconPath).ToLowerInvariant() } else { '' })
         managed_runtime_dlls = @($managedDllNames | Sort-Object -Unique)
         managed_files = @($managed | Sort-Object)
         preserved_files = @($script:PreservedFiles)
@@ -2368,7 +2396,7 @@ function Invoke-Uninstall {
         } elseif (-not (Test-Path -LiteralPath $ip -PathType Leaf)) {
             Write-Check "Desktop icon already absent: $ip"
         } else {
-            $actualHash = (Get-FileHash -LiteralPath $ip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actualHash = (Get-Sha256FileHash $ip).ToLowerInvariant()
             if (-not [string]::IsNullOrEmpty([string]$manifest.icon_sha256) -and
                 $actualHash -eq [string]$manifest.icon_sha256) {
                 Remove-Item -LiteralPath $ip -Force
@@ -2408,7 +2436,7 @@ function Invoke-DryRun {
     }
     Write-Check "Download tool: PowerShell Invoke-WebRequest"
     Write-Check "Archive extractor: System.IO.Compression.ZipFile"
-    Write-Check "Checksum tool: Get-FileHash SHA256"
+    Write-Check "Checksum tool: Get-Sha256FileHash SHA256"
     if (Test-CommandAvailable 'mpv') {
         Write-Check "mpv: present at $(Get-CommandPath 'mpv')"
     } elseif ($script:InstallMpv) {
@@ -2525,8 +2553,8 @@ function Invoke-Install {
                             }
                         }
                         $entry.Managed = $oldManaged
-                        $srcHash = (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash
-                        $dstHash = (Get-FileHash -LiteralPath $entry.Target -Algorithm SHA256).Hash
+                        $srcHash = Get-Sha256FileHash $entry.Source
+                        $dstHash = Get-Sha256FileHash $entry.Target
                         if ($srcHash -eq $dstHash) {
                             $entry.Skip = $true
                             if ($oldManaged) { $script:PluginManaged = $true; $script:PluginPaths += $entry.Target }
@@ -2638,6 +2666,7 @@ function Invoke-Main {
     try {
         Initialize-Color
         Initialize-Arguments
+        Assert-PowerShellVersion
         Assert-WindowsPlatform
         Resolve-InstallerPaths
         if ($script:Uninstall) {
