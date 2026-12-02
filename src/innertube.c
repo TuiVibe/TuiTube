@@ -1052,6 +1052,26 @@ bool innertube_parse_browse_json(const char *json, size_t len, MediaList *out_li
 
     yyjson_val *root = yyjson_doc_get_root(doc);
 
+    /* Capture the first ERROR alert (e.g. "This playlist type is unviewable.")
+       before the doc is freed; used below when no items could be parsed. */
+    char *error_alert_text = NULL;
+    yyjson_val *alerts = yyjson_obj_get(root, "alerts");
+    if (alerts && yyjson_is_arr(alerts)) {
+        size_t aidx, amax;
+        yyjson_val *alert;
+        yyjson_arr_foreach(alerts, aidx, amax, alert) {
+            yyjson_val *ar = yyjson_obj_get(alert, "alertRenderer");
+            if (!ar) continue;
+            yyjson_val *atype = yyjson_obj_get(ar, "type");
+            if (!atype || !yyjson_is_str(atype) ||
+                strcmp(yyjson_get_str(atype), "ERROR") != 0) {
+                continue;
+            }
+            error_alert_text = extract_text(yyjson_obj_get(ar, "text"));
+            if (error_alert_text) break;
+        }
+    }
+
     /* Extract heading from header or metadata */
     if (!out_list->heading) {
         yyjson_val *header = yyjson_obj_get(root, "header");
@@ -1127,6 +1147,13 @@ bool innertube_parse_browse_json(const char *json, size_t len, MediaList *out_li
     parse_continuation_contents(yyjson_obj_get(root, "continuationContents"), out_list);
     parse_continuation_array(yyjson_obj_get(root, "onResponseReceivedCommands"), out_list);
     yyjson_doc_free(doc);
+
+    if (out_list->count == 0 && error_alert_text) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", error_alert_text);
+        free(error_alert_text);
+        return false;
+    }
+    free(error_alert_text);
     return true;
 }
 
@@ -1348,6 +1375,13 @@ bool innertube_parse_ytdlp_json(const char *json, size_t len, MediaList *out_lis
     if (!entries || !yyjson_is_arr(entries)) {
         yyjson_doc_free(doc);
         return false;
+    }
+
+    if (!out_list->heading) {
+        yyjson_val *title = yyjson_obj_get(root, "title");
+        if (title && yyjson_is_str(title) && yyjson_get_str(title)[0]) {
+            out_list->heading = tt_strdup(yyjson_get_str(title));
+        }
     }
 
     size_t idx, max;
@@ -1923,6 +1957,59 @@ static bool search_ytdlp_fallback(const char *query, MediaList *out_list) {
     return ok;
 }
 
+/* YouTube system-generated playlist prefixes. RD/OL/UL mixes embed their seed
+   video id after the 2-letter prefix; LL (liked videos) does not. */
+static bool is_system_playlist_id(const char *playlist_id) {
+    if (!playlist_id || !playlist_id[0] || !playlist_id[1]) return false;
+    return strncmp(playlist_id, "RD", 2) == 0 ||
+           strncmp(playlist_id, "OL", 2) == 0 ||
+           strncmp(playlist_id, "UL", 2) == 0 ||
+           strncmp(playlist_id, "LL", 2) == 0;
+}
+
+static bool playlist_ytdlp_fallback(const char *playlist_id, MediaList *out_list) {
+    if (!playlist_id || !playlist_id[0] || !out_list) return false;
+
+    char *url = NULL;
+    if (is_system_playlist_id(playlist_id) && strncmp(playlist_id, "LL", 2) != 0) {
+        const char *seed = playlist_id + 2;
+        bool seed_ok = strlen(seed) >= 6;
+        if (seed_ok) {
+            for (const char *p = seed; *p; p++) {
+                char c = *p;
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+                    seed_ok = false;
+                    break;
+                }
+            }
+        }
+        if (seed_ok) {
+            url = tt_asprintf("https://www.youtube.com/watch?v=%s&list=%s",
+                              seed, playlist_id);
+        }
+    }
+    if (!url) {
+        url = tt_asprintf("https://www.youtube.com/playlist?list=%s", playlist_id);
+    }
+    if (!url) return false;
+
+    const char *argv[] = {
+        g_innertube_ytdlp_path, "--flat-playlist", "--dump-single-json", url, NULL
+    };
+    StrBuf sb;
+    sb_init(&sb);
+    bool spawn_ok = tt_spawn_capture_stdout(argv, INNERTUBE_MAX_JSON, &sb);
+    free(url);
+
+    bool ok = false;
+    if (spawn_ok && sb.len > 0) {
+        ok = innertube_parse_ytdlp_json(sb.data, sb.len, out_list);
+    }
+    sb_free(&sb);
+    return ok;
+}
+
 bool innertube_search(CURL *curl, const char *query, SearchFilter filter,
                       const char *continuation, MediaList *out_list,
                       char *err_buf, size_t err_cap) {
@@ -2008,6 +2095,24 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
             http_response_free(&fresp);
         }
         yyjson_mut_doc_free(fdoc);
+    }
+
+    /* yt-dlp fallback for playlist browses Innertube cannot serve (e.g. auto-generated
+       Mix playlists, which fail with an "unviewable playlist" alert). Runs only on the
+       first page, after the continuation-follow retry, when the browse failed or was
+       empty with an error already recorded — never for UC* channel tabs. */
+    if ((!continuation || !continuation[0]) && browse_id &&
+        strncmp(browse_id, "VL", 2) == 0 && out_list->count == 0 &&
+        (!ok || (err_buf && err_cap && err_buf[0]))) {
+        const char *pid = browse_id + 2;
+        if (playlist_ytdlp_fallback(pid, out_list)) {
+            if (err_buf && err_cap) err_buf[0] = '\0';
+            ok = true;
+        } else if (err_buf && err_cap && !err_buf[0] &&
+                   strncmp(pid, "RD", 2) == 0) {
+            snprintf(err_buf, err_cap,
+                     "Playlist unavailable (install yt-dlp for Mix playlists)");
+        }
     }
 
     if (ok && browse_id && strncmp(browse_id, "UC", 2) == 0) {

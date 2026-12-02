@@ -410,6 +410,106 @@ static void test_innertube_search_browse_next_json(void) {
     media_list_free(&ml);
 }
 
+static void test_browse_alerts_and_ytdlp_title(void) {
+    char err[256] = {0};
+    MediaList ml;
+
+    /* ERROR alert with no contents: parse fails and surfaces the alert text */
+    const char *alert_err_json =
+        "{"
+        "  \"alerts\": [{\"alertRenderer\": {"
+        "    \"type\": \"ERROR\","
+        "    \"text\": {\"runs\": [{\"text\": \"This playlist type is \"}, {\"text\": \"unviewable.\"}]}"
+        "  }}]"
+        "}";
+    media_list_init(&ml);
+    err[0] = '\0';
+    assert(!innertube_parse_browse_json(alert_err_json, strlen(alert_err_json), &ml, err, sizeof(err)));
+    assert(ml.count == 0);
+    assert(strstr(err, "unviewable") != NULL);
+    media_list_free(&ml);
+
+    /* ERROR alert with simpleText form */
+    const char *alert_simple_json =
+        "{"
+        "  \"alerts\": [{\"alertRenderer\": {"
+        "    \"type\": \"ERROR\","
+        "    \"text\": {\"simpleText\": \"This playlist is private.\"}"
+        "  }}]"
+        "}";
+    media_list_init(&ml);
+    err[0] = '\0';
+    assert(!innertube_parse_browse_json(alert_simple_json, strlen(alert_simple_json), &ml, err, sizeof(err)));
+    assert(strcmp(err, "This playlist is private.") == 0);
+    media_list_free(&ml);
+
+    /* INFO alert: parse behavior unchanged (success, empty list, no error) */
+    const char *alert_info_json =
+        "{"
+        "  \"alerts\": [{\"alertRenderer\": {"
+        "    \"type\": \"INFO\","
+        "    \"text\": {\"runs\": [{\"text\": \"Some info message\"}]}"
+        "  }}]"
+        "}";
+    media_list_init(&ml);
+    err[0] = '\0';
+    assert(innertube_parse_browse_json(alert_info_json, strlen(alert_info_json), &ml, err, sizeof(err)));
+    assert(ml.count == 0);
+    assert(err[0] == '\0');
+    media_list_free(&ml);
+
+    /* ERROR alert plus valid contents: items win, parse succeeds, no error */
+    const char *alert_with_items_json =
+        "{"
+        "  \"alerts\": [{\"alertRenderer\": {"
+        "    \"type\": \"ERROR\","
+        "    \"text\": {\"simpleText\": \"Partial failure\"}"
+        "  }}],"
+        "  \"contents\": {\"twoColumnBrowseResultsRenderer\": {\"tabs\": [{\"tabRenderer\": {\"selected\": true, \"content\": {"
+        "    \"richGridRenderer\": {\"contents\": ["
+        "      {\"richItemRenderer\": {\"content\": {\"videoRenderer\": {\"videoId\": \"avc01\", \"title\": {\"simpleText\": \"Alert Content Video\"}}}}}"
+        "    ]}"
+        "  }}}]}}"
+        "}";
+    media_list_init(&ml);
+    err[0] = '\0';
+    assert(innertube_parse_browse_json(alert_with_items_json, strlen(alert_with_items_json), &ml, err, sizeof(err)));
+    assert(ml.count == 1);
+    assert(strcmp(ml.items[0].id, "avc01") == 0);
+    assert(err[0] == '\0');
+    media_list_free(&ml);
+
+    /* yt-dlp JSON with root title: heading adopted when NULL */
+    const char *ytdlp_title_json =
+        "{"
+        "  \"title\": \"Mix - Seed Artist - Seed Song\","
+        "  \"entries\": ["
+        "    {\"id\": \"mix01\", \"title\": \"Mix Entry One\"},"
+        "    {\"id\": \"mix02\", \"title\": \"Mix Entry Two\"}"
+        "  ]"
+        "}";
+    media_list_init(&ml);
+    assert(innertube_parse_ytdlp_json(ytdlp_title_json, strlen(ytdlp_title_json), &ml));
+    assert(ml.count == 2);
+    assert(ml.heading && strcmp(ml.heading, "Mix - Seed Artist - Seed Song") == 0);
+    media_list_free(&ml);
+
+    /* Pre-set heading is not overridden */
+    media_list_init(&ml);
+    ml.heading = tt_strdup("Preset Heading");
+    assert(innertube_parse_ytdlp_json(ytdlp_title_json, strlen(ytdlp_title_json), &ml));
+    assert(ml.heading && strcmp(ml.heading, "Preset Heading") == 0);
+    media_list_free(&ml);
+
+    /* yt-dlp JSON without root title: no heading fabricated */
+    const char *ytdlp_no_title_json =
+        "{\"entries\": [{\"id\": \"nt01\", \"title\": \"No Title Entry\"}]}";
+    media_list_init(&ml);
+    assert(innertube_parse_ytdlp_json(ytdlp_no_title_json, strlen(ytdlp_no_title_json), &ml));
+    assert(ml.heading == NULL);
+    media_list_free(&ml);
+}
+
 static void test_rss_and_feed_filtering(void) {
     const char *xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -3381,6 +3481,7 @@ int main(void) {
     RUN_TEST(test_search_params_encoding);
     RUN_TEST(test_url_parsing);
     RUN_TEST(test_innertube_search_browse_next_json);
+    RUN_TEST(test_browse_alerts_and_ytdlp_title);
     RUN_TEST(test_rss_and_feed_filtering);
     RUN_TEST(test_config_theme_and_keybindings);
     RUN_TEST(test_player_format_mapping);
