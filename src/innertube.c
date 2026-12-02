@@ -1998,8 +1998,13 @@ static bool playlist_ytdlp_fallback(const char *playlist_id, MediaList *out_list
     }
     if (!url) return false;
 
+    /* Cap extraction at 50 entries: auto-generated Mixes (RD*) are endless
+       playlists, so yt-dlp otherwise pages through dozens of serial continuation
+       API requests (observed 12+s for a single Mix). 50 entries is already
+       roughly 3 hours of continuous playback and loads in ~3s. */
     const char *argv[] = {
-        g_innertube_ytdlp_path, "--flat-playlist", "--dump-single-json", url, NULL
+        g_innertube_ytdlp_path, "--flat-playlist", "--playlist-end", "50",
+        "--dump-single-json", url, NULL
     };
     StrBuf sb;
     sb_init(&sb);
