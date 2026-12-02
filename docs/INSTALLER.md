@@ -228,7 +228,7 @@ prompted for update when upstream changed (default Yes); a package-manager-manag
 reported with the command to run and is never modified; external copies are left alone.
 Update mode never installs or upgrades system packages, including missing dependencies.
 
-The hard-coded fallback tag (`v0.1.2`) is used only when both the releases API and
+The hard-coded fallback tag (`v0.1.3`) is used only when both the releases API and
 Atom feed fail. Maintainers should update it at release time. Normal resolution does not
 depend on it.
 
