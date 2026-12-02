@@ -266,7 +266,9 @@ function Test-HappyPath {
 function New-AppProbe([string]$CaseDir, [string]$Mode, [string]$Version = 'v0.1.0-test') {
     $path = Join-Path $CaseDir 'app-probe.ps1'
     $expectedFile = Join-Path $CaseDir 'expected-version.txt'
-    $installed = "`$args[0] -notmatch '\\.staging\\.'"
+    # Match the '.staging.' infix literally; '\\\\.' would mean a backslash
+    # followed by any character, which never matches 'TuiTube.staging.<guid>'.
+    $installed = "`$args[0] -notmatch '\.staging\.'"
     $versionBody = if ($Mode -eq 'match') {
         $escapedFile = $expectedFile -replace "'", "''"
         "`$expected = [IO.File]::ReadAllText('$escapedFile').Trim()`r`nWrite-Output ('TuiTube ' + `$expected)`r`n"
