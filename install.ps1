@@ -2777,7 +2777,14 @@ function Invoke-Main {
     } finally {
         Cleanup
     }
-    exit $script:ExitCode
+    # When piped via `irm ... | iex` there is no script file ($PSCommandPath is empty)
+    # and a bare `exit` would close the user's interactive console window. Only exit
+    # the process when running as a file; in the host set LASTEXITCODE instead so
+    # scripted callers can still inspect the result.
+    if ($PSCommandPath) {
+        exit $script:ExitCode
+    }
+    $global:LASTEXITCODE = $script:ExitCode
 }
 
 Invoke-Main
