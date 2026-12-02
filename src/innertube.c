@@ -206,6 +206,10 @@ bool innertube_parse_input_url(const char *input, ParsedUrl *out) {
     if (strncmp(p, "watch", 5) == 0 && (p[5] == '?' || p[5] == '/')) {
         const char *q = strchr(p, '?');
         if (q) {
+            const char *l = strstr(q, "list=");
+            if (l && (l == q + 1 || l[-1] == '&')) {
+                copy_id_token(l + 5, out->list_id, sizeof(out->list_id));
+            }
             const char *v = strstr(q, "v=");
             if (v && (v == q + 1 || v[-1] == '&')) {
                 copy_id_token(v + 2, out->id, sizeof(out->id));
@@ -2108,10 +2112,11 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
         if (playlist_ytdlp_fallback(pid, out_list)) {
             if (err_buf && err_cap) err_buf[0] = '\0';
             ok = true;
-        } else if (err_buf && err_cap && !err_buf[0] &&
-                   strncmp(pid, "RD", 2) == 0) {
+        } else if (err_buf && err_cap && strncmp(pid, "RD", 2) == 0) {
+            /* err_buf usually already carries the raw alert text (e.g. "This playlist
+               type is unviewable."); replace it with the actionable guidance. */
             snprintf(err_buf, err_cap,
-                     "Playlist unavailable (install yt-dlp for Mix playlists)");
+                     "Mix playlist requires yt-dlp: install yt-dlp or reinstall TuiTube with the bundled archive");
         }
     }
 

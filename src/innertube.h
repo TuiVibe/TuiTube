@@ -48,6 +48,7 @@ typedef enum {
 typedef struct {
     ParsedUrlKind kind;
     char id[128];
+    char list_id[128];
     char resolved_url[256];
     bool prefer_live_tab;
 } ParsedUrl;

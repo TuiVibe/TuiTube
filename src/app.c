@@ -514,7 +514,14 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
 
     ParsedUrl parsed;
     if (innertube_parse_input_url(query, &parsed)) {
-        if (parsed.kind == URL_VIDEO) {
+        if (parsed.kind == URL_VIDEO && parsed.list_id[0]) {
+            /* Shared playlist links (e.g. YouTube Mixes) are watch+list URLs:
+               open the playlist view instead of just the single video. */
+            char *vl = tt_asprintf("VL%s", parsed.list_id);
+            submit_browse(app, vl, NULL, NULL, "Playlist", false, push_nav);
+            free(vl);
+            return;
+        } else if (parsed.kind == URL_VIDEO) {
             submit_next(app, parsed.id, NULL, true, false, push_nav);
             return;
         } else if (parsed.kind == URL_PLAYLIST) {

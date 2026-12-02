@@ -240,9 +240,23 @@ static void test_url_parsing(void) {
 
     assert(innertube_parse_input_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42", &u));
     assert(u.kind == URL_VIDEO && strcmp(u.id, "dQw4w9WgXcQ") == 0);
+    assert(u.list_id[0] == '\0');
+
+    assert(innertube_parse_input_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&start_radio=1", &u));
+    assert(u.kind == URL_VIDEO && strcmp(u.id, "dQw4w9WgXcQ") == 0);
+    assert(strcmp(u.list_id, "RDdQw4w9WgXcQ") == 0);
+
+    assert(innertube_parse_input_url("https://www.youtube.com/watch?list=RDdQw4w9WgXcQ&v=dQw4w9WgXcQ", &u));
+    assert(u.kind == URL_VIDEO && strcmp(u.id, "dQw4w9WgXcQ") == 0);
+    assert(strcmp(u.list_id, "RDdQw4w9WgXcQ") == 0);
+
+    assert(innertube_parse_input_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ", &u));
+    assert(u.kind == URL_VIDEO && strcmp(u.id, "dQw4w9WgXcQ") == 0);
+    assert(u.list_id[0] == '\0');
 
     assert(innertube_parse_input_url("https://youtu.be/abc123XYZ_-?si=foo", &u));
     assert(u.kind == URL_VIDEO && strcmp(u.id, "abc123XYZ_-") == 0);
+    assert(u.list_id[0] == '\0');
 
     assert(innertube_parse_input_url("https://youtube.com/shorts/shortVid123", &u));
     assert(u.kind == URL_VIDEO && strcmp(u.id, "shortVid123") == 0);
