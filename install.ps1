@@ -903,7 +903,9 @@ function Get-ExpectedChecksum([string]$SumsPath, [string]$Target) {
 function Get-Sha256FileHash([string]$LiteralPath) {
     # Get-FileHash requires PowerShell 4.0; fall back to .NET so updates keep
     # working on older Windows PowerShell installs (returns uppercase hex like Get-FileHash).
-    if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) {
+    # TUITUBE_TEST_NO_GETFILEHASH forces the fallback for tests.
+    if ([string]::IsNullOrEmpty($env:TUITUBE_TEST_NO_GETFILEHASH) -and
+        (Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {
         return (Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256).Hash
     }
     $sha = [System.Security.Cryptography.SHA256Managed]::Create()

@@ -1,8 +1,9 @@
 name: CI
 
+# Run on every push to any branch: prefix enumeration silently skips CI for
+# branch names outside the list (as happened with fix/** branches before this).
 on:
   push:
-    branches: [main, master, 'feat/**']
   pull_request:
 
 jobs:

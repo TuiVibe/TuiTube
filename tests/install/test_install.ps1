@@ -431,6 +431,24 @@ function Test-ChecksumMismatch {
     Assert-Equal 'checksum mismatch preserves app' $shaBefore $shaAfter
 }
 
+function Test-Sha256FallbackWithoutGetFileHash {
+    # Simulates PowerShell installs lacking Get-FileHash (pre-4.0): the .NET
+    # fallback must verify checksums correctly, both accepting valid sums and
+    # rejecting corrupted ones.
+    $case = Setup-Case 'sha-fallback'
+    $old = $env:TUITUBE_TEST_NO_GETFILEHASH
+    try {
+        $env:TUITUBE_TEST_NO_GETFILEHASH = '1'
+        Assert-Exit 'fallback install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
+        Assert-True 'fallback install places app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe'))
+        New-Release 'v0.2.0-test' (Join-Path $case 'release')
+        [IO.File]::WriteAllText((Join-Path $case 'release\SHA256SUMS.txt'), ('0' * 64) + '  tuitube-windows-x64-bundled.zip' + "`n")
+        Assert-Exit 'fallback mismatch still exits 6' 6 { Invoke-Installer @('-Version','v0.2.0-test') }
+    } finally {
+        $env:TUITUBE_TEST_NO_GETFILEHASH = $old
+    }
+}
+
 function Test-MissingArchive {
     $case = Setup-Case 'missing-archive'
     Assert-Exit 'seed install' 0 { Invoke-Installer @('-Version','v0.1.0-test') }
@@ -933,6 +951,7 @@ try {
     Test-PromptFallbackWithoutInput
     Test-PromptReinstallDeclineLauncherPreserves
     Test-ChecksumMismatch
+    Test-Sha256FallbackWithoutGetFileHash
     Test-MissingArchive
     Test-SmokeRollback
     Test-UninstallPreservesData
