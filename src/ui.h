@@ -32,6 +32,7 @@ typedef struct {
     void (*on_show_history)(void *ctx);
     void (*on_select_item)(void *ctx, size_t index);
     void (*on_activate_item)(void *ctx, size_t index);
+    void (*on_play_playlist)(void *ctx);
     void (*on_download_video)(void *ctx);
     void (*on_view_channel)(void *ctx);
     void (*on_view_recommended)(void *ctx);

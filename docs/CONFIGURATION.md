@@ -175,9 +175,9 @@ Each entry in `"key_bindings"` has the form:
 { "action": "show_feed", "mod": "CTRL-SHIFT", "key": "F" }
 ```
 
-### Supported `action` Names (24)
+### Supported `action` Names (25)
 
-- **App & Playback:** `quit`, `play_video`, `download_video`
+- **App & Playback:** `quit`, `play_video`, `play_playlist`, `download_video`
 - **Navigation & Views:** `view_user_videos`, `view_recommended_videos`, `next_page`, `show_favorites`, `show_feed`, `show_history`, `navigate_back`, `focus_search_input`, `focus_playlist`, `toggle_help`
 - **Favorites & Clipboard:** `add_favorites`, `copy_video_url`, `copy_video_title`, `copy_video_description`
 - **Themes & Cache:** `set_dark_theme`, `set_light_theme`, `set_yuuka_theme`, `set_custom_theme`, `clear_thumbnail_cache`

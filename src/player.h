@@ -25,6 +25,8 @@ void player_check_deps(const TuiTubeConfig *cfg, bool *out_has_player, bool *out
 char *player_resolve_ytdlp_path(const TuiTubeConfig *cfg, bool *out_needs_mpv_opt);
 bool player_build_mpv_ytdl_script_opt(const TuiTubeConfig *cfg, char *out, size_t out_cap);
 
+bool player_build_playback_url(const MediaItem *item, char *out, size_t out_cap);
+
 bool player_reuse_token_valid(const char *token);
 bool player_state_path_for(const TuiTubeConfig *cfg, char *out, size_t out_cap);
 bool player_reuse_state_write_for_test(const TuiTubeConfig *cfg, const char *endpoint,

@@ -85,6 +85,7 @@ typedef enum {
     HIT_DETAIL_THUMB,
     HIT_DETAIL_AUTHOR,
     HIT_ACT_PLAY,
+    HIT_ACT_PLAYLIST,
     HIT_ACT_DOWNLOAD,
     HIT_ACT_CHANNEL,
     HIT_ACT_RECOMMENDED,
@@ -102,6 +103,7 @@ typedef enum {
 
 typedef enum {
     CTX_ACT_PLAY = 0,
+    CTX_ACT_PLAYLIST,
     CTX_ACT_DOWNLOAD,
     CTX_ACT_CHANNEL,
     CTX_ACT_RECOMMENDED,
@@ -137,7 +139,7 @@ typedef struct {
     Rect splitter;
     Rect right_pane;
     Rect detail_thumb, detail_author;
-    Rect act_play, act_download, act_channel, act_recommended, act_fav, act_copy;
+    Rect act_play, act_playlist, act_download, act_channel, act_recommended, act_fav, act_copy;
     Rect desc_area, desc_scrollbar;
     Rect status_bar;
     Rect help_modal_box, help_close_btn;
@@ -797,6 +799,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
         L->detail_thumb = prev.detail_thumb;
         L->detail_author = prev.detail_author;
         L->act_play = prev.act_play;
+        L->act_playlist = prev.act_playlist;
         L->act_download = prev.act_download;
         L->act_channel = prev.act_channel;
         L->act_recommended = prev.act_recommended;
@@ -1358,7 +1361,8 @@ static Rect desc_scrollbar_thumb_rect(const UiState *ui, Rect track) {
 }
 
 static void compute_right_action_rects(const UiState *ui, const Layout *L, const MediaItem *item,
-                                       double top_y, Rect *play_r, Rect *dl_r, Rect *chan_r,
+                                       double top_y, Rect *play_r, Rect *playlist_r, Rect *dl_r,
+                                       Rect *chan_r,
                                        Rect *rec_r, Rect *fav_r, Rect *copy_r, double *out_next_y) {
     double rx = L->right_pane.x + SP_LG;
     double rw = L->right_pane.w - SP_LG * 2.0;
@@ -1371,6 +1375,15 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
     double w_play = measure_btn_width(ui, true, play_lbl, 76.0);
     *play_r = (Rect){x, y, w_play, bh};
     x += w_play + gap;
+
+    if (item->kind == ITEM_PLAYLIST) {
+        double w_pll = measure_btn_width(ui, true, "Play", 76.0);
+        if (x + w_pll > rx + rw) { x = rx; y += bh + gap; }
+        *playlist_r = (Rect){x, y, w_pll, bh};
+        x += w_pll + gap;
+    } else {
+        *playlist_r = (Rect){0};
+    }
 
     if (item->kind == ITEM_VIDEO) {
         double dl_prog = -1.0;
@@ -1654,6 +1667,7 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     L->detail_thumb = (Rect){0};
     L->detail_author = (Rect){0};
     L->act_play = (Rect){0};
+    L->act_playlist = (Rect){0};
     L->act_download = (Rect){0};
     L->act_channel = (Rect){0};
     L->act_recommended = (Rect){0};
@@ -1820,13 +1834,17 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     /* Action buttons */
     double desc_y = y;
     compute_right_action_rects(ui, L, item, y,
-                               &L->act_play, &L->act_download, &L->act_channel,
+                               &L->act_play, &L->act_playlist, &L->act_download, &L->act_channel,
                                &L->act_recommended, &L->act_fav,
                                &L->act_copy, &desc_y);
 
     draw_button_ex(cr, ui, L->act_play, ICON_PLAY,
                    item->kind == ITEM_VIDEO ? "Play" : "Open",
                    HIT_ACT_PLAY, false, true, true);
+    if (L->act_playlist.w > 0) {
+        draw_button_ex(cr, ui, L->act_playlist, ICON_PLAYLIST, "Play",
+                       HIT_ACT_PLAYLIST, false, true, false);
+    }
     if (L->act_download.w > 0) {
         double dl_prog = -1.0;
         bool dl_active = player_get_download_progress(item->id, &dl_prog);
@@ -2197,6 +2215,12 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
              item->kind == ITEM_VIDEO ? "Play Video" : "Open");
     m->icons[c++] = ICON_PLAY;
 
+    if (item->kind == ITEM_PLAYLIST) {
+        m->actions[c] = CTX_ACT_PLAYLIST;
+        snprintf(m->labels[c], sizeof(m->labels[c]), "Play Playlist");
+        m->icons[c++] = ICON_PLAYLIST;
+    }
+
     if (item->kind == ITEM_VIDEO) {
         m->actions[c] = CTX_ACT_DOWNLOAD;
         snprintf(m->labels[c], sizeof(m->labels[c]), "Download Video");
@@ -2351,6 +2375,7 @@ static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
     static const struct HelpRow rows[] = {
         {ACT_FOCUS_SEARCH_INPUT, "/", "Focus search bar"},
         {ACT_PLAY_VIDEO, "Enter", "Play video / Open channel or playlist"},
+        {ACT_PLAY_PLAYLIST, "", "Play whole playlist in player"},
         {ACT_DOWNLOAD_VIDEO, "Ctrl+S", "Download selected video"},
         {ACT_NAV_BACK, "Alt+Left", "Navigate back in history"},
         {ACT_SHOW_FEED, "Ctrl+R", "Open Subscription Feed"},
@@ -2883,6 +2908,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
         if (pt_in_rect(x, y, L->detail_thumb)) return HIT_DETAIL_THUMB;
         if (pt_in_rect(x, y, L->detail_author)) return HIT_DETAIL_AUTHOR;
         if (pt_in_rect(x, y, L->act_play)) return HIT_ACT_PLAY;
+        if (pt_in_rect(x, y, L->act_playlist)) return HIT_ACT_PLAYLIST;
         if (pt_in_rect(x, y, L->act_download)) return HIT_ACT_DOWNLOAD;
         if (pt_in_rect(x, y, L->act_channel)) return HIT_ACT_CHANNEL;
         if (pt_in_rect(x, y, L->act_recommended)) return HIT_ACT_RECOMMENDED;
@@ -2966,6 +2992,7 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
         case HIT_DETAIL_THUMB:
         case HIT_DETAIL_AUTHOR:
         case HIT_ACT_PLAY:
+        case HIT_ACT_PLAYLIST:
         case HIT_ACT_CHANNEL:
         case HIT_ACT_RECOMMENDED:
         case HIT_ACT_FAVORITE:
@@ -3083,9 +3110,11 @@ static void copy_item_field(UiState *ui, int which) {
     if (!it) return;
     if (which == 0) {
         char url[160];
-        if (it->kind == ITEM_VIDEO) snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", it->id);
-        else if (it->kind == ITEM_CHANNEL) snprintf(url, sizeof(url), "https://www.youtube.com/channel/%s", it->id);
-        else snprintf(url, sizeof(url), "https://www.youtube.com/playlist?list=%s", it->id);
+        if (it->kind == ITEM_CHANNEL) {
+            snprintf(url, sizeof(url), "https://www.youtube.com/channel/%s", it->id);
+        } else if (!player_build_playback_url(it, url, sizeof(url))) {
+            return;
+        }
         wayland_clipboard_copy(ui->wl, url);
         ui_set_status(ui, "Copied URL to clipboard");
     } else if (which == 1) {
@@ -3139,6 +3168,9 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
             if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
                 ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
             }
+            break;
+        case CTX_ACT_PLAYLIST:
+            if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
             break;
         case CTX_ACT_DOWNLOAD:
             if (ui->cbs.on_download_video) ui->cbs.on_download_video(ui->user_ctx);
@@ -3443,6 +3475,9 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
                 ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
             }
             break;
+        case HIT_ACT_PLAYLIST:
+            if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
+            break;
         case HIT_ACT_DOWNLOAD:
             if (ui->cbs.on_download_video) ui->cbs.on_download_video(ui->user_ctx);
             break;
@@ -3585,6 +3620,9 @@ static void execute_action(UiState *ui, KeyAction act) {
             if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
                 ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
             }
+            break;
+        case ACT_PLAY_PLAYLIST:
+            if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
             break;
         case ACT_DOWNLOAD_VIDEO:
             if (ui->cbs.on_download_video) ui->cbs.on_download_video(ui->user_ctx);

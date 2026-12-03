@@ -169,6 +169,7 @@ KeyAction config_action_from_string(const char *s) {
         {"focus_playlist", ACT_FOCUS_PLAYLIST},
         {"navigate_back", ACT_NAV_BACK},
         {"toggle_help", ACT_TOGGLE_HELP},
+        {"play_playlist", ACT_PLAY_PLAYLIST},
     };
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
         if (strcmp(s, map[i].name) == 0) return map[i].act;

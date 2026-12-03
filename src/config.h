@@ -66,7 +66,8 @@ typedef enum {
     ACT_FOCUS_SEARCH_INPUT,
     ACT_FOCUS_PLAYLIST,
     ACT_NAV_BACK,
-    ACT_TOGGLE_HELP
+    ACT_TOGGLE_HELP,
+    ACT_PLAY_PLAYLIST
 } KeyAction;
 
 enum {

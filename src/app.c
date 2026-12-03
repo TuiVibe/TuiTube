@@ -790,6 +790,42 @@ static void cb_activate_item(void *ctx, size_t index) {
     }
 }
 
+static void cb_play_playlist(void *ctx) {
+    AppState *app = ctx;
+    const MediaItem *it = ui_get_detail_item(app->ui);
+    if (!it || it->kind != ITEM_PLAYLIST || !it->id[0]) {
+        ui_set_status(app->ui, "Select a playlist to play");
+        return;
+    }
+    char err[256] = {0};
+    if (app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err))) {
+        const char *pname = app->player_label[0]
+                                ? app->player_label
+                                : (app->cfg.player_path ? app->cfg.player_path : "mpv");
+        const char *ptitle = (it->title && it->title[0]) ? it->title : it->id;
+        bool warn_ytdlp = false;
+        bool has_custom_ytdlp = (app->cfg.ytdlp_path && app->cfg.ytdlp_path[0] != '\0');
+        if ((!app->player_label[0] && !is_vlc_player_name(pname)) || has_custom_ytdlp) {
+            bool has_ytdlp = true;
+            player_check_deps(&app->cfg, NULL, &has_ytdlp);
+            warn_ytdlp = !has_ytdlp;
+        }
+        if (warn_ytdlp && has_custom_ytdlp) {
+            ui_set_status(app->ui,
+                          "Launched %s: playlist %s (warning: ytdlp_path '%s' not found)",
+                          pname, ptitle, app->cfg.ytdlp_path);
+        } else if (warn_ytdlp) {
+            ui_set_status(app->ui,
+                          "Launched %s: playlist %s (warning: yt-dlp not found — install yt-dlp or set ytdlp_path)",
+                          pname, ptitle);
+        } else {
+            ui_set_status(app->ui, "Launched %s: playlist %s", pname, ptitle);
+        }
+    } else {
+        ui_set_status(app->ui, "%s", err[0] ? err : "Playback unavailable");
+    }
+}
+
 static void cb_download_video(void *ctx) {
     AppState *app = ctx;
     const MediaItem *it = ui_get_detail_item(app->ui);
@@ -1023,6 +1059,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_show_history = cb_show_history,
         .on_select_item = cb_select_item,
         .on_activate_item = cb_activate_item,
+        .on_play_playlist = cb_play_playlist,
         .on_download_video = cb_download_video,
         .on_view_channel = cb_view_channel,
         .on_view_recommended = cb_view_recommended,

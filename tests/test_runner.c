@@ -2062,6 +2062,107 @@ static void test_player_launch_argv_has_no_ipc_when_disabled(void) {
     config_free(&cfg);
 }
 
+static void test_player_playlist_playback_url(void) {
+    char url[128];
+
+    MediaItem vid = {0};
+    vid.kind = ITEM_VIDEO;
+    snprintf(vid.id, sizeof(vid.id), "dQw4w9WgXcQ");
+    assert(player_build_playback_url(&vid, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ") == 0);
+
+    MediaItem pl = {0};
+    pl.kind = ITEM_PLAYLIST;
+    snprintf(pl.id, sizeof(pl.id), "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf");
+    assert(player_build_playback_url(&pl, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf") == 0);
+
+    /* Defensive: VL-prefixed id is stripped. */
+    snprintf(pl.id, sizeof(pl.id), "VLPLabc123");
+    assert(player_build_playback_url(&pl, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/playlist?list=PLabc123") == 0);
+
+    /* Mixes use the seeded watch+list form (bare playlist?list= is unviewable). */
+    snprintf(pl.id, sizeof(pl.id), "RDdQw4w9WgXcQ");
+    assert(player_build_playback_url(&pl, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ") == 0);
+
+    /* System playlists without a valid seed fall back to the playlist form. */
+    snprintf(pl.id, sizeof(pl.id), "LLabcdef12345");
+    assert(player_build_playback_url(&pl, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/playlist?list=LLabcdef12345") == 0);
+    snprintf(pl.id, sizeof(pl.id), "RDab");
+    assert(player_build_playback_url(&pl, url, sizeof(url)));
+    assert(strcmp(url, "https://www.youtube.com/playlist?list=RDab") == 0);
+
+    /* Failure modes. */
+    assert(!player_build_playback_url(NULL, url, sizeof(url)));
+    MediaItem empty = {0};
+    empty.kind = ITEM_VIDEO;
+    assert(!player_build_playback_url(&empty, url, sizeof(url)));
+    char tiny[8];
+    assert(!player_build_playback_url(&vid, tiny, sizeof(tiny)));
+    assert(tiny[0] == '\0');
+
+    /* mpv argv for a playlist carries the playlist URL and yes-playlist. */
+    TuiTubeConfig cfg;
+    config_init_defaults(&cfg);
+    cfg.reuse_player = false;
+    snprintf(pl.id, sizeof(pl.id), "PLtest123");
+    pl.title = tt_strdup("Test Playlist");
+    char *argv[16] = {0};
+    size_t count = 0;
+    assert(player_build_launch_argv_for_test(&cfg, &pl, "mpv", false, argv, 16, &count));
+    bool saw_url = false, saw_yes_playlist = false;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(argv[i], "https://www.youtube.com/playlist?list=PLtest123") == 0) saw_url = true;
+        if (strcmp(argv[i], "--ytdl-raw-options-append=yes-playlist=") == 0) saw_yes_playlist = true;
+        free(argv[i]);
+    }
+    assert(saw_url);
+    assert(saw_yes_playlist);
+
+    /* Video argv unchanged: no playlist URL, no yes-playlist arg. */
+    memset(argv, 0, sizeof(argv));
+    vid.title = tt_strdup("Video");
+    assert(player_build_launch_argv_for_test(&cfg, &vid, "mpv", false, argv, 16, &count));
+    saw_url = false;
+    saw_yes_playlist = false;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(argv[i], "https://www.youtube.com/watch?v=dQw4w9WgXcQ") == 0) saw_url = true;
+        if (strstr(argv[i], "yes-playlist") != NULL) saw_yes_playlist = true;
+        free(argv[i]);
+    }
+    assert(saw_url);
+    assert(!saw_yes_playlist);
+
+    /* Reuse load command for a playlist uses the playlist URL + opts entry. */
+    char command[4096];
+    assert(player_build_reuse_load_command(&pl, &cfg, command, sizeof(command)));
+    assert(strstr(command, "https://www.youtube.com/playlist?list=PLtest123") != NULL);
+    assert(strstr(command, "yes-playlist=") != NULL);
+    yyjson_doc *doc = yyjson_read(command, strlen(command), 0);
+    assert(doc != NULL);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *cmd = yyjson_obj_get(root, "command");
+    assert(yyjson_is_arr(cmd));
+    yyjson_val *opts = yyjson_arr_get(cmd, 4);
+    assert(yyjson_is_obj(opts));
+    yyjson_val *raw = yyjson_obj_get(opts, "ytdl-raw-options-append");
+    assert(yyjson_is_str(raw));
+    assert(strcmp(yyjson_get_str(raw), "yes-playlist=") == 0);
+    yyjson_doc_free(doc);
+
+    /* Video reuse command must not carry yes-playlist. */
+    assert(player_build_reuse_load_command(&vid, &cfg, command, sizeof(command)));
+    assert(strstr(command, "yes-playlist") == NULL);
+    assert(strstr(command, "https://www.youtube.com/watch?v=dQw4w9WgXcQ") != NULL);
+
+    media_item_free_fields(&pl);
+    media_item_free_fields(&vid);
+    config_free(&cfg);
+}
+
 static void test_player_reuse_state_roundtrip(void) {
     char tmpdir[PATH_MAX];
     test_make_temp_dir("tuitube_test_reuse_state", tmpdir, sizeof(tmpdir));
@@ -3521,6 +3622,7 @@ int main(void) {
     RUN_TEST(test_player_launch_and_exe_resolution);
     RUN_TEST(test_player_reuse_helpers);
     RUN_TEST(test_player_reuse_command_and_config);
+    RUN_TEST(test_player_playlist_playback_url);
     RUN_TEST(test_player_reuse_state_roundtrip);
 #ifndef _WIN32
     RUN_TEST(test_player_reuse_owned_ipc);

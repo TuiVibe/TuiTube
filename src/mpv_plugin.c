@@ -473,7 +473,10 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
     }
 
     char url[128];
-    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
+    if (!player_build_playback_url(video, url, sizeof(url))) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid item");
+        return false;
+    }
 
     const char *title = player_video_title_for(video, cfg->original_titles);
     if (!title || !title[0]) title = video->id;
@@ -488,8 +491,8 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
     }
 #endif
 
-    char *opt_keys[4];
-    mpv_node opt_vals[4];
+    char *opt_keys[5];
+    mpv_node opt_vals[5];
     int opt_count = 0;
 
     opt_keys[opt_count] = "force-media-title";
@@ -517,6 +520,13 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
         opt_keys[opt_count] = "script-opts-append";
         opt_vals[opt_count].format = MPV_FORMAT_STRING;
         opt_vals[opt_count].u.string = ytdl_script_opt;
+        opt_count++;
+    }
+
+    if (video->kind == ITEM_PLAYLIST) {
+        opt_keys[opt_count] = "ytdl-raw-options-append";
+        opt_vals[opt_count].format = MPV_FORMAT_STRING;
+        opt_vals[opt_count].u.string = "yes-playlist=";
         opt_count++;
     }
 

@@ -395,8 +395,8 @@ bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig
         yyjson_mut_doc_free(doc);
         return false;
     }
-    char *url = tt_asprintf("https://www.youtube.com/watch?v=%s", video->id);
-    bool ok = url &&
+    char url[128];
+    bool ok = player_build_playback_url(video, url, sizeof(url)) &&
               yyjson_mut_arr_add_str(doc, cmd, "loadfile") &&
               yyjson_mut_arr_add_strcpy(doc, cmd, url) &&
               yyjson_mut_arr_add_str(doc, cmd, "replace") &&
@@ -412,7 +412,9 @@ bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig
     if (ok && has_script_opt) {
         ok = yyjson_mut_obj_add_str(doc, opts, "script-opts-append", ytdl_script_opt);
     }
-    free(url);
+    if (ok && video->kind == ITEM_PLAYLIST) {
+        ok = yyjson_mut_obj_add_str(doc, opts, "ytdl-raw-options-append", "yes-playlist=");
+    }
     if (!ok) {
         yyjson_mut_doc_free(doc);
         return false;
@@ -444,7 +446,7 @@ bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem
     if (out_count) *out_count = 0;
     if (!cfg || !video || !player || !argv || argv_cap == 0) return false;
     char url[128];
-    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
+    if (!player_build_playback_url(video, url, sizeof(url))) return false;
     char ytdl_fmt[512];
     player_map_video_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
                             ytdl_fmt, sizeof(ytdl_fmt));
@@ -472,7 +474,7 @@ bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem
         if (ok) argv[idx++] = tt_strdup(url);
         if (ok) argv[idx] = NULL;
     } else {
-        if (idx + 8 > argv_cap) ok = false;
+        if (idx + 10 > argv_cap) ok = false;
         if (ok) argv[idx++] = tt_strdup(player);
         if (ok) argv[idx++] = tt_strdup("--ytdl=yes");
         if (ok) argv[idx++] = tt_strdup("--force-window=immediate");
@@ -480,6 +482,9 @@ bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem
         if (ok) argv[idx++] = tt_strdup(arg_title_mpv);
         if (ok && arg_slang) argv[idx++] = tt_strdup(arg_slang);
         if (ok && arg_ytdl_path) argv[idx++] = tt_strdup(arg_ytdl_path);
+        if (ok && video->kind == ITEM_PLAYLIST) {
+            argv[idx++] = tt_strdup("--ytdl-raw-options-append=yes-playlist=");
+        }
         if (ok) argv[idx++] = tt_strdup(url);
         if (ok) argv[idx] = NULL;
     }
@@ -1370,6 +1375,54 @@ static bool make_cloexec_pipe(int fds[2]) {
 }
 #endif
 
+static bool playback_system_playlist_seed(const char *playlist_id, const char **out_seed) {
+    if (!playlist_id || !playlist_id[0] || !playlist_id[1]) return false;
+    if (strncmp(playlist_id, "LL", 2) == 0) return false;
+    if (strncmp(playlist_id, "RD", 2) != 0 && strncmp(playlist_id, "OL", 2) != 0 &&
+        strncmp(playlist_id, "UL", 2) != 0) {
+        return false;
+    }
+    const char *seed = playlist_id + 2;
+    if (strlen(seed) < 6) return false;
+    for (const char *p = seed; *p; p++) {
+        char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            return false;
+        }
+    }
+    if (out_seed) *out_seed = seed;
+    return true;
+}
+
+bool player_build_playback_url(const MediaItem *item, char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (!item || !item->id[0] || !out || out_cap == 0) return false;
+    const char *id = item->id;
+    int n;
+    if (item->kind == ITEM_PLAYLIST) {
+        if (strncmp(id, "VL", 2) == 0) id += 2;
+        if (!id[0]) return false;
+        /* YouTube marks system-generated playlists (RD/OL/UL mixes) as
+           "unviewable" for the bare playlist?list= form; yt-dlp only expands
+           them from a seeded watch URL (with --yes-playlist, which callers
+           pass via ytdl-raw-options). Mirror the innertube fallback logic. */
+        const char *seed = NULL;
+        if (playback_system_playlist_seed(id, &seed)) {
+            n = snprintf(out, out_cap, "https://www.youtube.com/watch?v=%s&list=%s", seed, id);
+        } else {
+            n = snprintf(out, out_cap, "https://www.youtube.com/playlist?list=%s", id);
+        }
+    } else {
+        n = snprintf(out, out_cap, "https://www.youtube.com/watch?v=%s", id);
+    }
+    if (n <= 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
                    char *err_buf, size_t err_cap) {
     if (!cfg || !video || !video->id[0]) {
@@ -1418,7 +1471,14 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         }
     }
     char url[128];
-    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", video->id);
+    if (!player_build_playback_url(video, url, sizeof(url))) {
+#ifdef _WIN32
+        free(resolved_player);
+#endif
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid item");
+        return false;
+    }
+    const bool is_playlist = (video->kind == ITEM_PLAYLIST);
 
     char ytdl_fmt[512];
     player_map_video_format(cfg->video_format, cfg->allow_hdr, cfg->all_codecs,
@@ -1479,6 +1539,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
         if (arg_ipc) argv_mpv[idx++] = arg_ipc;
         if (arg_marker) argv_mpv[idx++] = arg_marker;
+        if (is_playlist) argv_mpv[idx++] = "--ytdl-raw-options-append=yes-playlist=";
         argv_mpv[idx++] = url;
         argv_mpv[idx] = NULL;
         cmdline = tt_win32_build_cmdline(argv_mpv);
@@ -1653,6 +1714,7 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
             if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
             if (arg_ipc) argv_mpv[idx++] = arg_ipc;
             if (arg_marker) argv_mpv[idx++] = arg_marker;
+            if (is_playlist) argv_mpv[idx++] = (char *)"--ytdl-raw-options-append=yes-playlist=";
             argv_mpv[idx++] = url;
             argv_mpv[idx] = NULL;
             execvp(player, argv_mpv);
