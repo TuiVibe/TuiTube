@@ -35,10 +35,15 @@ jobs:
             libfontconfig-dev libcurl4-openssl-dev \
             libjpeg-dev libpng-dev
           git clone --depth 1 https://github.com/ibireme/yyjson.git /tmp/yyjson
+          # yyjson is linked statically into release binaries. Building it with
+          # per-function/data sections lets the final link's --gc-sections discard
+          # the large portions of yyjson TuiTube never calls (~120 KB smaller binaries).
           cmake -S /tmp/yyjson -B /tmp/yyjson/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" \
+            -DCMAKE_C_FLAGS_RELEASE="-O2" \
             -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build /tmp/yyjson/build -j"$(nproc)"
           sudo cmake --install /tmp/yyjson/build
