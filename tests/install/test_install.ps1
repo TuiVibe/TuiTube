@@ -442,6 +442,24 @@ function Test-PromptReinstallSkipsLauncherQuestion {
     Assert-True 'reinstall preserves managed ownership' ($manifest.launcher_managed -eq $true)
 }
 
+function Test-PromptReinstallManagedPluginNoRow {
+    $case = Setup-Case 'prompt-reinstall-managed-plugin'
+    Assert-Exit 'seed install with managed plugin' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+    $pluginDll = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll'
+    Assert-True 'seed installs plugin' (Test-Path -LiteralPath $pluginDll -PathType Leaf)
+    # Reinstall with an installer-managed plugin present: the plugin question must
+    # not be asked, and the summary must omit the plugin row entirely (a 'Skip'
+    # row would be misleading since the plugin stays installed).
+    # Answers: menu=Enter, proceed=Enter (plugin and launcher questions suppressed).
+    Assert-Exit 'managed-plugin reinstall prompt exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'reinstall skips plugin question when plugin already managed' (-not $out.Contains('do you want to also install the tuitube mpv-plugin?'))
+    Assert-True 'summary omits plugin row when plugin already managed' (-not $out.Contains('mpv plugin          '))
+    Assert-True 'plugin still installed after reinstall' (Test-Path -LiteralPath $pluginDll -PathType Leaf)
+    $manifest = Get-Manifest $case
+    Assert-True 'reinstall preserves plugin ownership' ($manifest.plugin_managed -eq $true)
+}
+
 # Install with a scrubbed PATH (no yt-dlp on PATH) so the bundled yt-dlp.exe is
 # installed as TuiTube-managed, then stage the yt-dlp download fixture the
 # interactive update flow needs when consent is given.
@@ -1060,6 +1078,7 @@ try {
     Test-FfmpegPromptNo
     Test-PromptFallbackWithoutInput
     Test-PromptReinstallSkipsLauncherQuestion
+    Test-PromptReinstallManagedPluginNoRow
     Test-UpdatePromptFlow
     Test-UpdatePromptYtdlpDecline
     Test-UpdateMenuOperation

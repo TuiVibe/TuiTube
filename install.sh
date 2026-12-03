@@ -3269,7 +3269,10 @@ main() {
             prompt_print ''
             prompt_print 'Installation summary:'
             print_summary_row 'Operation' 'Install'
-            if [ "$MPV_PRESENT" -eq 1 ]; then
+            # No plugin row when the manifest already records an installer-managed
+            # plugin: there is nothing to decide and 'Skip' would be misleading
+            # (the plugin stays installed).
+            if [ "$MPV_PRESENT" -eq 1 ] && [ "$OLD_PLUGIN_MANAGED" -ne 1 ]; then
                 if [ "$INSTALL_PLUGIN" -eq 1 ]; then
                     print_summary_row 'mpv plugin' 'Install'
                 else

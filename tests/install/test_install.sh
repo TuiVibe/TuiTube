@@ -535,6 +535,36 @@ test_prompt_reinstall_skips_launcher_question() {
     fi
 }
 
+test_prompt_reinstall_managed_plugin_no_row() {
+    setup_case prompt-reinstall-managed-plugin
+    check_ok "seed install with managed plugin" run_installer --install-plugin --version v0.1.0-test
+    check "seed installs plugin" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
+    # Reinstall with an installer-managed plugin present: the plugin question must
+    # not be asked, and the summary must omit the plugin row entirely (a 'Skip'
+    # row would be misleading since the plugin stays installed).
+    # Answers: menu=Enter, proceed=Enter (plugin and launcher questions suppressed).
+    write_prompt_input '
+
+'
+    check_ok "managed-plugin reinstall prompt exits zero" run_installer_prompt --version v0.1.0-test
+    if grep -q 'mpv-plugin?' "$CASE/out"; then
+        not_ok "reinstall skips plugin question when plugin already managed"
+    else
+        ok "reinstall skips plugin question when plugin already managed"
+    fi
+    if grep -q 'mpv plugin      ' "$CASE/out"; then
+        not_ok "summary omits plugin row when plugin already managed"
+    else
+        ok "summary omits plugin row when plugin already managed"
+    fi
+    check "plugin still installed after reinstall" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
+    if grep -q '"plugin_managed": true' "$CASE/root/data/tuitube/.tuitube-install.json"; then
+        ok "reinstall preserves plugin ownership"
+    else
+        not_ok "reinstall preserves plugin ownership"
+    fi
+}
+
 test_upgrade_preserves_user_files() {
     setup_case upgrade
     check_ok "initial install for upgrade" run_installer --version v0.1.0-test
@@ -1147,6 +1177,7 @@ test_prompt_missing_mpv_no_prompt
 test_prompt_fallback_line_once
 test_no_seam_redirected_no_prompt
 test_prompt_reinstall_skips_launcher_question
+test_prompt_reinstall_managed_plugin_no_row
 test_upgrade_preserves_user_files
 test_checksum_mismatch
 test_missing_archive

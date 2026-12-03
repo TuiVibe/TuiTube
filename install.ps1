@@ -2860,7 +2860,10 @@ function Invoke-Main {
                 Show-PromptLine ''
                 Show-PromptLine 'Installation summary:'
                 Write-SummaryRow 'Operation' 'Install'
-                if ($mpvUsable) {
+                # No plugin row when the manifest already records an installer-managed
+                # plugin: there is nothing to decide and 'Skip' would be misleading
+                # (the plugin stays installed).
+                if ($mpvUsable -and -not $oldPluginManaged) {
                     if ($script:InstallPlugin) {
                         Write-SummaryRow 'mpv plugin' 'Install'
                     } else {
