@@ -65,7 +65,7 @@ Grab an archive directly from [GitHub Releases](https://github.com/TuiVibe/TuiTu
 Installer flags:
 
 ```bash
-sh install.sh --version v0.1.3      # pin a specific release
+sh install.sh --version v0.1.4      # pin a specific release
 sh install.sh --install-plugin      # also install the mpv plugin
 sh install.sh --install-ffmpeg --yes # install ffmpeg non-interactively
 sh install.sh --yes                 # skip all prompts, accept defaults

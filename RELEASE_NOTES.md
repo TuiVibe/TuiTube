@@ -10,12 +10,14 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
-### What's New in v0.1.4-beta.1 (pre-release)
+### What's New in v0.1.4
 
-- **Shared Mix links open as playlists** — pasting a `watch?v=…&list=RD…` link (the kind YouTube's Share button produces for Mixes and radio stations) now opens the full Mix instead of just the single seed video.
-- **Mixes load 4× faster** — extraction is capped at 50 entries (~3 hours of continuous playback). YouTube Mixes are endless playlists, so uncapped extraction paged through dozens of API requests and regularly took 12+ seconds.
-- **Windows updates fixed on older PowerShell** — checksums no longer depend on the `Get-FileHash` cmdlet (PowerShell 4.0+); a .NET fallback keeps `--update` working on older setups, and the installer fails fast with a clear message on PowerShell older than 3.0 instead of dying mid-install.
-- **One-line installers, streamlined** — `curl … | bash` on Linux and `irm … | iex` on Windows now paste as single commands. Both installers are structurally safe to pipe: execution is deferred until the script is fully parsed, and interactive prompts read the terminal directly, not the pipe.
+- **Play whole playlists in your player** — a new *Play Playlist* button (plus context-menu entry and bindable `play_playlist` key) sends the full playlist to mpv instead of a single video. YouTube Mixes (`RD…`/`OL…`/`UL…` ids), which are unviewable in browsers and yt-dlp alike, are routed through seeded watch URLs so they play through too.
+- **Playlist playback starts faster** — expansion is capped at 100 entries (~5 hours of continuous playback). Endless auto-generated Mixes otherwise paginated through dozens of serial requests for 12+ seconds before the first frame.
+- **Nearly half the download size** — release binaries are built with size-optimized compiler/linker flags: the Linux app shrank from 536KB to 288KB (−46%) and the mpv plugin from 494KB to 254KB (−49%), with Windows builds shrinking similarly. Same features, same runtime memory.
+- **Installer operation menu** — interactive runs now offer a numbered menu (install / update / repair / uninstall) instead of a chain of yes/no questions, with clearer handling of managed reinstalls.
+
+Plus the v0.1.4-beta.1 fixes: shared `watch?v=…&list=RD…` Mix links open as full playlists, capped Mix extraction (~3s instead of 12+s), Windows updates repaired on older PowerShell (checksums without `Get-FileHash`), and streamlined one-line `curl | bash` / `irm | iex` installers that are structurally safe to pipe.
 
 If an upgrade was interrupted, run the current installer with `--force --yes`; your
 configuration and downloads are preserved. See `docs/INSTALLER.md` for the recovery
