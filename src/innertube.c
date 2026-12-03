@@ -13,7 +13,18 @@
 
 static char g_innertube_hl[16] = "en";
 static char g_innertube_gl[8] = "US";
-static char g_innertube_ytdlp_path[PATH_MAX] = "yt-dlp";
+static char g_innertube_ytdlp_path[PATH_MAX];
+
+/* Lazy default: an empty buffer means "never configured" —
+   innertube_set_ytdlp_path never leaves it empty (invalid input falls back
+   to writing "yt-dlp"). Seeding lazily keeps the array in .bss instead of
+   paying 4KB of .data for a 7-byte string. */
+static const char *innertube_ytdlp_path(void) {
+    if (g_innertube_ytdlp_path[0] == '\0') {
+        snprintf(g_innertube_ytdlp_path, sizeof(g_innertube_ytdlp_path), "yt-dlp");
+    }
+    return g_innertube_ytdlp_path;
+}
 
 #define ORIGINAL_TITLE_CACHE_SIZE 256
 #define ORIGINAL_TITLE_MAX 512
@@ -66,7 +77,7 @@ void innertube_set_ytdlp_path(const char *path) {
 
 void innertube_get_ytdlp_path(char *out, size_t out_cap) {
     if (out && out_cap > 0) {
-        snprintf(out, out_cap, "%s", g_innertube_ytdlp_path);
+        snprintf(out, out_cap, "%s", innertube_ytdlp_path());
     }
 }
 
@@ -1946,7 +1957,7 @@ static bool search_ytdlp_fallback(const char *query, MediaList *out_list) {
     if (!search_arg) return false;
 
     const char *argv[] = {
-        g_innertube_ytdlp_path, "--flat-playlist", "--dump-single-json", search_arg, NULL
+        innertube_ytdlp_path(), "--flat-playlist", "--dump-single-json", search_arg, NULL
     };
     StrBuf sb;
     sb_init(&sb);
@@ -2003,7 +2014,7 @@ static bool playlist_ytdlp_fallback(const char *playlist_id, MediaList *out_list
        API requests (observed 12+s for a single Mix). 50 entries is already
        roughly 3 hours of continuous playback and loads in ~3s. */
     const char *argv[] = {
-        g_innertube_ytdlp_path, "--flat-playlist", "--playlist-end", "50",
+        innertube_ytdlp_path(), "--flat-playlist", "--playlist-end", "50",
         "--dump-single-json", url, NULL
     };
     StrBuf sb;

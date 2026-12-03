@@ -31,9 +31,9 @@ WIN_PKG_LIBS := $(shell pkg-config --libs $(WIN_PKG_DEPS))
 WIN_SYS_LIBS := -lgdi32 -luser32 -ladvapi32 -limm32 -ldwmapi -lshell32 -lole32 -luuid -lm
 
 WIN_CFLAGS_BASE := -std=c17 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -D_CRT_SECURE_NO_WARNINGS -Isrc -Ibuild $(WIN_PKG_CFLAGS) -Wall -Wextra -Wpedantic
-WIN_CFLAGS_RELEASE := $(WIN_CFLAGS_BASE) -O2
+WIN_CFLAGS_RELEASE := $(WIN_CFLAGS_BASE) -Os -flto=auto -ffunction-sections -fdata-sections -fvisibility=hidden
 WIN_CFLAGS_DEBUG := $(WIN_CFLAGS_BASE) -g -O1
-WIN_PLUGIN_CFLAGS := $(WIN_CFLAGS_BASE) -O2 -DMPV_CPLUGIN_DYNAMIC_SYM
+WIN_PLUGIN_CFLAGS := $(WIN_CFLAGS_BASE) -Os -flto=auto -ffunction-sections -fdata-sections -DMPV_CPLUGIN_DYNAMIC_SYM
 
 GUI_SRCS_WIN := src/app.c src/win32.c src/ui.c src/main.c
 ALL_SRCS_WIN := $(CORE_SRCS) $(GUI_SRCS_WIN)
@@ -51,10 +51,10 @@ plugin: tuitube.dll
 debug: tuitube-debug.exe
 
 tuitube.exe: $(REL_OBJS_WIN)
-	$(CC) $(WIN_CFLAGS_RELEASE) -mwindows -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
+	$(CC) $(WIN_CFLAGS_RELEASE) -flto=auto -Wl,--gc-sections -s -mwindows -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
 tuitube.dll: $(PLG_OBJS_WIN)
-	$(CC) $(WIN_PLUGIN_CFLAGS) -shared -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
+	$(CC) $(WIN_PLUGIN_CFLAGS) -flto=auto -Wl,--gc-sections -s -shared -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
 tuitube-debug.exe: $(DBG_OBJS_WIN)
 	$(CC) $(WIN_CFLAGS_DEBUG) -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
@@ -97,11 +97,11 @@ PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
 PKG_LIBS := $(shell pkg-config --libs $(PKG_DEPS)) -lpthread -lm
 
 PLUGIN_PKG_DEPS := xkbcommon cairo pangocairo fontconfig libcurl yyjson libjpeg libpng
-PLUGIN_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc $(shell pkg-config --cflags $(PLUGIN_PKG_DEPS)) -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic
+PLUGIN_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc $(shell pkg-config --cflags $(PLUGIN_PKG_DEPS)) -Os -flto=auto -ffunction-sections -fdata-sections -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic
 PLUGIN_LIBS := $(shell pkg-config --libs $(PLUGIN_PKG_DEPS)) -lpthread -lm -ldl
 
 CFLAGS_BASE := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc -Ibuild -Ibuild/gen $(PKG_CFLAGS)
-CFLAGS_RELEASE := $(CFLAGS_BASE) -O2 -Wall -Wextra -Wpedantic
+CFLAGS_RELEASE := $(CFLAGS_BASE) -Os -flto=auto -ffunction-sections -fdata-sections -fvisibility=hidden -Wall -Wextra -Wpedantic
 CFLAGS_DEBUG := $(CFLAGS_BASE) -g -O1 -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer
 LDFLAGS_DEBUG := -fsanitize=address,undefined
 
@@ -131,10 +131,10 @@ plugin: tuitube.so
 debug: tuitube-debug
 
 tuitube: $(REL_OBJS)
-	$(CC) $(CFLAGS_RELEASE) -o $@ $^ $(PKG_LIBS)
+	$(CC) $(CFLAGS_RELEASE) -flto=auto -Wl,--gc-sections -s -o $@ $^ $(PKG_LIBS)
 
 tuitube.so: $(PLG_OBJS)
-	$(CC) $(PLUGIN_CFLAGS) -shared -o $@ $^ $(PLUGIN_LIBS)
+	$(CC) $(PLUGIN_CFLAGS) -flto=auto -Wl,--gc-sections -s -shared -o $@ $^ $(PLUGIN_LIBS)
 
 tuitube-debug: $(DBG_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)

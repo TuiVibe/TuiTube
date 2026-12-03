@@ -63,19 +63,22 @@ typedef struct {
     size_t line_len;
 } DownloadSlot;
 
-#ifdef _WIN32
-static DownloadSlot g_dl_slots[MAX_ACTIVE_DOWNLOADS] = {
-    {.progress = -1.0}, {.progress = -1.0}, {.progress = -1.0}, {.progress = -1.0},
-    {.progress = -1.0}, {.progress = -1.0}, {.progress = -1.0}, {.progress = -1.0},
-};
-#else
-static DownloadSlot g_dl_slots[MAX_ACTIVE_DOWNLOADS] = {
-    {.out_fd = -1, .progress = -1.0}, {.out_fd = -1, .progress = -1.0},
-    {.out_fd = -1, .progress = -1.0}, {.out_fd = -1, .progress = -1.0},
-    {.out_fd = -1, .progress = -1.0}, {.out_fd = -1, .progress = -1.0},
-    {.out_fd = -1, .progress = -1.0}, {.out_fd = -1, .progress = -1.0},
-};
+static DownloadSlot g_dl_slots[MAX_ACTIVE_DOWNLOADS];
+
+/* One-time sentinel initialization. The slots live in .bss (zero file cost),
+   so out_fd/progress sentinels are installed lazily on first use rather than
+   by static initializers, which would force the whole array into .data. */
+static void player_dl_slots_init_once(void) {
+    static bool initialized = false;
+    if (initialized) return;
+    initialized = true;
+    for (int i = 0; i < MAX_ACTIVE_DOWNLOADS; i++) {
+#ifndef _WIN32
+        g_dl_slots[i].out_fd = -1;
 #endif
+        g_dl_slots[i].progress = -1.0;
+    }
+}
 
 #ifndef _WIN32
 static void sigchld_handler(int sig) {
@@ -414,6 +417,14 @@ bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig
     }
     if (ok && video->kind == ITEM_PLAYLIST) {
         ok = yyjson_mut_obj_add_str(doc, opts, "ytdl-raw-options-append", "yes-playlist=");
+        /* mpv honors duplicate keys in the loadfile node-map (verified: the
+           key/value arrays are positional); two entries append as two raw
+           options. A comma-merged single value does NOT work — mpv passes
+           the whole string as the first option's value. */
+        if (ok) {
+            ok = yyjson_mut_obj_add_str(doc, opts, "ytdl-raw-options-append",
+                                        "playlist-end=" TT_PLAYLIST_ENTRY_CAP_STR);
+        }
     }
     if (!ok) {
         yyjson_mut_doc_free(doc);
@@ -474,7 +485,7 @@ bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem
         if (ok) argv[idx++] = tt_strdup(url);
         if (ok) argv[idx] = NULL;
     } else {
-        if (idx + 10 > argv_cap) ok = false;
+        if (idx + 11 > argv_cap) ok = false;
         if (ok) argv[idx++] = tt_strdup(player);
         if (ok) argv[idx++] = tt_strdup("--ytdl=yes");
         if (ok) argv[idx++] = tt_strdup("--force-window=immediate");
@@ -484,6 +495,7 @@ bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem
         if (ok && arg_ytdl_path) argv[idx++] = tt_strdup(arg_ytdl_path);
         if (ok && video->kind == ITEM_PLAYLIST) {
             argv[idx++] = tt_strdup("--ytdl-raw-options-append=yes-playlist=");
+            argv[idx++] = tt_strdup("--ytdl-raw-options-append=playlist-end=" TT_PLAYLIST_ENTRY_CAP_STR);
         }
         if (ok) argv[idx++] = tt_strdup(url);
         if (ok) argv[idx] = NULL;
@@ -1539,7 +1551,10 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
         if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
         if (arg_ipc) argv_mpv[idx++] = arg_ipc;
         if (arg_marker) argv_mpv[idx++] = arg_marker;
-        if (is_playlist) argv_mpv[idx++] = "--ytdl-raw-options-append=yes-playlist=";
+        if (is_playlist) {
+            argv_mpv[idx++] = "--ytdl-raw-options-append=yes-playlist=";
+            argv_mpv[idx++] = "--ytdl-raw-options-append=playlist-end=" TT_PLAYLIST_ENTRY_CAP_STR;
+        }
         argv_mpv[idx++] = url;
         argv_mpv[idx] = NULL;
         cmdline = tt_win32_build_cmdline(argv_mpv);
@@ -1714,7 +1729,10 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
             if (arg_ytdl_path) argv_mpv[idx++] = arg_ytdl_path;
             if (arg_ipc) argv_mpv[idx++] = arg_ipc;
             if (arg_marker) argv_mpv[idx++] = arg_marker;
-            if (is_playlist) argv_mpv[idx++] = (char *)"--ytdl-raw-options-append=yes-playlist=";
+            if (is_playlist) {
+                argv_mpv[idx++] = (char *)"--ytdl-raw-options-append=yes-playlist=";
+                argv_mpv[idx++] = (char *)"--ytdl-raw-options-append=playlist-end=" TT_PLAYLIST_ENTRY_CAP_STR;
+            }
             argv_mpv[idx++] = url;
             argv_mpv[idx] = NULL;
             execvp(player, argv_mpv);
@@ -2045,6 +2063,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
                            char *out_dir_buf, size_t out_dir_cap,
                            bool *out_ffmpeg_present,
                            char *err_buf, size_t err_cap) {
+    player_dl_slots_init_once();
     if (out_dir_buf && out_dir_cap > 0) out_dir_buf[0] = '\0';
     if (out_ffmpeg_present) *out_ffmpeg_present = false;
     if (!cfg || !video || video->kind != ITEM_VIDEO || !video->id[0]) {
