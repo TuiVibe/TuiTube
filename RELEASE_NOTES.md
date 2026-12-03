@@ -15,7 +15,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/inst
 - **Play whole playlists in your player** — a new *Play Playlist* button (plus context-menu entry and bindable `play_playlist` key) sends the full playlist to mpv instead of a single video. YouTube Mixes (`RD…`/`OL…`/`UL…` ids), which are unviewable in browsers and yt-dlp alike, are routed through seeded watch URLs so they play through too.
 - **Playlist playback starts faster** — expansion is capped at 100 entries (~5 hours of continuous playback). Endless auto-generated Mixes otherwise paginated through dozens of serial requests for 12+ seconds before the first frame.
 - **Nearly half the download size** — release binaries are built with size-optimized compiler/linker flags: the Linux app shrank from 536KB to 288KB (−46%) and the mpv plugin from 494KB to 254KB (−49%), with Windows builds shrinking similarly. Same features, same runtime memory.
-- **Installer operation menu** — interactive runs now offer a numbered menu (install / update / repair / uninstall) instead of a chain of yes/no questions, with clearer handling of managed reinstalls.
+- **Installer operation menu** — interactive runs now offer a numbered menu (install/reinstall / update / uninstall) instead of a chain of yes/no questions, with clearer handling of managed reinstalls. Reinstalling the same version doubles as a repair: stale or mismatched files are re-downloaded and replaced.
 
 Plus the v0.1.4-beta.1 fixes: shared `watch?v=…&list=RD…` Mix links open as full playlists, capped Mix extraction (~3s instead of 12+s), Windows updates repaired on older PowerShell (checksums without `Get-FileHash`), and streamlined one-line `curl | bash` / `irm | iex` installers that are structurally safe to pipe.
 

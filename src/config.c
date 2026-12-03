@@ -366,6 +366,7 @@ static void add_default_keybindings(TuiTubeConfig *cfg) {
     add_keybinding(cfg, ACT_FOCUS_SEARCH_INPUT, TT_MOD_CTRL, XKB_KEY_L);
     add_keybinding(cfg, ACT_FOCUS_SEARCH_INPUT, 0,           XKB_KEY_slash);
     add_keybinding(cfg, ACT_PLAY_VIDEO,         0,           XKB_KEY_Return);
+    add_keybinding(cfg, ACT_PLAY_PLAYLIST,      TT_MOD_SHIFT, XKB_KEY_Return);
     add_keybinding(cfg, ACT_DOWNLOAD_VIDEO,     TT_MOD_CTRL, XKB_KEY_S);
     add_keybinding(cfg, ACT_SHOW_FAVORITES,     TT_MOD_CTRL, XKB_KEY_F);
     add_keybinding(cfg, ACT_SHOW_FEED,          TT_MOD_CTRL, XKB_KEY_R);

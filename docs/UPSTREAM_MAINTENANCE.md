@@ -1,6 +1,6 @@
 # Upstream Maintenance Guide
 
-Because TuiTube communicates directly with YouTube's undocumented InnerTube API and delegates stream playback to `mpv` + `yt-dlp`, upstream changes happen periodically. This guide tracks every external dependency and where to patch TuiTube if upstream behavior changes.
+Because TuiTube communicates directly with YouTube's undocumented InnerTube API and delegates stream playback to `mpv` + `yt-dlp`, upstream changes happen periodically. This guide tracks the external dependencies most prone to upstream breakage and where to patch TuiTube if their behavior changes. (Stable build libraries — `yyjson`, `libcurl`, Cairo/Pango — are plain system dependencies and not covered here.)
 
 ---
 

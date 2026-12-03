@@ -14,7 +14,7 @@ Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search
 - **Original titles, not auto-translated ones** — see the titles uploaders actually wrote, in any region.
 - **Your subscriptions, your way** — favorite channels, a chronological subscription feed (RSS-powered, no Google account needed), and watch history with dimmed watched videos.
 - **One-key downloads** — `Ctrl+S` saves any video in the background while you keep browsing.
-- **Speaks your language** — the UI and YouTube metadata follow your OS language automatically (Vietnamese, English, Japanese, Chinese, and more).
+- **Speaks your language** — search results and YouTube metadata (titles, descriptions, region) follow your OS language automatically (Vietnamese, English, Japanese, Chinese, and more), while original titles stay just one setting away.
 - **Plays through mpv** — the best-in-class player, with your own `mpv.conf` settings respected.
 - **Yours to shape** — themes (dark, light, yuuka, or your own JSON), custom fonts, rebindable keys, portable mode.
 
@@ -86,9 +86,10 @@ Launch `tuitube` (or find it in your app menu), type a search, press `Enter` to 
 | Key | Action |
 | :--- | :--- |
 | `Enter` / double-click | Play video, or open channel/playlist |
+| `Shift+Enter` | Play the whole playlist directly |
 | `Ctrl+S` | Download video in the background |
 | `Ctrl+F` / `Ctrl+R` / `Ctrl+H` | Favorites / subscription feed / watch history |
-| `Ctrl+D` | Add or remove channel in Favorites |
+| `Ctrl+D` | Add or remove channel/playlist in Favorites |
 | `/` or `Ctrl+L` | Jump to search |
 | Right-click | Context menu (play, download, copy link, …) |
 | `Alt+←` / `Backspace` | Back |
@@ -129,7 +130,7 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 
 All 29 keys, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
-**Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder.
+**Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder. (For the mpv plugin, the marker moves config/history into the plugin folder, but cache and downloads stay in the standard user locations.)
 
 **Where things live:** config, favorites (`favlist.json`), and history (`history.json`) in the config directory above; thumbnails cached in `~/.cache/tuitube/thumbs` / `%LOCALAPPDATA%\tuitube\thumbs`. The standalone app and the mpv plugin share all of it.
 

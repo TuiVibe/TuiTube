@@ -12,7 +12,9 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
    - **Standalone:** `tuitube --config-dir /path/to/dir` (or `C:\path\to\dir` on Windows).
    - **`mpv` Plugin:** `mpv --script-opts=tuitube-config_dir=/path/to/dir` (or `script-opts-append=tuitube-config_dir=...` in `mpv.conf`; also accepts `tuitube_config_dir=...`, `~/...` home expansion, and mpv `%<len>%...` length-prefixed values).
 2. **Portable Mode (`tuitube_portable_mode.txt`):**
-   - If an empty file named `tuitube_portable_mode.txt` exists in the same directory as the binary or plugin (`<exe_dir>`), TuiTube stores `tuitube.json`, `favlist.json`, `history.json`, thumbnail cache (`<exe_dir>/cache/thumbs`), and default downloads (`<exe_dir>/downloads`) inside `<exe_dir>`.
+   - If an empty file named `tuitube_portable_mode.txt` exists in the same directory as the binary or plugin (`<exe_dir>`), TuiTube stores `tuitube.json`, `favlist.json`, and `history.json` inside `<exe_dir>`.
+   - **Standalone binary:** the thumbnail cache (`<exe_dir>/cache/thumbs`) and default downloads (`<exe_dir>/downloads`) also live inside `<exe_dir>`.
+   - **`mpv` plugin:** only config/favorites/history move into the plugin folder — the thumbnail cache and default downloads stay in the standard user locations (see table below), since plugin cache/download relocation is not implemented.
    - Release archives intentionally do **not** include `tuitube_portable_mode.txt` so extracting updates does not overwrite user data or fail in read-only install directories (e.g. `C:\Program Files`, `/opt`).
 3. **`mpv` Plugin `script-opts/tuitube.json` (Plugin only):**
    - When running as `tuitube.so` / `tuitube.dll` (without an explicit `tuitube-config_dir` or portable mode), TuiTube checks `mpv`'s resolved `~~/script-opts/tuitube.json` (`~/.config/mpv/script-opts/tuitube.json` on Linux, `%APPDATA%\mpv\script-opts\tuitube.json` on Windows, or `portable_config\script-opts\tuitube.json` for portable `mpv`).
@@ -31,8 +33,8 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 | Artifact | Standard Mode (Linux) | Standard Mode (Windows) | Portable Mode |
 | :--- | :--- | :--- | :--- |
 | Config, Favorites, History | `~/.config/tuitube/{tuitube.json,favlist.json,history.json}` | `%APPDATA%\tuitube\{tuitube.json,favlist.json,history.json}` | `<exe_dir>/{tuitube.json,favlist.json,history.json}` |
-| Thumbnail Cache | `$XDG_CACHE_HOME/tuitube/thumbs` or `~/.cache/tuitube/thumbs` | `%LOCALAPPDATA%\tuitube\thumbs` | `<exe_dir>/cache/thumbs` |
-| Default Downloads (`download_dir: ""`) | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | `%USERPROFILE%\Downloads` | `<exe_dir>/downloads` |
+| Thumbnail Cache | `$XDG_CACHE_HOME/tuitube/thumbs` or `~/.cache/tuitube/thumbs` | `%LOCALAPPDATA%\tuitube\thumbs` | `<exe_dir>/cache/thumbs` *(standalone only — plugin uses the standard location)* |
+| Default Downloads (`download_dir: ""`) | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | `%USERPROFILE%\Downloads` | `<exe_dir>/downloads` *(standalone only — plugin uses the standard location)* |
 
 ---
 
@@ -130,17 +132,19 @@ All 29 configuration keys are optional; omitted keys keep their built-in default
 | `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
 | `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
 | `hide_members_only` | `boolean` | `false` | `true` / `false` | Also accepts alias `"hide_member_videos"`. Hides channel-members-only videos in search/browse/recommended (and Feed when `feed_use_rss: false`). |
-| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep localized metadata. UI language is still controlled by `language`. |
+| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `key_bindings` | `array` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |
 
 ### Note on Language Localization (`language` / `hl`)
 
+`language` affects **YouTube metadata only** — the app's own UI (buttons, menus, status messages, help) is English-only and not localized.
+
 YouTube's InnerTube API returns localized video titles and descriptions according to the request's `context.client.hl` and `Accept-Language` header. Because YouTube does not provide an unauthenticated *"original uploader language only"* parameter, videos that have creator-provided or auto-translated metadata will match your configured `"language"`:
 - `"language": "auto"` (default) aligns YouTube results with your OS language (e.g., Vietnamese `"vi"` / `"VN"`, Japanese `"ja"` / `"JP"`, English `"en"` / `"US"`).
 - To force a consistent language regardless of OS settings, set `"language": "en"` or `"language": "vi"`, etc.
 
-By default, video titles and the selected video's description use the uploader's **original** metadata while the UI chrome stays localized. Originals are resolved lazily and best-effort:
+By default, video titles and the selected video's description use the uploader's **original** metadata; when `original_titles` is `false`, metadata stays localized to your `language` setting. Originals are resolved lazily and best-effort:
 - List-row titles are resolved first via YouTube's public **oEmbed** endpoint (`https://www.youtube.com/oembed?url=...&format=json`), with a `youtubei/v1/player` fallback using an English/neutral request context when oEmbed fails.
 - The selected detail video additionally fetches `youtubei/v1/player` once to restore `videoDetails.title` and `videoDetails.shortDescription`, which are less affected by the configured locale than `next`.
 - Resolution is **lazy, non-blocking, and best-effort**: lists render immediately, then originals are filled in on background workers (first ~30 unresolved video rows per list, with a bounded success-only cache). Failed/private/deleted lookups silently keep the localized text — no error is surfaced.
@@ -174,6 +178,25 @@ Each entry in `"key_bindings"` has the form:
 ```json
 { "action": "show_feed", "mod": "CTRL-SHIFT", "key": "F" }
 ```
+
+### Built-in Default Bindings
+
+Custom entries are appended over these defaults; the last binding matching a `mod` + `key` pair wins.
+
+| Key | Action |
+| :--- | :--- |
+| `Ctrl+Q` | `quit` |
+| `Ctrl+L` / `/` | `focus_search_input` |
+| `Enter` | `play_video` (play video / open channel or playlist) |
+| `Shift+Enter` | `play_playlist` (play whole playlist in player) |
+| `Ctrl+S` | `download_video` |
+| `Ctrl+F` / `Ctrl+R` / `Ctrl+H` | `show_favorites` / `show_feed` / `show_history` |
+| `Ctrl+D` | `add_favorites` |
+| `Ctrl+Y` | `copy_video_url` |
+| `Ctrl+N` | `next_page` |
+| `Ctrl+]` / `Ctrl+[` | `inc_list_size` / `dec_list_size` |
+| `Backspace` / `Alt+Left` | `navigate_back` |
+| `?` / `F1` | `toggle_help` |
 
 ### Supported `action` Names (25)
 
