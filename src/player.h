@@ -20,6 +20,13 @@ typedef struct {
     char saved_path[PATH_MAX];
 } DownloadEvent;
 
+/* Cap on playlist entries passed to the player. Fetching an entire playlist
+   (auto-generated Mixes are effectively endless) costs many serial yt-dlp
+   requests, and most entries go unwatched. 100 mirrors the innertube open
+   playlist cap (50) with comfortable headroom. */
+#define TT_PLAYLIST_ENTRY_CAP 100
+#define TT_PLAYLIST_ENTRY_CAP_STR "100"
+
 void player_install_sigchld_handler(void);
 void player_check_deps(const TuiTubeConfig *cfg, bool *out_has_player, bool *out_has_ytdlp);
 char *player_resolve_ytdlp_path(const TuiTubeConfig *cfg, bool *out_needs_mpv_opt);

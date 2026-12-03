@@ -491,8 +491,8 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
     }
 #endif
 
-    char *opt_keys[5];
-    mpv_node opt_vals[5];
+    char *opt_keys[6];
+    mpv_node opt_vals[6];
     int opt_count = 0;
 
     opt_keys[opt_count] = "force-media-title";
@@ -527,6 +527,13 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
         opt_keys[opt_count] = "ytdl-raw-options-append";
         opt_vals[opt_count].format = MPV_FORMAT_STRING;
         opt_vals[opt_count].u.string = "yes-playlist=";
+        opt_count++;
+        /* Duplicate keys are positional in the node-map arrays; mpv appends
+           each entry as a separate raw option (comma-merging into one value
+           does not work — the whole string becomes the first option's value). */
+        opt_keys[opt_count] = "ytdl-raw-options-append";
+        opt_vals[opt_count].format = MPV_FORMAT_STRING;
+        opt_vals[opt_count].u.string = "playlist-end=" TT_PLAYLIST_ENTRY_CAP_STR;
         opt_count++;
     }
 

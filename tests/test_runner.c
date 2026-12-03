@@ -2113,14 +2113,16 @@ static void test_player_playlist_playback_url(void) {
     char *argv[16] = {0};
     size_t count = 0;
     assert(player_build_launch_argv_for_test(&cfg, &pl, "mpv", false, argv, 16, &count));
-    bool saw_url = false, saw_yes_playlist = false;
+    bool saw_url = false, saw_yes_playlist = false, saw_playlist_end = false;
     for (size_t i = 0; i < count; i++) {
         if (strcmp(argv[i], "https://www.youtube.com/playlist?list=PLtest123") == 0) saw_url = true;
         if (strcmp(argv[i], "--ytdl-raw-options-append=yes-playlist=") == 0) saw_yes_playlist = true;
+        if (strcmp(argv[i], "--ytdl-raw-options-append=playlist-end=100") == 0) saw_playlist_end = true;
         free(argv[i]);
     }
     assert(saw_url);
     assert(saw_yes_playlist);
+    assert(saw_playlist_end);
 
     /* Video argv unchanged: no playlist URL, no yes-playlist arg. */
     memset(argv, 0, sizeof(argv));
@@ -2128,19 +2130,23 @@ static void test_player_playlist_playback_url(void) {
     assert(player_build_launch_argv_for_test(&cfg, &vid, "mpv", false, argv, 16, &count));
     saw_url = false;
     saw_yes_playlist = false;
+    bool saw_pl_end_video = false;
     for (size_t i = 0; i < count; i++) {
         if (strcmp(argv[i], "https://www.youtube.com/watch?v=dQw4w9WgXcQ") == 0) saw_url = true;
         if (strstr(argv[i], "yes-playlist") != NULL) saw_yes_playlist = true;
+        if (strstr(argv[i], "playlist-end") != NULL) saw_pl_end_video = true;
         free(argv[i]);
     }
     assert(saw_url);
     assert(!saw_yes_playlist);
+    assert(!saw_pl_end_video);
 
     /* Reuse load command for a playlist uses the playlist URL + opts entry. */
     char command[4096];
     assert(player_build_reuse_load_command(&pl, &cfg, command, sizeof(command)));
     assert(strstr(command, "https://www.youtube.com/playlist?list=PLtest123") != NULL);
     assert(strstr(command, "yes-playlist=") != NULL);
+    assert(strstr(command, "playlist-end=100") != NULL);
     yyjson_doc *doc = yyjson_read(command, strlen(command), 0);
     assert(doc != NULL);
     yyjson_val *root = yyjson_doc_get_root(doc);
@@ -2156,6 +2162,7 @@ static void test_player_playlist_playback_url(void) {
     /* Video reuse command must not carry yes-playlist. */
     assert(player_build_reuse_load_command(&vid, &cfg, command, sizeof(command)));
     assert(strstr(command, "yes-playlist") == NULL);
+    assert(strstr(command, "playlist-end") == NULL);
     assert(strstr(command, "https://www.youtube.com/watch?v=dQw4w9WgXcQ") != NULL);
 
     media_item_free_fields(&pl);
