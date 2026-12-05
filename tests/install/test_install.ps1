@@ -111,6 +111,10 @@ function New-Release([string]$Version, [string]$Dir) {
         $entries['mpv.exe'] = 'fixture mpv'
         $entries['yt-dlp.exe'] = 'fixture ytdlp'
         $entries['runtime.dll'] = 'fixture runtime'
+        # Mirrors CI: PLUGIN-DEPS.txt lists exactly the runtime DLLs the mpv
+        # plugin needs (mpv.exe/mpv-adjacent DLLs must not be swept into mpv's
+        # scripts directory by the installer).
+        $entries['PLUGIN-DEPS.txt'] = "runtime.dll`n"
         $top = 'tuitube-windows-x64-bundled'
         $zip = Join-Path $Dir 'tuitube-windows-x64-bundled.zip'
     } else {
@@ -320,7 +324,7 @@ function Test-PromptDefaultsEnter {
     Assert-True 'summary defaults plugin to Install' ($out.Contains('  mpv plugin          Install'))
     Assert-True 'summary shows shortcut row' ($out.Contains('  Start Menu shortcut Yes'))
     Assert-True 'default prompt asks proceed question' ($out.Contains('Proceed with installation?'))
-    Assert-True 'default prompt installs plugin' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
+    Assert-True 'default prompt installs plugin' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll') -PathType Leaf)
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'default prompt creates Start Menu shortcut' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
 }
@@ -329,7 +333,7 @@ function Test-PromptPluginDeclined {
     $case = Setup-Case 'prompt-plugin-no'
     # Answers: menu=Enter, plugin=2 (Skip for now), launcher=Enter, proceed=Enter.
     Assert-Exit 'plugin Skip prompt install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','2','','') }
-    Assert-True 'plugin Skip does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
+    Assert-True 'plugin Skip does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll')))
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'plugin Skip appears in summary' ($out.Contains('  mpv plugin          Skip'))
 }
@@ -366,7 +370,7 @@ function Test-PromptYesSkipsPrompts {
     Assert-True '-Yes skips prompts' (-not $out.Contains('Choose [1-'))
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True '-Yes still creates launcher' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
-    Assert-True '-Yes does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
+    Assert-True '-Yes does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll')))
 }
 
 function Test-PromptInvalidThenValid {
@@ -378,7 +382,7 @@ function Test-PromptInvalidThenValid {
     Assert-True 'invalid then valid installs app' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe') -PathType Leaf)
     $launcherLnk = Join-Path $case 'root\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\TuiTube.lnk'
     Assert-True 'invalid then valid launcher uses default' (Test-Path -LiteralPath $launcherLnk -PathType Leaf)
-    Assert-True 'invalid then valid installs plugin by default' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll') -PathType Leaf)
+    Assert-True 'invalid then valid installs plugin by default' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll') -PathType Leaf)
 }
 
 function Test-FfmpegPromptDefaultYes {
@@ -445,7 +449,7 @@ function Test-PromptReinstallSkipsLauncherQuestion {
 function Test-PromptReinstallManagedPluginNoRow {
     $case = Setup-Case 'prompt-reinstall-managed-plugin'
     Assert-Exit 'seed install with managed plugin' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
-    $pluginDll = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll'
+    $pluginDll = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll'
     Assert-True 'seed installs plugin' (Test-Path -LiteralPath $pluginDll -PathType Leaf)
     # Reinstall with an installer-managed plugin present: the plugin question must
     # not be asked, and the summary must omit the plugin row entirely (a 'Skip'
@@ -968,22 +972,116 @@ function Test-UninstallPreservesUnrelatedPathEntry {
     Assert-True 'uninstall preserves pre-existing PATH entry' ($raw -like '*TuiTube\bin*')
 }
 
+function Add-FakeMpvToPath([string]$CaseDir) {
+    $fakeMpv = Join-Path $CaseDir 'fakebin\mpv.cmd'
+    New-Item -ItemType Directory -Path (Join-Path $CaseDir 'fakebin') -Force | Out-Null
+    [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
+    $script:MpvOldPath = $env:PATH
+    $env:PATH = (Join-Path $CaseDir 'fakebin') + ';' + $env:PATH
+}
+
 function Test-PluginInstall {
     $case = Setup-Case 'plugin'
-    $fakeMpv = Join-Path $case 'fakebin\mpv.cmd'
-    New-Item -ItemType Directory -Path (Join-Path $case 'fakebin') -Force | Out-Null
-    [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
-    $oldPath = $env:PATH
-    $env:PATH = (Join-Path $case 'fakebin') + ';' + $oldPath
+    Add-FakeMpvToPath $case
+    $oldPath = $script:MpvOldPath
     try {
         Assert-Exit 'plugin install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
-        Assert-True 'plugin dll installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll'))
-        Assert-True 'plugin runtime dll installed' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\runtime.dll'))
+        Assert-True 'plugin dll installed as main.dll in subdir' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll'))
+        Assert-True 'plugin runtime dll installed in subdir' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\runtime.dll'))
+        Assert-True 'no dlls at scripts root' (@(Get-ChildItem -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts') -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -eq 0)
         $manifest = Get-Manifest $case
         Assert-True 'manifest records plugin ownership' ($manifest.plugin_managed -eq $true)
-        Assert-True 'manifest records runtime DLL' (@($manifest.managed_runtime_dlls) -contains 'runtime.dll')
+        Assert-True 'manifest records runtime DLL as relative path' (@($manifest.managed_runtime_dlls) -contains 'tuitube\runtime.dll')
         Assert-Exit 'plugin uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
-        Assert-True 'managed plugin removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube.dll')))
+        Assert-True 'managed plugin removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll')))
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-PluginSubdirLayout {
+    $case = Setup-Case 'plugin-subdir-layout'
+    Add-FakeMpvToPath $case
+    $oldPath = $script:MpvOldPath
+    try {
+        Assert-Exit 'subdir layout install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        $scriptsRoot = Join-Path $case 'root\AppData\Roaming\mpv\scripts'
+        $subdir = Join-Path $scriptsRoot 'tuitube'
+        Assert-True 'main.dll present in tuitube subdir' (Test-Path -LiteralPath (Join-Path $subdir 'main.dll') -PathType Leaf)
+        Assert-True 'runtime.dll beside main.dll' (Test-Path -LiteralPath (Join-Path $subdir 'runtime.dll') -PathType Leaf)
+        Assert-True 'main.dll content is the plugin' ([IO.File]::ReadAllText((Join-Path $subdir 'main.dll')) -eq 'fixture dll')
+        Assert-True 'zero dll files at scripts root' (@(Get-ChildItem -LiteralPath $scriptsRoot -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -eq 0)
+        Assert-True 'no flat tuitube.dll at scripts root' (-not (Test-Path -LiteralPath (Join-Path $scriptsRoot 'tuitube.dll')))
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-UpgradeCleansFlatLayout {
+    $case = Setup-Case 'plugin-upgrade-cleans'
+    Add-FakeMpvToPath $case
+    $oldPath = $script:MpvOldPath
+    try {
+        Assert-Exit 'seed install for flat-layout cleanup' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        # Simulate a legacy flat-layout install: move the managed plugin files
+        # flat into scripts\ and rewrite the manifest to the old format
+        # (flat plugin_paths + leaf-name managed_runtime_dlls).
+        $scriptsRoot = Join-Path $case 'root\AppData\Roaming\mpv\scripts'
+        $subdir = Join-Path $scriptsRoot 'tuitube'
+        Move-Item -LiteralPath (Join-Path $subdir 'main.dll') -Destination (Join-Path $scriptsRoot 'tuitube.dll') -Force
+        Move-Item -LiteralPath (Join-Path $subdir 'runtime.dll') -Destination (Join-Path $scriptsRoot 'runtime.dll') -Force
+        Remove-Item -LiteralPath $subdir -Recurse -Force
+        $manifestPath = Join-Path $case 'root\AppData\Local\TuiTube\.tuitube-install.json'
+        $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+        $flatPlugin = Join-Path $scriptsRoot 'tuitube.dll'
+        $flatRuntime = Join-Path $scriptsRoot 'runtime.dll'
+        $manifest.plugin_paths = @($flatPlugin, $flatRuntime)
+        $manifest.managed_runtime_dlls = @('runtime.dll')
+        [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+        # Same-version repair run: must migrate to the subdir layout and remove
+        # every legacy flat file so mpv cannot double-load anything.
+        Assert-Exit 'same-version repair exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        Assert-True 'flat tuitube.dll removed by migration' (-not (Test-Path -LiteralPath $flatPlugin))
+        Assert-True 'flat runtime.dll removed by migration' (-not (Test-Path -LiteralPath $flatRuntime))
+        Assert-True 'zero dll files at scripts root after migration' (@(Get-ChildItem -LiteralPath $scriptsRoot -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -eq 0)
+        Assert-True 'subdir main.dll present after migration' (Test-Path -LiteralPath (Join-Path $subdir 'main.dll') -PathType Leaf)
+        Assert-True 'subdir runtime.dll present after migration' (Test-Path -LiteralPath (Join-Path $subdir 'runtime.dll') -PathType Leaf)
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-UninstallRemovesEmptySubdir {
+    $case = Setup-Case 'plugin-uninstall-subdir'
+    Add-FakeMpvToPath $case
+    $oldPath = $script:MpvOldPath
+    try {
+        Assert-Exit 'seed install for subdir removal' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        $subdir = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube'
+        Assert-True 'subdir exists before uninstall' (Test-Path -LiteralPath $subdir -PathType Container)
+        Assert-Exit 'uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
+        Assert-True 'empty plugin subdir removed by uninstall' (-not (Test-Path -LiteralPath $subdir))
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+function Test-OrphanFlatPluginBackedUp {
+    $case = Setup-Case 'plugin-orphan-flat'
+    Add-FakeMpvToPath $case
+    $oldPath = $script:MpvOldPath
+    try {
+        # An unmanaged flat tuitube.dll with DIFFERENT content from the staged
+        # plugin must never survive as a loadable plugin (mpv would load both
+        # copies); it gets renamed aside with a warning instead of deleted.
+        $scriptsRoot = Join-Path $case 'root\AppData\Roaming\mpv\scripts'
+        New-Item -ItemType Directory -Path $scriptsRoot -Force | Out-Null
+        $orphan = Join-Path $scriptsRoot 'tuitube.dll'
+        [IO.File]::WriteAllText($orphan, 'orphan plugin with different content')
+        Assert-Exit 'install with orphan flat plugin exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        Assert-True 'orphan flat plugin no longer loadable' (-not (Test-Path -LiteralPath $orphan))
+        Assert-True 'orphan flat plugin preserved as backup' (@(Get-ChildItem -LiteralPath $scriptsRoot -Filter 'tuitube.dll.bak.*' -File -ErrorAction SilentlyContinue).Count -ge 1)
+        Assert-True 'subdir main.dll installed despite orphan' (Test-Path -LiteralPath (Join-Path $scriptsRoot 'tuitube\main.dll') -PathType Leaf)
     } finally {
         $env:PATH = $oldPath
     }
@@ -994,7 +1092,7 @@ function Test-PluginConflict {
     $fakeMpv = Join-Path $case 'fakebin\mpv.cmd'
     New-Item -ItemType Directory -Path (Join-Path $case 'fakebin') -Force | Out-Null
     [IO.File]::WriteAllText($fakeMpv, "@exit /b 0`r`n")
-    $pluginDir = Join-Path $case 'root\AppData\Roaming\mpv\scripts'
+    $pluginDir = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube'
     New-Item -ItemType Directory -Path $pluginDir -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $pluginDir 'runtime.dll'), 'different')
     $oldPath = $env:PATH
@@ -1109,6 +1207,10 @@ try {
     Test-DryRunSlimWithoutMpv
     Test-UninstallPreservesUnrelatedPathEntry
     Test-PluginInstall
+    Test-PluginSubdirLayout
+    Test-UpgradeCleansFlatLayout
+    Test-UninstallRemovesEmptySubdir
+    Test-OrphanFlatPluginBackedUp
     Test-PluginConflict
     Test-DuplicateChecksum
     Test-ArchiveTraversal

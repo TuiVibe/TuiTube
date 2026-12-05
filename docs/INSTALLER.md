@@ -224,7 +224,12 @@ The installer never deletes user config/state:
 The plugin is opt-in only.
 
 - Linux target: `${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts/tuitube.so`
-- Windows target: `%APPDATA%\mpv\scripts\tuitube.dll` plus archive runtime DLLs
+- Windows target: `%APPDATA%\mpv\scripts\tuitube\main.dll` plus archive runtime DLLs in the same folder (an mpv script-bundle subdirectory, so mpv auto-loads exactly one plugin and never scans the dependency DLLs)
+
+On upgrade from releases that installed the plugin flat into `mpv\scripts`, the Windows
+installer automatically removes the legacy flat `tuitube.dll` and its managed runtime
+DLLs so mpv cannot load the plugin twice; an unmanaged flat `tuitube.dll` is renamed to
+`*.bak.<timestamp>` with a warning instead of being deleted.
 
 Existing unmanaged plugin files are not overwritten unless `--force` / `-Force` is used;
 the previous file is backed up first. Uninstall removes plugin files only when the manifest

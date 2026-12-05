@@ -106,9 +106,14 @@ TuiTube also builds as a native mpv plugin — press `F12` inside mpv and the fu
 # Linux
 cp ./tuitube.so ~/.config/mpv/scripts/tuitube.so
 
-# Windows — copy tuitube.dll (plus its runtime DLLs) into:
-#   %APPDATA%\mpv\scripts\
+# Windows — create %APPDATA%\mpv\scripts\tuitube\ and copy tuitube.dll
+# renamed to main.dll there, plus the runtime DLLs listed in PLUGIN-DEPS.txt:
+#   %APPDATA%\mpv\scripts\tuitube\main.dll
+#   %APPDATA%\mpv\scripts\tuitube\<runtime DLLs>
 ```
+
+The Windows subdirectory layout matters: mpv treats every `*.dll` directly in `scripts\`
+as a plugin, so the dependency DLLs must live inside the `tuitube\` bundle folder instead.
 
 Or ask the installer to do it: `sh install.sh --install-plugin` / `install.ps1 -InstallPlugin`. Bind a different toggle key in mpv's `input.conf`, e.g. `Tab script-message tuitube-toggle`.
 
