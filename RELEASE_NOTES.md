@@ -10,6 +10,11 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.1.7-1
+
+- **Pasted video links open the right video.** The linked video is selected above its recommendations, and Play opens the video shown in the details pane.
+- **Stable updates by default.** The updated installers skip prereleases during automatic selection. To try this build, use `--version v0.1.7-1` on Linux or `-Version v0.1.7-1` on Windows. Older local installers can still select this prerelease automatically.
+
 ### What's New in v0.1.6
 
 - **SponsorBlock for mpv.** TuiTube marks sponsor segments on the timeline and skips each one on first encounter by default. Rewind to watch a skipped segment, set `"sponsorblock": "manual"` to skip with **F9**, or set it to `"off"` to disable lookups.

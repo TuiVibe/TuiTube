@@ -17,6 +17,13 @@ Run the full verification suite locally:
 make clean && make release && make debug && make lint && make test
 ```
 
+## Preparing a Release
+
+1. Review the changes since the previous stable tag. Add a `### What's New in vX.Y.Z` section to `RELEASE_NOTES.md` and check that the heading matches the intended tag exactly.
+2. Review versioned examples in the README and installer guide, plus the fallback tag in both installers. Keep the fallback on a known-good release unless this release deliberately updates it.
+3. Put the release preparation changes in one commit named `release: prepare vX.Y.Z`, following the v0.1.2–v0.1.4 pattern. Push the commit and wait for CI to pass on that exact commit.
+4. Create an annotated `vX.Y.Z` tag on the verified commit and push the tag to start the Release workflow. Confirm the published release has the expected notes, archives, and checksums.
+
 ## Updating YouTube Parsers
 
 When YouTube updates InnerTube JSON structures (such as adding new `lockupViewModel` variants or changing renderer fields):

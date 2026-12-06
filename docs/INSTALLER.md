@@ -246,7 +246,7 @@ only) or remove the plugin file manually.
 
 Re-run the same install command to update, or run `tuitube --update`, which downloads and
 re-invokes the platform installer. `tuitube --uninstall` does the same for removal. Both
-need network access on first use. The installer resolves the newest eligible stable release by default. To install a prerelease, pin it with `--version v0.1.6-1` on Linux or `-Version v0.1.6-1` on Windows.
+need network access on first use. The installer resolves the newest eligible stable release by default. To install a prerelease, pin it with `--version v0.1.7-1` on Linux or `-Version v0.1.7-1` on Windows.
 
 On Linux, a same-version run can skip the archive when the installed executable
 successfully reports the requested tag with `tuitube --version`. That path still repairs
