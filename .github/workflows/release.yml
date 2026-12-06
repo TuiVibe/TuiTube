@@ -245,6 +245,97 @@ jobs:
           test "$(dist/windows-verify/tuitube-windows-x64/tuitube.exe --version)" = "TuiTube $TAG"
           test "$(dist/windows-verify/tuitube-windows-x64-bundled/tuitube.exe --version)" = "TuiTube $TAG"
 
+      - name: Verify installed mpv plugins on Windows
+        shell: powershell
+        env:
+          TUITUBE_SMOKE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          $dist = (Resolve-Path ./dist).Path
+          $installer = (Resolve-Path ./install.ps1).Path
+          $standalone = Get-ChildItem "$dist/mpv-extract" -Filter mpv.exe -File -Recurse |
+            Select-Object -First 1
+          if (-not $standalone) { throw 'Standalone mpv is missing' }
+          $env:PATH = "$($standalone.DirectoryName);$env:SystemRoot\System32;$env:SystemRoot"
+          $env:TUITUBE_RELEASE_BASE_URL = ([Uri]($dist + '\')).AbsoluteUri
+          $env:TUITUBE_TEST_NONINTERACTIVE = '1'
+          $root = Join-Path $env:RUNNER_TEMP ("mpv-smoke-" + [Guid]::NewGuid().ToString('N'))
+
+          function Test-InstalledPlugin($hostPath, $config, $log, [bool]$expectBinding) {
+            $pipeName = 'tuitube-' + [Guid]::NewGuid().ToString('N')
+            $arguments = "--config-dir=`"$config`" --idle=yes --vo=null --ao=null --msg-level=all=debug --log-file=`"$log`" --input-ipc-server=\\.\pipe\$pipeName"
+            $process = Start-Process -FilePath $hostPath -ArgumentList $arguments -WorkingDirectory $root -PassThru
+            $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', $pipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+            try {
+              $pipe.Connect(10000)
+              $writer = New-Object IO.StreamWriter($pipe)
+              $writer.AutoFlush = $true
+              $reader = New-Object IO.StreamReader($pipe)
+              $deadline = [DateTime]::UtcNow.AddSeconds(10)
+              $found = $false
+              do {
+                $writer.WriteLine('{"command":["get_property","input-bindings"],"request_id":1}')
+                do {
+                  $read = $reader.ReadLineAsync()
+                  if (-not $read.Wait(1000) -or -not $read.Result) { throw 'mpv IPC stopped responding' }
+                  $reply = $read.Result | ConvertFrom-Json
+                } until ($reply.request_id -eq 1 -or [DateTime]::UtcNow -ge $deadline)
+                $found = @($reply.data | Where-Object {
+                  $_.section -eq 'tuitube_default' -and $_.key -eq 'F12'
+                }).Count -eq 1
+                if (-not $found) { Start-Sleep -Milliseconds 100 }
+              } until ($found -or [DateTime]::UtcNow -ge $deadline)
+              $writer.WriteLine('{"command":["quit"]}')
+              if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
+                throw 'mpv failed to exit cleanly'
+              }
+              $trace = Get-Content -LiteralPath $log -Raw
+              $loads = [regex]::Matches($trace, '(?im)Loading cplugin script .*[/\\]tuitube[/\\]main\.dll\.\.\.').Count
+              if ($expectBinding) {
+                if (-not $found -or $loads -ne 1 -or $trace -match 'C plugin error|Could not load cplugin') {
+                  throw 'Installed TuiTube plugin did not load exactly once'
+                }
+              } elseif ($found) {
+                throw 'Plugin smoke check accepted a bundle missing main.dll'
+              }
+            } catch {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+              throw
+            } finally {
+              $pipe.Dispose()
+              if (-not $process.HasExited) { $process.Kill() }
+              $process.Dispose()
+            }
+          }
+
+          try {
+            $archives = @('tuitube-windows-x64', 'tuitube-windows-x64-bundled')
+            $archives | ForEach-Object {
+              $zip = "$_.zip"
+              $hash = (Get-FileHash -LiteralPath (Join-Path $dist $zip)).Hash.ToLowerInvariant()
+              "$hash  $zip"
+            } | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
+            foreach ($archive in $archives) {
+              $env:TUITUBE_TEST_ROOT = Join-Path $root $archive
+              New-Item -ItemType Directory -Path $env:TUITUBE_TEST_ROOT -Force | Out-Null
+              $arguments = @('-Version', $env:TUITUBE_SMOKE_TAG, '-InstallPlugin', '-Yes')
+              if ($archive -eq $archives[0]) { $arguments += '-NoYtdlp' }
+              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer @arguments
+              if ($LASTEXITCODE -ne 0) { throw "Installer failed for $archive" }
+              $config = Join-Path $env:TUITUBE_TEST_ROOT 'AppData\Roaming\mpv'
+              $hostPath = $standalone.FullName
+              if ($archive -eq $archives[1]) {
+                $hostPath = Join-Path $env:TUITUBE_TEST_ROOT 'AppData\Local\TuiTube\mpv.exe'
+              }
+              Test-InstalledPlugin $hostPath $config (Join-Path $root "$archive.log") $true
+              if ($archive -eq $archives[0]) {
+                Remove-Item -LiteralPath (Join-Path $config 'scripts\tuitube\main.dll')
+                Test-InstalledPlugin $hostPath $config (Join-Path $root 'missing-plugin.log') $false
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Upload Windows release zips
         uses: actions/upload-artifact@v4
         with:

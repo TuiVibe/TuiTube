@@ -1299,23 +1299,8 @@ function Update-ManagedYtdlp {
             Download-Required "$($urls.Base)/yt-dlp.exe" $download 'yt-dlp'
             Download-Required $urls.Sums $sums 'yt-dlp checksums'
             Verify-Checksum $download $sums 'yt-dlp.exe' 'yt-dlp'
-            $script:YtdlpDownload = $download
-            $script:YtdlpPath = $script:YtdlpTarget
-            $script:YtdlpManaged = $true
-            if (-not (Test-Path -LiteralPath $script:InstallDir -PathType Container)) {
-                New-Item -ItemType Directory -Path $script:InstallDir -Force | Out-Null
-            }
-            $temp = Join-Path $script:InstallDir ('.yt-dlp.download.' + $PID)
-            if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {
-                $script:YtdlpReplacedBackup = Join-Path $script:TempDir 'yt-dlp.previous'
-                Copy-Item -LiteralPath $script:YtdlpTarget -Destination $script:YtdlpReplacedBackup -Force
-                $script:YtdlpReplaced = $true
-            }
-            Copy-Item -LiteralPath $download -Destination $temp -Force
-            Move-Item -LiteralPath $temp -Destination $script:YtdlpTarget -Force
-            $script:YtdlpNewInstalled = $true
-            [void](Test-StagedExecutable $script:YtdlpTarget '--version' 'Updated yt-dlp')
-            Write-Install "yt-dlp updated at $($script:YtdlpTarget)"
+            [void](Test-StagedExecutable $download '--version' 'Downloaded yt-dlp')
+            $script:YtdlpRefresh = $download
         }
         'package-manager-managed' {
             Write-Check 'yt-dlp is managed by the package manager; skipping update. Update it with: winget upgrade --id yt-dlp.yt-dlp (or scoop update yt-dlp)'
@@ -1479,17 +1464,12 @@ function Test-AppVersion([string]$AppPath, [string]$Label, [string]$Recovery) {
 
 function Test-InstalledMatchesRelease {
     $app = Join-Path $script:InstallDir 'tuitube.exe'
-    if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { return $true }
+    if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { return $false }
     $probe = Get-AppProbe $app
     if ($probe.VersionSucceeded) {
         if ($probe.Version -ceq $script:ResolvedVersion) { return $true }
-        $script:InstalledVersionReported = if ($null -ne $probe.Version) { "'TuiTube $($probe.Version)'" } else { 'an invalid version' }
         return $false
     }
-    if ($probe.Help.Contains('--update') -and $probe.Help.Contains('--uninstall')) {
-        return $true
-    }
-    $script:InstalledVersionReported = 'no version'
     return $false
 }
 
@@ -1723,7 +1703,9 @@ function Preserve-InstallFiles {
         $source = Join-Path $script:InstallDir $name
         if (Test-Path -LiteralPath $source -PathType Leaf) {
             Copy-Item -LiteralPath $source -Destination (Join-Path $script:StagedApp $name) -Force
-            $script:PreservedFiles += $name
+            if ($name -ne 'yt-dlp.exe' -or -not ($script:OldManifestOk -and $script:OldManifest.ytdlp_managed -eq $true)) {
+                $script:PreservedFiles += $name
+            }
             Write-Check "Preserving existing install-dir $name across the upgrade"
         }
     }
@@ -1733,38 +1715,78 @@ function Preserve-InstallFiles {
     }
 }
 
-function Get-PluginRuntimeDllNames([string]$SourceDir) {
-    # Returns leaf names of runtime DLLs to ship beside the plugin.
-    # Preferred source: PLUGIN-DEPS.txt at the archive root (generated in CI from
-    # `ldd tuitube.dll`, so mpv's own bundled DLLs are excluded). Fallback for
-    # older archives: every *.dll at the root except tuitube.dll.
-    $depsFile = Join-Path $SourceDir 'PLUGIN-DEPS.txt'
-    if (Test-Path -LiteralPath $depsFile -PathType Leaf) {
-        $names = @()
-        foreach ($line in @([IO.File]::ReadAllLines($depsFile))) {
-            $name = $line.Trim()
-            if ([string]::IsNullOrEmpty($name)) { continue }
-            $leaf = Split-Path -Leaf $name
-            if ($leaf -ne $name) { continue }
-            if (Test-Path -LiteralPath (Join-Path $SourceDir $leaf) -PathType Leaf) {
-                $names += $leaf
-            } else {
-                Write-Warn "PLUGIN-DEPS.txt entry missing from archive: $leaf"
+function Preserve-UnmanagedAppFiles {
+    if (-not (Test-Path -LiteralPath $script:InstallDir -PathType Container)) { return }
+    if (-not $script:OldManifestOk) {
+        $script:KeepAppBackup = [bool]$script:Force
+        return
+    }
+    $owned = @(Get-ManifestArray $script:OldManifest 'managed_files')
+    foreach ($file in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
+        if ($relative -eq '.tuitube-install.json' -or $owned -contains $relative -or
+            $script:PreservedFiles -contains $relative -or (Test-PathEqual $file.FullName $script:ShimPath) -or
+            (Test-PathWithin $file.FullName $script:CacheDir)) { continue }
+        $target = Join-Path $script:StagedApp $relative
+        $parent = Split-Path -Parent $target
+        $nearest = Get-NearestExistingParent $target
+        if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $nearest -PathType Leaf)) {
+            if (-not $script:Force) {
+                Fail 9 "Release conflicts with an unmanaged app file: $($file.FullName)" 'Move it aside, or use -Force to keep a recovery copy.'
             }
+            $script:KeepAppBackup = $true
+            continue
         }
-        $names = @($names | Sort-Object -Unique)
-        # An empty or fully-unresolvable list means the manifest is useless;
-        # fall through to the glob so runtime deps are never silently skipped.
-        if ($names.Count -gt 0) { return $names }
-        Write-Warn 'PLUGIN-DEPS.txt is empty or unresolvable; falling back to archive DLL scan'
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $target
+        $script:PreservedFiles += $relative
     }
-    $fallback = @()
-    foreach ($dll in @(Get-ChildItem -LiteralPath $SourceDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)) {
-        if ($dll.Name -ne 'tuitube.dll') {
-            $fallback += $dll.Name
+}
+
+function Get-PluginRuntimeDllNames([string]$SourceDir) {
+    $depsFile = Join-Path $SourceDir 'PLUGIN-DEPS.txt'
+    if (Test-Path -LiteralPath $depsFile) {
+        if (-not (Test-Path -LiteralPath $depsFile -PathType Leaf)) { throw 'PLUGIN-DEPS.txt must be a file' }
+        $names = @([IO.File]::ReadAllLines($depsFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    } else {
+        $names = @(Get-ChildItem -LiteralPath $SourceDir -Filter '*.dll' -File |
+            Where-Object { $_.Name -ne 'tuitube.dll' } | Select-Object -ExpandProperty Name)
+    }
+    $seen = @{}
+    foreach ($name in $names) {
+        if ($name -notmatch '^[^\\/:*?"<>|\x00-\x1f]+\.dll$' -or
+            $name -in @('main.dll', 'tuitube.dll') -or $seen.ContainsKey($name) -or
+            -not (Test-Path -LiteralPath (Join-Path $SourceDir $name) -PathType Leaf)) {
+            throw "Invalid or missing plugin dependency: $name"
+        }
+        $seen[$name] = $true
+    }
+    return $names
+}
+
+function Get-OwnedPluginPaths {
+    if (-not $script:OldManifestOk -or $script:OldManifest.plugin_managed -ne $true) { return }
+    foreach ($path in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
+        if (-not [IO.Path]::IsPathRooted($path) -or [IO.Path]::GetExtension($path) -ne '.dll') { continue }
+        $parent = Split-Path -Parent (Normalize-Path $path)
+        if ((Test-PathEqual $parent $script:PluginDir) -or (Test-PathEqual $parent $script:PluginSubdir)) {
+            Normalize-Path $path
         }
     }
-    return @($fallback | Sort-Object -Unique)
+}
+
+function Test-InstalledPluginSources {
+    if (-not $script:InstallPlugin) { return $true }
+    try {
+        $managed = @(Get-ManifestArray $script:OldManifest 'managed_files')
+        $list = Join-Path $script:InstallDir 'PLUGIN-DEPS.txt'
+        if ($managed -notcontains 'PLUGIN-DEPS.txt' -or -not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }
+        $names = @('tuitube.dll') + @(Get-PluginRuntimeDllNames $script:InstallDir)
+        foreach ($name in $names) {
+            if ($managed -notcontains $name -or -not (Test-Path -LiteralPath (Join-Path $script:InstallDir $name) -PathType Leaf)) { return $false }
+        }
+        return $true
+    } catch { return $false }
 }
 
 function Build-PluginPlan([string]$SourceDir) {
@@ -1779,12 +1801,19 @@ function Build-PluginPlan([string]$SourceDir) {
     }
     $planned = @()
     $planned += [pscustomobject]@{ Source = $pluginSource; Name = 'main.dll'; Runtime = $false }
-    foreach ($name in @(Get-PluginRuntimeDllNames $SourceDir)) {
+    try { $runtimeNames = @(Get-PluginRuntimeDllNames $SourceDir) }
+    catch { Fail 7 $_.Exception.Message 'Report the release; the plugin dependency inventory is invalid.' }
+    $owned = @(Get-OwnedPluginPaths)
+    Test-WritableTarget $script:PluginSubdir 'mpv plugin bundle directory'
+    foreach ($name in $runtimeNames) {
         $planned += [pscustomobject]@{ Source = (Join-Path $SourceDir $name); Name = $name; Runtime = $true }
     }
     $conflicts = @()
     foreach ($p in $planned) {
         $target = Join-Path $script:PluginSubdir $p.Name
+        if (Test-Path -LiteralPath $target -PathType Container) {
+            Fail 9 "Plugin target is a directory: $target" 'Move it aside and retry.'
+        }
         $entry = [pscustomobject]@{
             Source = $p.Source
             Target = $target
@@ -1795,12 +1824,7 @@ function Build-PluginPlan([string]$SourceDir) {
             Managed = $false
         }
         if ($entry.Exists) {
-            $oldManaged = $false
-            if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
-                foreach ($old in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
-                    if (Test-PathEqual $old $target) { $oldManaged = $true; break }
-                }
-            }
+            $oldManaged = $owned -contains $target
             $entry.Managed = $oldManaged
             $srcHash = Get-Sha256FileHash $entry.Source
             $dstHash = Get-Sha256FileHash $target
@@ -1833,78 +1857,19 @@ function Build-PluginPlan([string]$SourceDir) {
     $script:PluginPaths = @($script:PluginPaths | Sort-Object -Unique)
 }
 
-function Remove-LegacyFlatPluginFiles {
-    # Migration cleanup: mpv treats every flat *.dll in scripts\ as a cplugin,
-    # so legacy flat TuiTube plugin files must not survive the relayout or mpv
-    # would double-load/fail-load them. Only touches (a) paths registered in the
-    # old manifest's plugin_paths that sit directly in the scripts root and
-    # (b) an orphan flat tuitube.dll. Unknown third-party files are never touched.
-    $candidates = @()
-    if ($script:OldManifestOk -and $null -ne $script:OldManifest) {
-        foreach ($p in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
-            if ([string]::IsNullOrEmpty([string]$p)) { continue }
-            $parent = Split-Path -Parent $p
-            if (Test-PathEqual $parent $script:PluginDir) {
-                $candidates += $p
-            }
-        }
-    }
-    $flatPlugin = Join-Path $script:PluginDir 'tuitube.dll'
-    if (Test-Path -LiteralPath $flatPlugin -PathType Leaf) {
-        $alreadyListed = $false
-        foreach ($c in $candidates) {
-            if (Test-PathEqual $c $flatPlugin) { $alreadyListed = $true; break }
-        }
-        if (-not $alreadyListed) { $candidates += $flatPlugin }
-    }
-    $candidates = @($candidates | Sort-Object -Unique)
-    if ($candidates.Count -eq 0) { return }
-    if ($script:DryRun) {
-        foreach ($c in $candidates) {
-            if (Test-Path -LiteralPath $c -PathType Leaf) {
-                Write-Install "Would remove legacy flat mpv plugin file: $c"
-            }
-        }
-        return
-    }
-    $stagedHash = $null
-    foreach ($entry in @($script:PluginPlan)) {
-        if ($entry.Name -eq 'main.dll' -and (Test-Path -LiteralPath $entry.Source -PathType Leaf)) {
-            $stagedHash = Get-Sha256FileHash $entry.Source
-            break
-        }
-    }
-    foreach ($c in $candidates) {
-        if (-not (Test-Path -LiteralPath $c -PathType Leaf)) { continue }
-        $isOrphanPlugin = Test-PathEqual $c $flatPlugin
-        $registered = $false
-        if ($script:OldManifestOk -and $null -ne $script:OldManifest) {
-            foreach ($p in (Get-ManifestArray $script:OldManifest 'plugin_paths')) {
-                if (Test-PathEqual $p $c) { $registered = $true; break }
-            }
-        }
-        $remove = $registered
-        if ($isOrphanPlugin -and -not $registered -and $null -ne $stagedHash) {
-            if ((Get-Sha256FileHash $c) -eq $stagedHash) { $remove = $true }
-        }
-        if ($remove) {
-            try {
-                Remove-Item -LiteralPath $c -Force
-                Write-Install "Removed legacy flat mpv plugin file: $c"
-                foreach ($bak in @(Get-ChildItem -LiteralPath $script:PluginDir -Filter ((Split-Path -Leaf $c) + '.bak.*') -File -ErrorAction SilentlyContinue)) {
-                    try { Remove-Item -LiteralPath $bak.FullName -Force } catch { }
-                }
-            } catch {
-                Write-Warn "Could not remove legacy flat plugin file: $c"
-            }
-        } elseif ($isOrphanPlugin) {
-            try {
-                $backup = $c + '.bak.' + (Get-Date -Format 'yyyyMMddHHmmss')
-                Move-Item -LiteralPath $c -Destination $backup -Force
-                Write-Warn "Unmanaged flat mpv plugin neutralized (would conflict): $backup"
-            } catch {
-                Write-Warn "Could not neutralize unmanaged flat plugin file: $c"
-            }
+function Retire-PluginFiles {
+    $owned = @(Get-OwnedPluginPaths)
+    $targets = @($script:PluginPlan | ForEach-Object { $_.Target })
+    $flat = Join-Path $script:PluginDir 'tuitube.dll'
+    foreach ($path in @(($owned + @($flat)) | Sort-Object -Unique)) {
+        if ($targets -contains $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $backup = "$path.bak.$([Guid]::NewGuid().ToString('N'))"
+        try { Move-Item -LiteralPath $path -Destination $backup }
+        catch { Fail 9 "Could not retire mpv plugin file: $path" 'Close mpv and retry the installer.' }
+        $script:PluginBackups += [pscustomobject]@{ Original = $path; Backup = $backup; Managed = ($owned -contains $path) }
+        if ($owned -notcontains $path) {
+            $script:PluginForceBackups += $backup
+            Write-Warn "Previous flat plugin preserved at $backup"
         }
     }
 }
@@ -1913,30 +1878,12 @@ function Prepare-Plugin {
     $script:PluginManaged = $false
     $script:PluginPaths = @()
     $script:PluginPlan = @()
-    if (-not $script:InstallPlugin) {
-        if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
-            $oldPaths = Get-ManifestArray $script:OldManifest 'plugin_paths'
-            $carry = $true
-            foreach ($p in $oldPaths) {
-                if (-not (Test-PathWithin $p $script:PluginDir) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) {
-                    $carry = $false
-                    break
-                }
-            }
-            if ($carry -and $oldPaths.Count -gt 0) {
-                $script:PluginManaged = $true
-                $script:PluginPaths = $oldPaths
-                $script:ManagedRuntimeDlls = @(Get-ManifestArray $script:OldManifest 'managed_runtime_dlls')
-                Write-Check 'Carrying forward managed mpv plugin ownership'
-            }
-        }
-        return
-    }
+    if (-not $script:InstallPlugin) { return }
     $mpvAvailable = Test-CommandAvailable 'mpv'
     if (-not $mpvAvailable -and $script:ArchiveIsBundled) {
         $mpvAvailable = Test-Path -LiteralPath (Join-Path $script:StagedApp 'mpv.exe') -PathType Leaf
     }
-    if (-not $mpvAvailable) {
+    if (-not $mpvAvailable -and -not $script:MpvPending) {
         Fail 4 'mpv is required before installing the TuiTube plugin' 'Install mpv or re-run with -InstallMpv -Yes, then re-run the installer.'
     }
     Build-PluginPlan $script:StagedApp
@@ -1974,6 +1921,22 @@ function Install-AppSwap {
         Copy-Item -LiteralPath $script:ShimBackupPath -Destination $script:ShimPath -Force
     }
     Write-Install "Installed app tree at $($script:InstallDir)"
+}
+
+function Install-YtdlpRefresh {
+    if (-not $script:YtdlpRefresh) { return }
+    if (-not $script:AppSwapped) {
+        if (Test-Path -LiteralPath $script:YtdlpTarget -PathType Leaf) {
+            $script:YtdlpReplacedBackup = Join-Path $script:TempDir 'yt-dlp.previous'
+            Copy-Item -LiteralPath $script:YtdlpTarget -Destination $script:YtdlpReplacedBackup
+            $script:YtdlpReplaced = $true
+        } else {
+            $script:YtdlpNewInstalled = $true
+        }
+    }
+    Copy-Item -LiteralPath $script:YtdlpRefresh -Destination $script:YtdlpTarget -Force
+    [void](Test-StagedExecutable $script:YtdlpTarget '--version' 'Updated yt-dlp')
+    Write-Install "yt-dlp updated at $($script:YtdlpTarget)"
 }
 
 function Install-PreparedYtdlp {
@@ -2197,19 +2160,21 @@ function Install-PluginFiles {
     }
     if (-not (Test-Path -LiteralPath $script:PluginSubdir)) {
         New-Item -ItemType Directory -Path $script:PluginSubdir -Force | Out-Null
+        $script:PluginSubdirCreated = $true
     }
     foreach ($entry in $script:PluginPlan) {
         if ($entry.Skip) { continue }
         if ($entry.Exists) {
-            $backup = $entry.Target + '.bak.' + (Get-Date -Format 'yyyyMMddHHmmss')
-            Copy-Item -LiteralPath $entry.Target -Destination $backup -Force
+            $backup = $entry.Target + '.bak.' + [Guid]::NewGuid().ToString('N')
+            try { Move-Item -LiteralPath $entry.Target -Destination $backup }
+            catch { Fail 9 "Could not replace mpv plugin file: $($entry.Target)" 'Close mpv and retry the installer.' }
             $script:PluginBackups += [pscustomobject]@{ Original = $entry.Target; Backup = $backup; Managed = $entry.Managed }
             if (-not $entry.Managed) {
                 $script:PluginForceBackups += $backup
             }
         }
-        Copy-Item -LiteralPath $entry.Source -Destination $entry.Target -Force
         $script:PluginNewFiles += $entry.Target
+        Copy-Item -LiteralPath $entry.Source -Destination $entry.Target -Force
         Write-Install "mpv plugin file installed: $($entry.Target)"
     }
     foreach ($backup in $script:PluginForceBackups) {
@@ -2279,6 +2244,13 @@ function Rollback {
             }
         }
     }
+    if ($script:PluginSubdirCreated -and (Test-Path -LiteralPath $script:PluginSubdir -PathType Container)) {
+        try {
+            if (-not @(Get-ChildItem -LiteralPath $script:PluginSubdir -Force)) {
+                Remove-Item -LiteralPath $script:PluginSubdir
+            }
+        } catch { $ok = $false }
+    }
     if ($script:YtdlpNewInstalled -and (Test-Path -LiteralPath $script:YtdlpTarget)) {
         try { Remove-Item -LiteralPath $script:YtdlpTarget -Force } catch { $ok = $false }
     }
@@ -2303,6 +2275,8 @@ function Rollback {
         }
     }
     if (-not $ok) {
+        $script:RollbackIncomplete = $true
+        Write-Err "Recovery files: $($script:TempDir)"
         Write-Err 'Automatic rollback was incomplete. Manual recovery may be required.'
         if ($script:BackupDir) { Write-Err "Previous app backup: $($script:BackupDir)" }
         foreach ($item in $script:PluginBackups) { Write-Err "Previous plugin backup: $($item.Backup)" }
@@ -2328,7 +2302,7 @@ function Cleanup {
     if ($script:StagingDir -and (Test-Path -LiteralPath $script:StagingDir)) {
         try { Remove-Item -LiteralPath $script:StagingDir -Recurse -Force } catch { }
     }
-    if ($script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
+    if (-not $script:RollbackIncomplete -and $script:TempDir -and (Test-Path -LiteralPath $script:TempDir)) {
         try { Remove-Item -LiteralPath $script:TempDir -Recurse -Force } catch { }
     }
     # Remove the now-empty test tmp parent so cancelled/failed runs leave nothing
@@ -2346,20 +2320,14 @@ function Cleanup {
 }
 
 function Write-Manifest {
-    $managed = @()
-    $managedDllNames = @()
-    if (Test-Path -LiteralPath $script:InstallDir -PathType Container) {
-        foreach ($item in @(Get-ChildItem -LiteralPath $script:InstallDir -Recurse -File -Force)) {
-            if (Test-PathWithin $item.FullName $script:CacheDir) { continue }
-            $relative = $item.FullName.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
-            if ($relative -eq '.tuitube-install.json') { continue }
-            if ($script:PreservedFiles -contains $relative) { continue }
-            $managed += $relative
-        }
+    $managed = @($script:ManagedAppFiles)
+    if ((Test-PathWithin $script:ShimPath $script:InstallDir) -and
+        (Test-Path -LiteralPath $script:ShimPath -PathType Leaf)) {
+        $managed += $script:ShimPath.Substring($script:InstallDir.Length).TrimStart([char[]]@('\', '/'))
     }
-    if ($script:InstallPlugin) {
-        $managedDllNames = @($script:ManagedRuntimeDlls)
-    }
+    if ($script:YtdlpManaged) { $managed += 'yt-dlp.exe' }
+    $managedDllNames = @($script:ManagedRuntimeDlls)
+    $ownsIcon = $script:IconAvailable -and $managed -contains 'tuitube.ico' -and $script:PreservedFiles -notcontains 'tuitube.ico'
     $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $obj = [ordered]@{
         schema_version = 1
@@ -2376,31 +2344,36 @@ function Write-Manifest {
         plugin_paths = @($script:PluginPaths)
         launcher_managed = [bool]$script:LauncherManaged
         launcher_path = $(if ($script:LauncherManaged) { [string]$script:LauncherPath } else { '' })
-        icon_managed = [bool]$script:IconAvailable
-        icon_path = $(if ($script:IconAvailable) { [string]$script:IconPath } else { '' })
-        icon_sha256 = $(if ($script:IconAvailable -and (Test-Path -LiteralPath $script:IconPath -PathType Leaf)) { (Get-Sha256FileHash $script:IconPath).ToLowerInvariant() } else { '' })
+        icon_managed = [bool]$ownsIcon
+        icon_path = $(if ($ownsIcon) { [string]$script:IconPath } else { '' })
+        icon_sha256 = $(if ($ownsIcon -and (Test-Path -LiteralPath $script:IconPath -PathType Leaf)) { (Get-Sha256FileHash $script:IconPath).ToLowerInvariant() } else { '' })
         managed_runtime_dlls = @($managedDllNames | Sort-Object -Unique)
-        managed_files = @($managed | Sort-Object)
+        managed_files = @($managed | Where-Object { $_ -and $script:PreservedFiles -notcontains $_ } | Sort-Object -Unique)
         preserved_files = @($script:PreservedFiles)
     }
     $json = ConvertTo-Json -InputObject $obj -Depth 8
-    $tmp = Join-Path $script:InstallDir ('.tuitube-install.json.tmp.' + $PID)
-    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $script:ManifestPath -Force
+    $tmp = Join-Path $script:InstallDir ('.tuitube-install.json.tmp.' + [Guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $script:ManifestPath -PathType Leaf) {
+            [IO.File]::Replace($tmp, $script:ManifestPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tmp, $script:ManifestPath)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+        }
+    }
     Write-Install "Install manifest written to $($script:ManifestPath)"
 }
 
 function Complete-Install {
     $script:InstallSuccess = $true
-    if ($script:BackupDir -and (Test-Path -LiteralPath $script:BackupDir)) {
+    if ($script:KeepAppBackup -and $script:AppBackedUp) {
+        Write-Install "Previous app files kept at $($script:BackupDir)"
+    } elseif ($script:AppBackedUp -and (Test-Path -LiteralPath $script:BackupDir)) {
         try { Remove-Item -LiteralPath $script:BackupDir -Recurse -Force } catch { Write-Warn "Could not remove backup: $($script:BackupDir)" }
-    }
-    $parent = Split-Path -Parent $script:InstallDir
-    $leaf = Split-Path -Leaf $script:InstallDir
-    if (Test-Path -LiteralPath $parent) {
-        foreach ($old in @(Get-ChildItem -LiteralPath $parent -Directory -Filter "$leaf.bak.*" -ErrorAction SilentlyContinue)) {
-            try { Remove-Item -LiteralPath $old.FullName -Recurse -Force } catch { }
-        }
     }
     foreach ($backup in $script:PluginBackups) {
         if (-not ($script:PluginForceBackups -contains $backup.Backup) -and (Test-Path -LiteralPath $backup.Backup)) {
@@ -2621,7 +2594,18 @@ function Invoke-DryRun {
     Write-Check "Install directory: $($script:InstallDir)"
     Write-Check "PATH shim: $($script:ShimPath)"
     Write-Check "Start Menu shortcut: $($script:LauncherPath)"
-    Write-Check "Plugin target: $($script:PluginDir)"
+    $manifestPath = Join-Path $script:InstallDir '.tuitube-install.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        $script:OldManifest = Read-Manifest $manifestPath
+        $script:OldManifestOk = $null -ne $script:OldManifest
+    }
+    $bundle = Join-Path $script:PluginSubdir 'main.dll'
+    Write-Check "Plugin target: $bundle"
+    foreach ($path in @(Get-OwnedPluginPaths)) {
+        if (Test-PathEqual (Split-Path -Parent $path) $script:PluginDir) {
+            Write-Check "Would migrate managed flat mpv plugin file: $path"
+        }
+    }
     if ($script:Version) {
         Write-Check "Version: $($script:Version)"
     } else {
@@ -2661,10 +2645,10 @@ function Invoke-Install {
     Prepare-ManifestState
     Resolve-Release
     Set-ReleaseUrls
+    if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+        $script:InstallPlugin = $true
+    }
     if ($script:Update) {
-        if ([string]::IsNullOrEmpty($script:TempDir)) {
-            New-TempDir
-        }
         $script:InstallFfmpeg = $false
         Update-ManagedYtdlp
         Report-UpdateDependencies
@@ -2674,67 +2658,19 @@ function Invoke-Install {
         $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
         if (-not (Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.exe') -PathType Leaf)) {
             Write-Check "Manifest says $($script:ResolvedVersion) is installed, but tuitube.exe is missing; repairing"
-        } elseif (Test-InstalledMatchesRelease) {
+        } elseif ((Test-InstalledMatchesRelease) -and (Test-InstalledPluginSources)) {
             Write-Check "TuiTube $($script:ResolvedVersion) is already installed at $($script:InstallDir)"
             Test-InstalledSmoke
-            $script:MutationStarted = $true
-            $script:YtdlpManaged = [bool]($script:OldManifest.ytdlp_managed -eq $true)
-            $script:YtdlpPath = [string]$script:OldManifest.ytdlp_path
-            $script:PluginManaged = [bool]($script:OldManifest.plugin_managed -eq $true)
-            $script:PluginPaths = @(Get-ManifestArray $script:OldManifest 'plugin_paths')
             $script:PreservedFiles = @(Get-ManifestArray $script:OldManifest 'preserved_files')
-            $script:ManagedRuntimeDlls = @(Get-ManifestArray $script:OldManifest 'managed_runtime_dlls')
-            $script:PathEntryAdded = [bool]($script:OldManifest.path_entry_added -eq $true)
-            if ($script:OldManifest.path_entry_added -eq $true) {
-                $script:PathOldRaw = Get-UserPathRaw
-            }
-            Write-Shim
-            if (-not (Test-PathEntryPresent (Get-UserPathRaw) $script:BinDir)) {
-                $script:PathOldRaw = Get-UserPathRaw
-                $added = Add-UserPathEntry $script:BinDir
-                if ($added) {
-                    $script:PathChanged = $true
-                    $script:PathEntryAdded = $true
-                    Send-EnvironmentChange
-                }
-            }
-            Verify-Shim
-            $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.ico') -PathType Leaf
-            if ($script:LauncherEnabled) {
-                Write-LauncherEntry
-                Test-LauncherEntry
-            } elseif ($script:OldManifestOk -and $null -ne $script:OldManifest -and
-                $script:OldManifest.launcher_managed -eq $true -and
-                -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path)) {
-                Preserve-LauncherOwnership
-            }
-            if ($script:LauncherWritten -and $script:OldManifest.launcher_managed -eq $true -and
-                -not [string]::IsNullOrEmpty([string]$script:OldManifest.launcher_path) -and
-                -not [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.launcher_path, $script:LauncherPath)) {
-                Write-Warn "Previous Start Menu shortcut left in place: $($script:OldManifest.launcher_path)"
-            }
-            if ($script:InstallPlugin) {
-                $installedDll = Join-Path $script:InstallDir 'tuitube.dll'
-                if (-not (Test-Path -LiteralPath $installedDll -PathType Leaf)) {
-                    Fail 4 'The installed app is missing tuitube.dll' 'Re-run with -Force to reinstall the archive before installing the plugin.'
-                }
-                $script:PluginSourceDir = $script:InstallDir
-                # Reset ownership state seeded from the old manifest: legacy flat
-                # plugin_paths must not carry into the rewritten manifest after
-                # the subdir migration removes them.
-                $script:PluginManaged = $false
-                $script:PluginPaths = @()
-                Build-PluginPlan $script:InstallDir
-                Install-PluginFiles
-                Remove-LegacyFlatPluginFiles
-                $script:ManagedRuntimeDlls = @($script:PluginPlan | Where-Object { $_.Runtime } | ForEach-Object { 'tuitube\' + $_.Name } | Sort-Object -Unique)
-            }
-            Write-Manifest
-            $script:InstallSuccess = $true
+            $script:ManagedAppFiles = @(Get-ManifestArray $script:OldManifest 'managed_files')
+            if ($script:InstallPlugin) { Build-PluginPlan $script:InstallDir }
+            $script:MutationStarted = $true
+            Install-YtdlpRefresh
+            Complete-InstallIntegration
             Write-Install 'Already installed; app files were not changed'
             return
         } else {
-            Write-Check "Installed tuitube reports $($script:InstalledVersionReported); reinstalling $($script:ResolvedVersion)"
+            Write-Check "Installed files could not be verified; reinstalling $($script:ResolvedVersion)"
         }
     }
 
@@ -2743,13 +2679,6 @@ function Invoke-Install {
     $zip = Join-Path $script:TempDir $script:ArchiveName
     Download-Required $script:ArchiveUrl $zip 'TuiTube archive'
     Verify-Checksum $zip (Join-Path $script:TempDir 'SHA256SUMS.txt') $script:ArchiveName 'TuiTube archive'
-    if ($script:MpvPending -or ($script:NoYtdlp -and $script:InstallMpv -and -not (Test-CommandAvailable 'mpv'))) {
-        $script:MpvPending = $true
-        Install-MpvPackage
-    }
-    if (-not $script:Update) {
-        Install-FfmpegPackage
-    }
     Prepare-Staging
     Test-Archive $zip
     Expand-ArchiveSafe $zip $script:StagingDir
@@ -2765,16 +2694,32 @@ function Invoke-Install {
     }
     $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:StagedApp 'tuitube.ico') -PathType Leaf
     Prepare-Ytdlp
+    $script:ManagedAppFiles = @(Get-ChildItem -LiteralPath $script:StagedApp -Recurse -File -Force |
+        ForEach-Object { $_.FullName.Substring($script:StagedApp.Length).TrimStart([char[]]@('\', '/')) })
     Test-StagedSmoke
     Prepare-Plugin
+    Preserve-UnmanagedAppFiles
     if ($script:InstallPlugin) {
         Copy-PluginSourcesForInstall
+    }
+    if ($script:MpvPending -or ($script:NoYtdlp -and $script:InstallMpv -and -not (Test-CommandAvailable 'mpv'))) {
+        $script:MpvPending = $true
+        Install-MpvPackage
+    }
+    if (-not $script:Update) {
+        Install-FfmpegPackage
     }
     Install-AppSwap
     Install-PreparedYtdlp
     Install-StagedIcon
     $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.ico') -PathType Leaf
     Test-InstalledSmoke
+    Install-YtdlpRefresh
+    Complete-InstallIntegration
+}
+
+function Complete-InstallIntegration {
+    $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:InstallDir 'tuitube.ico') -PathType Leaf
     Write-Shim
     $script:PathOldRaw = Get-UserPathRaw
     $oldPathManaged = $false
@@ -2806,15 +2751,15 @@ function Invoke-Install {
         -not [StringComparer]::OrdinalIgnoreCase.Equals([string]$script:OldManifest.launcher_path, $script:LauncherPath)) {
         Write-Warn "Previous Start Menu shortcut left in place: $($script:OldManifest.launcher_path)"
     }
-    Install-PluginFiles
     if ($script:InstallPlugin) {
-        Remove-LegacyFlatPluginFiles
-        foreach ($entry in $script:PluginPlan) {
-            if ($entry.Runtime) {
-                $script:ManagedRuntimeDlls += ('tuitube\' + $entry.Name)
-            }
-        }
-        $script:ManagedRuntimeDlls = @($script:ManagedRuntimeDlls | Sort-Object -Unique)
+        Install-PluginFiles
+        Retire-PluginFiles
+        $script:ManagedRuntimeDlls = @($script:PluginPlan | Where-Object {
+            $_.Runtime -and $script:PluginPaths -contains $_.Target
+        } | ForEach-Object { 'tuitube\' + $_.Name })
+    }
+    if ($script:TestRoot -and $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST -eq '1') {
+        Fail 9 'Test failure before manifest commit' 'Re-run without failure injection.'
     }
     Write-Manifest
     Complete-Install

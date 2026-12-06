@@ -95,7 +95,7 @@ function New-TestZip([string]$ZipPath, [string]$Top, [hashtable]$Entries) {
     }
 }
 
-function New-Release([string]$Version, [string]$Dir) {
+function New-Release([string]$Version, [string]$Dir, [hashtable]$Overrides = @{}) {
     [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $Dir) 'expected-version.txt'), $Version, (New-Object System.Text.UTF8Encoding($false)))
     $entries = [ordered]@{
         'tuitube.exe' = 'fixture exe'
@@ -120,6 +120,10 @@ function New-Release([string]$Version, [string]$Dir) {
     } else {
         $top = 'tuitube-windows-x64'
         $zip = Join-Path $Dir 'tuitube-windows-x64.zip'
+    }
+    foreach ($name in $Overrides.Keys) {
+        if ($null -eq $Overrides[$name]) { $entries.Remove($name) }
+        else { $entries[$name] = $Overrides[$name] }
     }
     New-TestZip $zip $top $entries
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -1038,17 +1042,137 @@ function Test-UpgradeCleansFlatLayout {
         $manifest.plugin_paths = @($flatPlugin, $flatRuntime)
         $manifest.managed_runtime_dlls = @('runtime.dll')
         [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+        $thirdParty = Join-Path $scriptsRoot 'other.dll'
+        $backup = $flatRuntime + '.bak.previous'
+        [IO.File]::WriteAllText($thirdParty, 'other plugin')
+        [IO.File]::WriteAllText($backup, 'old backup')
+        $beforeManifest = [IO.File]::ReadAllText($manifestPath)
+        $locked = [IO.File]::Open($flatRuntime, 'Open', 'Read', 'Read')
+        try {
+            Assert-Exit 'locked legacy runtime fails migration' 9 { Invoke-Installer @('-Update') }
+        } finally { $locked.Dispose() }
+        $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST = '1'
+        try {
+            Assert-Exit 'injected failure rolls back migration' 9 { Invoke-Installer @('-Update') }
+        } finally { $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST = $null }
+        Assert-Equal 'migration rollback retains manifest' $beforeManifest ([IO.File]::ReadAllText($manifestPath))
+        Assert-Equal 'migration rollback restores flat plugin' 'fixture dll' ([IO.File]::ReadAllText($flatPlugin))
+        Assert-Equal 'migration rollback restores flat runtime' 'fixture runtime' ([IO.File]::ReadAllText($flatRuntime))
         # Same-version repair run: must migrate to the subdir layout and remove
         # every legacy flat file so mpv cannot double-load anything.
-        Assert-Exit 'same-version repair exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+        Assert-Exit 'same-version update migrates managed plugin' 0 { Invoke-Installer @('-Version','v0.1.0-test','-Update') }
         Assert-True 'flat tuitube.dll removed by migration' (-not (Test-Path -LiteralPath $flatPlugin))
         Assert-True 'flat runtime.dll removed by migration' (-not (Test-Path -LiteralPath $flatRuntime))
-        Assert-True 'zero dll files at scripts root after migration' (@(Get-ChildItem -LiteralPath $scriptsRoot -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -eq 0)
+        Assert-Equal 'third-party script retained' 'other plugin' ([IO.File]::ReadAllText($thirdParty))
+        Assert-Equal 'previous backup retained' 'old backup' ([IO.File]::ReadAllText($backup))
         Assert-True 'subdir main.dll present after migration' (Test-Path -LiteralPath (Join-Path $subdir 'main.dll') -PathType Leaf)
         Assert-True 'subdir runtime.dll present after migration' (Test-Path -LiteralPath (Join-Path $subdir 'runtime.dll') -PathType Leaf)
+        New-Release 'v0.2.0-test' (Join-Path $case 'release') @{
+            'tuitube.dll' = 'updated plugin'
+            'PLUGIN-DEPS.txt' = "new-runtime.dll`n"
+            'new-runtime.dll' = 'updated runtime'
+            'runtime.dll' = $null
+        }
+        Assert-Exit 'newer update refreshes managed plugin' 0 { Invoke-Installer @('-Version','v0.2.0-test','-Update') }
+        Assert-Equal 'updated plugin bytes' 'updated plugin' ([IO.File]::ReadAllText((Join-Path $subdir 'main.dll')))
+        Assert-True 'retired bundle dependency removed' (-not (Test-Path -LiteralPath (Join-Path $subdir 'runtime.dll')))
+        Assert-True 'updated manifest owns new dependency' ((Get-Manifest $case).plugin_paths -contains (Join-Path $subdir 'new-runtime.dll'))
+        $before = Get-Manifest $case
+        $before.PSObject.Properties.Remove('installed_at')
+        Assert-Exit 'repeat managed update succeeds' 0 { Invoke-Installer @('-Version','v0.2.0-test','-Update') }
+        $after = Get-Manifest $case
+        $after.PSObject.Properties.Remove('installed_at')
+        Assert-Equal 'repeat managed update preserves ownership' (ConvertTo-Json $before -Depth 8) (ConvertTo-Json $after -Depth 8)
+
+
     } finally {
         $env:PATH = $oldPath
     }
+}
+
+function Test-PluginInventory {
+    $case = Setup-Case 'plugin-inventory'
+    $release = Join-Path $case 'release'
+    $app = Join-Path $case 'root\AppData\Local\TuiTube'
+    $bundle = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube'
+    New-Release 'v0.1.0-test' $release @{ 'PLUGIN-DEPS.txt' = "runtime.dll`nmissing.dll`n" }
+    Assert-Exit 'incomplete plugin inventory fails before install' 7 { Invoke-Installer @('-InstallPlugin') }
+    Assert-True 'bad inventory installs no app' (-not (Test-Path -LiteralPath $app))
+    New-Release 'v0.1.0-test' $release @{ 'PLUGIN-DEPS.txt' = '' }
+    Assert-Exit 'empty inventory installs standalone plugin' 0 { Invoke-Installer @('-InstallPlugin') }
+    Assert-True 'empty inventory excludes runtime' (-not (Test-Path -LiteralPath (Join-Path $bundle 'runtime.dll')))
+    Remove-Item -LiteralPath (Join-Path $app 'tuitube.dll')
+    Assert-Exit 'missing local plugin source repaired from archive' 0 { Invoke-Installer @('-Update') }
+    Assert-True 'verified source restored' (Test-Path -LiteralPath (Join-Path $app 'tuitube.dll') -PathType Leaf)
+
+    New-Release 'v0.1.0-test' $release @{ 'PLUGIN-DEPS.txt' = $null }
+    New-AppProbe $case 'legacy' | Out-Null
+    Assert-Exit 'legacy version probe takes verified archive path' 0 { Invoke-Installer @('-Update') }
+    Assert-True 'legacy archive DLL fallback installed' (Test-Path -LiteralPath (Join-Path $bundle 'runtime.dll') -PathType Leaf)
+}
+
+function Test-AppFileOwnership {
+    $case = Setup-Case 'app-file-ownership'
+    $app = Join-Path $case 'root\AppData\Local\TuiTube'
+    $nested = 'personal\notes.txt'
+    Assert-Exit 'unattended install seeds app' 0 { Invoke-Installer @('-Yes') }
+    Assert-True 'unattended install leaves plugin off' (-not (Get-Manifest $case).plugin_managed)
+    New-Item -ItemType Directory -Path "$app\personal", "$app.bak.previous" | Out-Null
+    [IO.File]::WriteAllText((Join-Path $app $nested), 'my notes')
+    [IO.File]::WriteAllText("$app.bak.previous\notes.txt", 'old backup')
+    Assert-Exit 'same-tag repair succeeds' 0 { Invoke-Installer @('-Update') }
+    Assert-True 'same-tag repair leaves notes unmanaged' ((Get-Manifest $case).managed_files -notcontains $nested)
+    Assert-Equal 'same-tag repair preserves notes' 'my notes' ([IO.File]::ReadAllText((Join-Path $app $nested)))
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    Assert-Exit 'upgrade keeps user files' 0 { Invoke-Installer @('-Version','v0.2.0-test','-Update') }
+    Assert-True 'upgrade leaves notes unmanaged' ((Get-Manifest $case).managed_files -notcontains $nested)
+    Assert-Equal 'upgrade preserves notes' 'my notes' ([IO.File]::ReadAllText((Join-Path $app $nested)))
+    Assert-Equal 'upgrade preserves old backup' 'old backup' ([IO.File]::ReadAllText("$app.bak.previous\notes.txt"))
+    Assert-Exit 'uninstall keeps user files' 0 { Invoke-Installer @('-Uninstall') }
+    $preserved = Get-ChildItem -Path "$app.preserved.*" -Directory | Select-Object -First 1
+    Assert-Equal 'uninstall preserves notes' 'my notes' ([IO.File]::ReadAllText((Join-Path $preserved.FullName $nested)))
+}
+
+function Test-ForceRecovery {
+    $case = Setup-Case 'force-recovery'
+    $app = Join-Path $case 'root\AppData\Local\TuiTube'
+    New-Item -ItemType Directory -Path $app -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $app 'manual.txt'), 'manual copy')
+    Assert-Exit 'forced manual replacement succeeds' 0 { Invoke-Installer @('-Force') }
+    $backup = Get-ChildItem -Path "$app.bak.*" -Directory | Select-Object -First 1
+    Assert-Equal 'forced manual replacement saves old directory' 'manual copy' ([IO.File]::ReadAllText((Join-Path $backup.FullName 'manual.txt')))
+    [IO.File]::WriteAllText((Join-Path $app 'new-file.txt'), 'user copy')
+    New-Release 'v0.2.0-test' (Join-Path $case 'release') @{ 'new-file.txt' = 'release copy' }
+    Assert-Exit 'upgrade refuses unmanaged collision' 9 { Invoke-Installer @('-Version','v0.2.0-test') }
+    Assert-Equal 'refused collision leaves user file' 'user copy' ([IO.File]::ReadAllText((Join-Path $app 'new-file.txt')))
+    Assert-Exit 'forced collision has recovery path' 0 { Invoke-Installer @('-Version','v0.2.0-test','-Force') }
+    $recovery = Get-ChildItem -Path "$app.bak.*" -Directory | Where-Object {
+        Test-Path -LiteralPath (Join-Path $_.FullName 'new-file.txt')
+    } | Select-Object -First 1
+    Assert-Equal 'forced collision saves user file' 'user copy' ([IO.File]::ReadAllText((Join-Path $recovery.FullName 'new-file.txt')))
+    Assert-Equal 'forced collision installs release file' 'release copy' ([IO.File]::ReadAllText((Join-Path $app 'new-file.txt')))
+}
+
+function Test-RefreshRollback {
+    $case = Setup-Case 'refresh-rollback'
+    Initialize-ManagedYtdlpCase $case
+    $app = Join-Path $case 'root\AppData\Local\TuiTube'
+    $manifest = Join-Path $app '.tuitube-install.json'
+    $pathFile = Join-Path $case 'root\user-path.txt'
+    $beforeManifest = [IO.File]::ReadAllText($manifest)
+    $beforePath = [IO.File]::ReadAllText($pathFile)
+    $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST = '1'
+    try {
+        Assert-Exit 'failed consented refresh rolls back' 9 {
+            Invoke-InstallerPrompt @('-Update','-Version','v0.1.0-test') @('','')
+        }
+    } finally {
+        $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST = $null
+    }
+    Assert-Equal 'prior manifest restored' $beforeManifest ([IO.File]::ReadAllText($manifest))
+    Assert-Equal 'prior PATH restored' $beforePath ([IO.File]::ReadAllText($pathFile))
+    Assert-Equal 'prior yt-dlp restored' 'fixture ytdlp' ([IO.File]::ReadAllText((Join-Path $app 'yt-dlp.exe')))
+    Assert-Exit 'consented refresh retries' 0 { Invoke-InstallerPrompt @('-Update','-Version','v0.1.0-test') @('','') }
 }
 
 function Test-UninstallRemovesEmptySubdir {
@@ -1209,6 +1333,10 @@ try {
     Test-PluginInstall
     Test-PluginSubdirLayout
     Test-UpgradeCleansFlatLayout
+    Test-PluginInventory
+    Test-AppFileOwnership
+    Test-ForceRecovery
+    Test-RefreshRollback
     Test-UninstallRemovesEmptySubdir
     Test-OrphanFlatPluginBackedUp
     Test-PluginConflict

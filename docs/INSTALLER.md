@@ -226,10 +226,12 @@ The plugin is opt-in only.
 - Linux target: `${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts/tuitube.so`
 - Windows target: `%APPDATA%\mpv\scripts\tuitube\main.dll` plus archive runtime DLLs in the same folder (an mpv script-bundle subdirectory, so mpv auto-loads exactly one plugin and never scans the dependency DLLs)
 
-On upgrade from releases that installed the plugin flat into `mpv\scripts`, the Windows
-installer automatically removes the legacy flat `tuitube.dll` and its managed runtime
-DLLs so mpv cannot load the plugin twice; an unmanaged flat `tuitube.dll` is renamed to
-`*.bak.<timestamp>` with a warning instead of being deleted.
+Windows updates and reinstalls refresh an installer-managed plugin automatically.
+For a legacy flat installation, the installer moves managed files out of
+`mpv\scripts` and installs the bundle in `mpv\scripts\tuitube`. It saves an
+unmanaged flat `tuitube.dll` under an inactive `.bak.<id>` name and leaves other
+unowned DLLs alone. If a running mpv process locks a plugin file, close mpv and
+retry. The installer reports the affected path.
 
 Existing unmanaged plugin files are not overwritten unless `--force` / `-Force` is used;
 the previous file is backed up first. Uninstall removes plugin files only when the manifest
@@ -250,6 +252,14 @@ successfully reports the requested tag with `tuitube --version`. That path still
 the shim and preserves manifest ownership. If the local version check fails or reports
 a different tag, the installer fetches and verifies the archive again, including for
 a pinned release.
+
+On Windows, a same-version run skips the download when the installed executable
+reports the requested tag and any requested plugin has a complete managed source
+inventory. Otherwise the installer downloads and verifies the release archive.
+User files in the app directory are carried forward. When forced replacement
+displaces a user file or a manual installation, the installer reports the
+recovery directory next to the app. Plugin force backups sit beside their
+original files.
 
 The published `v0.1.2` archive predates `tuitube --version`. Once the archive checksum
 is verified, the installer can accept a legacy executable when its help advertises
