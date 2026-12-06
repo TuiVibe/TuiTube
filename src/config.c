@@ -487,7 +487,7 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     tt_parse_age_seconds(cfg->max_feed_age, &cfg->max_feed_age_sec);
     cfg->allow_hdr = false;
     cfg->all_codecs = false;
-    cfg->hide_members_only = false;
+    cfg->hide_members_only = true;
     cfg->original_titles = true;
     cfg->download_dir = tt_strdup("");
     add_default_keybindings(cfg);

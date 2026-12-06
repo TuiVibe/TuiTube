@@ -33,7 +33,7 @@
   "max_feed_age": "1 month",
   "allow_hdr": false,
   "all_codecs": false,
-  "hide_members_only": false,
+  "hide_members_only": true,
   "original_titles": true,
   "download_dir": "",
   "key_bindings": [

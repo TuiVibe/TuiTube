@@ -141,15 +141,17 @@ bool player_map_video_format(const char *video_format, bool allow_hdr, bool all_
         p += 3;
     }
 
-    const char *codec = "avc1";
+    const char *codec = NULL;
     if (tt_strcasestr(p, "av1") != NULL) {
         codec = "av01";
     } else if (tt_strcasestr(p, "vp9") != NULL) {
         codec = "vp9";
+    } else if (tt_strcasecmp(p, "_avc") == 0) {
+        codec = "avc1";
     }
 
     const char *hdr_flt = allow_hdr ? "" : "[dynamic_range!=HDR]";
-    if (all_codecs) {
+    if (all_codecs || !codec) {
         snprintf(out, out_cap,
                  "bestvideo[height<=%ld][fps<=%d]%s+bestaudio/best[height<=%ld]/best",
                  h, fps, hdr_flt, h);

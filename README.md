@@ -140,6 +140,8 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 
 All 29 keys, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
+To use your YouTube session for Premium formats or paid channel videos, see [YouTube cookie setup](docs/CONFIGURATION.md#youtube-cookie-setup).
+
 **Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder. (For the mpv plugin, the marker moves config/history into the plugin folder, but cache and downloads stay in the standard user locations.)
 
 **Where things live:** config, favorites (`favlist.json`), and history (`history.json`) in the config directory above; thumbnails cached in `~/.cache/tuitube/thumbs` / `%LOCALAPPDATA%\tuitube\thumbs`. The standalone app and the mpv plugin share all of it.

@@ -635,16 +635,28 @@ static void test_player_format_mapping(void) {
     char out[512];
 
     assert(player_map_video_format("1080p60", false, false, out, sizeof(out)));
-    assert(strstr(out, "height<=1080") != NULL);
-    assert(strstr(out, "fps<=60") != NULL);
-    assert(strstr(out, "[dynamic_range!=HDR]") != NULL);
-    assert(strstr(out, "[vcodec^=avc1]") != NULL);
+    const char *neutral = "bestvideo[height<=1080][fps<=60][dynamic_range!=HDR]"
+                          "+bestaudio/best[height<=1080]/best";
+    assert(strcmp(out, neutral) == 0);
+    assert(player_map_video_format("", false, false, out, sizeof(out)));
+    assert(strcmp(out, neutral) == 0);
+    assert(player_map_video_format("1080p60_unknown", false, false, out, sizeof(out)));
+    assert(strcmp(out, neutral) == 0);
+
+    assert(player_map_video_format("1080p60_avc", false, false, out, sizeof(out)));
+    assert(strcmp(out, "bestvideo[height<=1080][fps<=60][dynamic_range!=HDR][vcodec^=avc1]"
+                       "+bestaudio/bestvideo[height<=1080][fps<=60][dynamic_range!=HDR]"
+                       "+bestaudio/best[height<=1080]/best") == 0);
 
     assert(player_map_video_format("720p_vp9", true, false, out, sizeof(out)));
-    assert(strstr(out, "height<=720") != NULL);
-    assert(strstr(out, "fps<=30") != NULL);
-    assert(strstr(out, "dynamic_range") == NULL);
-    assert(strstr(out, "[vcodec^=vp9]") != NULL);
+    assert(strcmp(out, "bestvideo[height<=720][fps<=30][vcodec^=vp9]"
+                       "+bestaudio/bestvideo[height<=720][fps<=30]"
+                       "+bestaudio/best[height<=720]/best") == 0);
+
+    assert(player_map_video_format("2160p60_av1", false, false, out, sizeof(out)));
+    assert(strcmp(out, "bestvideo[height<=2160][fps<=60][dynamic_range!=HDR][vcodec^=av01]"
+                       "+bestaudio/bestvideo[height<=2160][fps<=60][dynamic_range!=HDR]"
+                       "+bestaudio/best[height<=2160]/best") == 0);
 
     assert(player_map_video_format("2160p60_av1", false, true, out, sizeof(out)));
     assert(strstr(out, "height<=2160") != NULL);
@@ -674,7 +686,8 @@ static void test_player_utf8_validation(void) {
 
     char dl[512];
     player_map_download_format("1080p60", false, false, true, dl, sizeof(dl));
-    assert(strstr(dl, "bestvideo") != NULL);
+    assert(strcmp(dl, "bestvideo[height<=1080][fps<=60][dynamic_range!=HDR]"
+                      "+bestaudio/best[height<=1080]/best") == 0);
     player_map_download_format("1080p60", false, false, false, dl, sizeof(dl));
     assert(strstr(dl, "bestvideo") == NULL);
     assert(strcmp(dl, "best[height<=1080][ext=mp4]/best[height<=1080]/best") == 0);
@@ -1191,7 +1204,6 @@ static void test_config_members_only_and_download(void) {
     snprintf(cfg_file, sizeof(cfg_file), "%s/tuitube.json", tmpdir);
     const char *cfg_json =
         "{\n"
-        "  \"hide_members_only\": true,\n"
         "  \"download_dir\": \"~/MyVideos\"\n"
         "}\n";
     assert(tt_write_file_atomic(cfg_file, cfg_json, strlen(cfg_json)));
@@ -1218,17 +1230,29 @@ static void test_config_members_only_and_download(void) {
     /* Alias "hide_member_videos" + relative download_dir */
     const char *alias_json =
         "{\n"
-        "  \"hide_member_videos\": true,\n"
+        "  \"hide_member_videos\": false,\n"
         "  \"download_dir\": \"saved\"\n"
         "}\n";
     assert(tt_write_file_atomic(cfg_file, alias_json, strlen(alias_json)));
     assert(config_load(&cfg, tmpdir));
-    assert(cfg.hide_members_only == true);
+    assert(cfg.hide_members_only == false);
     resolved = config_resolve_download_dir(&cfg);
     char expected_rel[PATH_MAX + 16];
     snprintf(expected_rel, sizeof(expected_rel), "%s/saved", cfg.config_dir);
     assert(resolved && strcmp(resolved, expected_rel) == 0);
     free(resolved);
+    config_free(&cfg);
+
+    const char *visibility_json = "{\"hide_members_only\": false}";
+    assert(tt_write_file_atomic(cfg_file, visibility_json, strlen(visibility_json)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.hide_members_only == false);
+    config_free(&cfg);
+
+    const char *conflict_json = "{\"hide_members_only\": true, \"hide_member_videos\": false}";
+    assert(tt_write_file_atomic(cfg_file, conflict_json, strlen(conflict_json)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.hide_members_only == true);
     config_free(&cfg);
 
     test_unlink_file(cfg_file);

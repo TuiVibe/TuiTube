@@ -394,8 +394,17 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          if [ -f RELEASE_NOTES.md ]; then
-            cp RELEASE_NOTES.md release-notes.md
+          notes_prefix="### What's New in "
+          if [ -f RELEASE_NOTES.md ] && awk -v prefix="$notes_prefix" -v tag="$TAG" '
+            index($0, prefix) == 1 {
+              in_version = 1
+              selected = ($0 == prefix tag)
+              if (selected) found = 1
+            }
+            index($0, prefix) != 1 && /^### / { in_version = 0 }
+            !in_version || selected
+            END { if (!found) exit 1 }
+          ' RELEASE_NOTES.md > release-notes.md; then
             GENERATE_NOTES_FLAG=""
           else
             GENERATE_NOTES_FLAG="--generate-notes"

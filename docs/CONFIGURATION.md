@@ -94,6 +94,30 @@ Invoke-WebRequest https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-d
 
 Alternatively, save the binary anywhere and point `"ytdlp_path"` in `tuitube.json` to that file or directory.
 
+### YouTube Cookie Setup
+
+To use an existing YouTube session for mpv playback, downloads, and yt-dlp search and playlist fallbacks, add this line to your yt-dlp user config. On Linux, use `~/.config/yt-dlp/config` or `$XDG_CONFIG_HOME/yt-dlp/config` if that variable is set. On Windows, use `%APPDATA%/yt-dlp/config`.
+
+```text
+--cookies-from-browser firefox
+```
+
+Use a browser profile where you are signed in to YouTube. If you already have a Netscape-format cookie file, you can use this line instead. Keep the file private because it contains session credentials.
+
+```text
+--cookies "/path/to/cookies.txt"
+```
+
+For mpv playback only, add the following line to your active `mpv.conf`. This applies to standalone playback in mpv and playback inside the plugin host.
+
+```ini
+ytdl-raw-options-append=cookies-from-browser=firefox
+```
+
+Your video, account, and format settings determine whether yt-dlp can select a higher-bitrate stream. Premium and paid channel memberships grant different benefits. TuiTube still browses InnerTube and RSS anonymously. To show marked members-only videos, set `"hide_members_only": false`. For the favorites feed, also set `"feed_use_rss": false` to use public channel browsing. The public listing must expose the video, and playback requires the appropriate channel membership.
+
+See [yt-dlp configuration](https://github.com/yt-dlp/yt-dlp#configuration) and the [mpv manual](https://mpv.io/manual/stable/#options-ytdl-raw-options).
+
 ---
 
 ## 3. JSON Syntax
@@ -122,9 +146,9 @@ All 29 configuration keys are optional; omitted keys keep their built-in default
 | `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
 | `sponsorblock` | `string` | `"auto"` | `"manual"`, `"auto"`, `"off"` | Manual shows a skip prompt in mpv. Auto skips sponsors on first encounter and lets you rewind to watch them. Off disables SponsorBlock lookups. Manual and auto send your IP address and a four-character hash prefix of the video ID to SponsorBlock. |
 | `ytdlp_path` | `string` | `""` | `""` (auto-detect), `~`/`~/...`, file path, directory path (auto-appends `yt-dlp` / `yt-dlp.exe`), relative path (`<config_dir>` then `<exe_dir>`), or binary name. On Windows JSON, use forward slashes `"C:/Tools/yt-dlp.exe"` or escaped backslashes `"C:\\Tools\\yt-dlp.exe"`. | Used by dependency checks, standalone `mpv` (`--script-opts-append=ytdl_hook-ytdl_path=...`), `mpv` plugin (`loadfile` file-local `script-opts-append`), `Ctrl+S` downloads, and `yt-dlp` search fallback. Non-empty values are strict (no silent fallback to system `yt-dlp` on error). |
-| `video_format` | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | **Standalone:** empty falls back to `"1080p60"`. **`mpv` plugin:** empty omits `--ytdl-format` so `mpv.conf` applies; non-empty overrides host `ytdl-format`. |
+| `video_format` | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"1080p60_avc"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | Plain shorthand lets yt-dlp rank eligible codecs. Standalone uses `"1080p60"` for an empty setting. The mpv plugin inherits the host format for an empty setting and applies an explicit format when given. |
 | `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
-| `all_codecs` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` prefers `avc1` (or `_vp9` / `_av1` suffix) with fallback to any codec. |
+| `all_codecs` | `boolean` | `false` | `true` / `false` | When `false`, an explicit `_avc`, `_vp9` or `_av1` suffix prefers that codec and falls back to any codec. When `true`, yt-dlp ranks eligible codecs even with a suffix. |
 | `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
 | `theme` | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
 | `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
@@ -137,7 +161,7 @@ All 29 configuration keys are optional; omitted keys keep their built-in default
 | `feed_use_rss` | `boolean` | `true` | `true` / `false` | `true` uses fast YouTube Atom RSS feeds (max 15 items/channel); `false` uses InnerTube `browse` (enables `hide_members_only` in Feed). |
 | `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
 | `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
-| `hide_members_only` | `boolean` | `false` | `true` / `false` | Also accepts alias `"hide_member_videos"`. Hides channel-members-only videos in search/browse/recommended (and Feed when `feed_use_rss: false`). |
+| `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
 | `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `key_bindings` | `array` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |
