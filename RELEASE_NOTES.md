@@ -10,6 +10,13 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.1.5
+
+- **Independent mpv windows and YouTube Autoplay.** Open a video in a new mpv window from TuiTube or the F12 overlay. With Autoplay enabled, each window independently follows YouTube's Up next.
+- **Windows mpv plugin repair.** Updates migrate installer-managed flat DLLs into the `scripts\tuitube` bundle. The installer preserves user-added files and can restore the previous plugin files if the update fails.
+- **Linux installer repair.** A same-version update fetches the verified archive again if the installed executable cannot report its version.
+- **Bounded thumbnail storage.** TuiTube trims the thumbnail cache to 64 MiB at startup and checks its size periodically while running.
+
 ### What's New in v0.1.4
 
 - **Play whole playlists in your player** — a new *Play Playlist* button (plus context-menu entry and bindable `play_playlist` key) sends the full playlist to mpv instead of a single video. YouTube Mixes (`RD…`/`OL…`/`UL…` ids), which are unviewable in browsers and yt-dlp alike, are routed through seeded watch URLs so they play through too.

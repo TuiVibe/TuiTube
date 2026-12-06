@@ -140,16 +140,17 @@ jobs:
         run: |
           TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           mkdir -p dist/tuitube-windows-x64/docs dist/tuitube-windows-x64/examples
-          cp tuitube.exe tuitube.dll README.md LICENSE dist/tuitube-windows-x64/
+          cp tuitube.exe tuitube.dll tuitube-plugin.dll README.md LICENSE dist/tuitube-windows-x64/
           cp assets/tuitube.ico dist/tuitube-windows-x64/tuitube.ico
           cp examples/tuitube.json dist/tuitube-windows-x64/tuitube.json
           cp docs/CONFIGURATION.md dist/tuitube-windows-x64/docs/CONFIGURATION.md
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-windows-x64/examples/
-          ldd ./tuitube.exe ./tuitube.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r cp -t dist/tuitube-windows-x64/
-          # Runtime DLLs the mpv plugin actually needs (subset of the flat copy
-          # above, which also covers tuitube.exe-only deps). The installer reads
-          # this list so mpv-adjacent DLLs never land in mpv's scripts directory.
-          ldd ./tuitube.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r -n1 basename | sort -u > dist/tuitube-windows-x64/PLUGIN-DEPS.txt
+          ldd ./tuitube.exe ./tuitube.dll ./tuitube-plugin.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r cp -t dist/tuitube-windows-x64/
+          # Include the payload loaded by tuitube.dll and its runtime imports.
+          {
+            printf '%s\n' tuitube-plugin.dll
+            ldd ./tuitube.dll ./tuitube-plugin.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r -n1 basename
+          } | sort -u > dist/tuitube-windows-x64/PLUGIN-DEPS.txt
           (cd dist && zip -r9 tuitube-windows-x64.zip tuitube-windows-x64)
 
           cp -a dist/tuitube-windows-x64 dist/tuitube-windows-x64-bundled
@@ -252,12 +253,15 @@ jobs:
         run: |
           $dist = (Resolve-Path ./dist).Path
           $installer = (Resolve-Path ./install.ps1).Path
+          $powershell = Join-Path $PSHOME 'powershell.exe'
           $standalone = Get-ChildItem "$dist/mpv-extract" -Filter mpv.exe -File -Recurse |
             Select-Object -First 1
           if (-not $standalone) { throw 'Standalone mpv is missing' }
           $env:PATH = "$($standalone.DirectoryName);$env:SystemRoot\System32;$env:SystemRoot"
           $env:TUITUBE_RELEASE_BASE_URL = ([Uri]($dist + '\')).AbsoluteUri
           $env:TUITUBE_TEST_NONINTERACTIVE = '1'
+          # Isolate installer writes while exercising the packaged executables.
+          $env:TUITUBE_TEST_REAL_BINARIES = '1'
           $root = Join-Path $env:RUNNER_TEMP ("mpv-smoke-" + [Guid]::NewGuid().ToString('N'))
 
           function Test-InstalledPlugin($hostPath, $config, $log, [bool]$expectBinding) {
@@ -294,8 +298,8 @@ jobs:
                 if (-not $found -or $loads -ne 1 -or $trace -match 'C plugin error|Could not load cplugin') {
                   throw 'Installed TuiTube plugin did not load exactly once'
                 }
-              } elseif ($found) {
-                throw 'Plugin smoke check accepted a bundle missing main.dll'
+              } elseif ($found -or $loads -ne 1 -or $trace -notmatch 'Could not load cplugin') {
+                throw 'mpv did not reject the bundle missing tuitube-plugin.dll as expected'
               }
             } catch {
               if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
@@ -319,7 +323,7 @@ jobs:
               New-Item -ItemType Directory -Path $env:TUITUBE_TEST_ROOT -Force | Out-Null
               $arguments = @('-Version', $env:TUITUBE_SMOKE_TAG, '-InstallPlugin', '-Yes')
               if ($archive -eq $archives[0]) { $arguments += '-NoYtdlp' }
-              & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer @arguments
+              & $powershell -NoProfile -ExecutionPolicy Bypass -File $installer @arguments
               if ($LASTEXITCODE -ne 0) { throw "Installer failed for $archive" }
               $config = Join-Path $env:TUITUBE_TEST_ROOT 'AppData\Roaming\mpv'
               $hostPath = $standalone.FullName
@@ -328,7 +332,7 @@ jobs:
               }
               Test-InstalledPlugin $hostPath $config (Join-Path $root "$archive.log") $true
               if ($archive -eq $archives[0]) {
-                Remove-Item -LiteralPath (Join-Path $config 'scripts\tuitube\main.dll')
+                Remove-Item -LiteralPath (Join-Path $config 'scripts\tuitube\tuitube-plugin.dll')
                 Test-InstalledPlugin $hostPath $config (Join-Path $root 'missing-plugin.log') $false
               }
             }
@@ -410,7 +414,7 @@ jobs:
           Both installers verify `SHA256SUMS.txt`, support `--install-plugin` / `-InstallPlugin` and `--uninstall` / `-Uninstall`, and preserve user config/state with atomic rollback on failure (see `docs/INSTALLER.md`).
 
           ### Highlights & What's New
-          - **Dual Native Targets & `mpv` C Plugin:** Pure-C17 Cairo/PangoCairo UI for Linux Wayland (`wl_shm`, fractional HiDPI scaling, `text-input-v3` IME) and Windows Win32 (`DIBSection`, Per-Monitor-DPI-v2, IMM32 IME), plus a single-file `mpv` OSD C plugin (`tuitube.so` / `tuitube.dll`, toggled with `F12` and zero `libmpv` build/runtime dependency).
+          - **Dual Native Targets & `mpv` C Plugin:** Pure-C17 Cairo/PangoCairo UI for Linux Wayland (`wl_shm`, fractional HiDPI scaling, `text-input-v3` IME) and Windows Win32 (`DIBSection`, Per-Monitor-DPI-v2, IMM32 IME), plus a native `mpv` OSD C plugin (`tuitube.so` / `tuitube.dll`, toggled with `F12` and zero `libmpv` build/runtime dependency).
           - **Original Titles & Descriptions (`original_titles`, default `true`):** Restores uploader-original titles and selected video descriptions via neutral `youtubei/v1/player` and `/oembed` lookups with race-free caching, 3-tier `HttpPool` job priority (interactive requests ahead of background original-title jobs and thumbnails), and detail-request cancellation. Set `"original_titles": false` to opt back into localized text everywhere (lists, detail pane, History/Favorites, and player titles).
           - **Clickable Description Links & Copy Description:** Plain HTTP(S), `www.`, and conservative bare-domain URLs in the detail description are underlined with cached layout hit-testing and open in your default browser on click; truncated `...` tokens and oversized (>2048-byte) tokens are ignored. **Copy Description** copies the exact description displayed.
           - **Relative Publish Age & Channel Pill Polish:** Video rows show YouTube's localized relative publish age (e.g. `"20 minutes ago"`, `"3 days ago"`) right-aligned beside the channel name while keeping full absolute publish dates in the detail pane, and long channel names truncate cleanly with ellipsis inside the clickable author pill.

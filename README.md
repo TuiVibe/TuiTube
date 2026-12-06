@@ -109,7 +109,7 @@ TuiTube also builds as a native mpv plugin — press `F12` inside mpv and the fu
 cp ./tuitube.so ~/.config/mpv/scripts/tuitube.so
 
 # Windows — create %APPDATA%\mpv\scripts\tuitube\ and copy tuitube.dll
-# renamed to main.dll there, plus the runtime DLLs listed in PLUGIN-DEPS.txt:
+# renamed to main.dll there, plus every DLL listed in PLUGIN-DEPS.txt, including tuitube-plugin.dll:
 #   %APPDATA%\mpv\scripts\tuitube\main.dll
 #   %APPDATA%\mpv\scripts\tuitube\<runtime DLLs>
 ```

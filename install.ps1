@@ -1368,7 +1368,7 @@ function Test-StagedExecutable([string]$Path, [string]$Arguments, [string]$Label
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         Fail 7 "$Label is missing from the archive" 'Report the release; the archive is incomplete.'
     }
-    if ($env:TUITUBE_TEST_ROOT) {
+    if ($env:TUITUBE_TEST_ROOT -and $env:TUITUBE_TEST_REAL_BINARIES -ne '1') {
         return ''
     }
     try {
@@ -1389,7 +1389,7 @@ function Get-AppProbe([string]$AppPath) {
         Help = ''
         VersionSucceeded = $false
     }
-    if ($env:TUITUBE_TEST_ROOT) {
+    if ($env:TUITUBE_TEST_ROOT -and $env:TUITUBE_TEST_REAL_BINARIES -ne '1') {
         $probe = $env:TUITUBE_TEST_APP_PROBE
         if ([string]::IsNullOrEmpty($probe)) { return $result }
         if (-not [IO.Path]::IsPathRooted($probe) -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {

@@ -123,22 +123,27 @@ typedef int (*tt_pfn_mpv_unobserve_property)(mpv_handle *mpv, uint64_t registere
 typedef mpv_event *(*tt_pfn_mpv_wait_event)(mpv_handle *ctx, double timeout);
 typedef void (*tt_pfn_mpv_set_wakeup_callback)(mpv_handle *ctx, void (*cb)(void *d), void *d);
 
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_client_api_version pfn_mpv_client_api_version = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_error_string pfn_mpv_error_string = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_free pfn_mpv_free = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_client_name pfn_mpv_client_name = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_free_node_contents pfn_mpv_free_node_contents = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_command pfn_mpv_command = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_command_node pfn_mpv_command_node = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_command_ret pfn_mpv_command_ret = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_set_property pfn_mpv_set_property = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_set_property_string pfn_mpv_set_property_string = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_get_property pfn_mpv_get_property = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_get_property_string pfn_mpv_get_property_string = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_observe_property pfn_mpv_observe_property = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_unobserve_property pfn_mpv_unobserve_property = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_wait_event pfn_mpv_wait_event = NULL;
-TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_mpv_set_wakeup_callback pfn_mpv_set_wakeup_callback = NULL;
+#define TT_MPV_DYNAMIC_FUNCTIONS(X) \
+    X(mpv_client_api_version) \
+    X(mpv_error_string) \
+    X(mpv_free) \
+    X(mpv_client_name) \
+    X(mpv_free_node_contents) \
+    X(mpv_command) \
+    X(mpv_command_node) \
+    X(mpv_command_ret) \
+    X(mpv_set_property) \
+    X(mpv_set_property_string) \
+    X(mpv_get_property) \
+    X(mpv_get_property_string) \
+    X(mpv_observe_property) \
+    X(mpv_unobserve_property) \
+    X(mpv_wait_event) \
+    X(mpv_set_wakeup_callback)
+
+#define TT_MPV_DECLARE(name) TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_##name pfn_##name = NULL;
+TT_MPV_DYNAMIC_FUNCTIONS(TT_MPV_DECLARE)
+#undef TT_MPV_DECLARE
 
 #define mpv_client_api_version  pfn_mpv_client_api_version
 #define mpv_error_string        pfn_mpv_error_string

@@ -6,6 +6,7 @@ tuitube.so
 tuitube.exe
 tuitube-debug.exe
 tuitube.dll
+tuitube-plugin.dll
 dist/
 *.o
 *.tmp.*

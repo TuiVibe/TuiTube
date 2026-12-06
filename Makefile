@@ -44,16 +44,19 @@ DBG_OBJS_WIN := $(patsubst %.c,build/win-debug/%.o,$(ALL_SRCS_WIN))
 PLG_OBJS_WIN := $(patsubst %.c,build/win-plugin/%.o,$(PLUGIN_SRCS_WIN))
 TST_OBJS_WIN := $(patsubst %.c,build/win-test/%.o,$(TEST_SRCS))
 
-release: tuitube.exe tuitube.dll
+release: tuitube.exe tuitube.dll tuitube-plugin.dll
 
-plugin: tuitube.dll
+plugin: tuitube.dll tuitube-plugin.dll
 
 debug: tuitube-debug.exe
 
 tuitube.exe: $(REL_OBJS_WIN)
 	$(CC) $(WIN_CFLAGS_RELEASE) -flto=auto -Wl,--gc-sections -s -mwindows -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
-tuitube.dll: $(PLG_OBJS_WIN)
+tuitube.dll: src/mpv_plugin_win_loader.c src/mpv_cplugin.h
+	$(CC) $(WIN_PLUGIN_CFLAGS) -flto=auto -Wl,--gc-sections -s -shared -static-libgcc -o $@ $<
+
+tuitube-plugin.dll: $(PLG_OBJS_WIN)
 	$(CC) $(WIN_PLUGIN_CFLAGS) -flto=auto -Wl,--gc-sections -s -shared -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
 tuitube-debug.exe: $(DBG_OBJS_WIN)
@@ -62,15 +65,18 @@ tuitube-debug.exe: $(DBG_OBJS_WIN)
 build/test_runner.exe: $(TST_OBJS_WIN)
 	$(CC) $(WIN_CFLAGS_DEBUG) -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
-test: build/test_runner.exe tuitube.dll
+test: build/test_runner.exe tuitube.dll tuitube-plugin.dll
 	./build/test_runner.exe
 	objdump -p ./tuitube.dll | grep -qE '\bmpv_open_cplugin\b'
 	objdump -p ./tuitube.dll | grep -qE '\bpfn_mpv_wait_event\b'
-	! objdump -p ./tuitube.dll | grep -qiE 'DLL Name:.*(mpv|wayland|fontconfig|xkbcommon)'
+	objdump -p ./tuitube-plugin.dll | grep -qE '\bmpv_open_cplugin\b'
+	objdump -p ./tuitube-plugin.dll | grep -qE '\bpfn_mpv_wait_event\b'
+	! objdump -p ./tuitube.dll | grep -qiE 'DLL Name:.*(tuitube-plugin|libcurl|libcairo|libpango)'
+	! objdump -p ./tuitube-plugin.dll | grep -qiE 'DLL Name:.*(mpv|wayland|fontconfig|xkbcommon)'
 
 lint: $(VERSION_FILE)
 	$(CC) $(WIN_CFLAGS_BASE) -Werror -fsyntax-only $(ALL_SRCS_WIN) tests/test_runner.c
-	$(CC) $(WIN_CFLAGS_BASE) -DMPV_CPLUGIN_DYNAMIC_SYM -Werror -fsyntax-only src/mpv_plugin.c
+	$(CC) $(WIN_CFLAGS_BASE) -DMPV_CPLUGIN_DYNAMIC_SYM -Werror -fsyntax-only src/mpv_plugin.c src/mpv_plugin_win_loader.c
 
 build/win-release/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
@@ -222,4 +228,4 @@ $(VERSION_FILE): FORCE
 FORCE:
 
 clean:
-	rm -rf build tuitube tuitube-debug tuitube.so tuitube.exe tuitube-debug.exe tuitube.dll dist
+	rm -rf build tuitube tuitube-debug tuitube.so tuitube.exe tuitube-debug.exe tuitube.dll tuitube-plugin.dll dist

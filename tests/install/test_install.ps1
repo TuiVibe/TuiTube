@@ -1005,6 +1005,10 @@ function Test-PluginInstall {
 
 function Test-PluginSubdirLayout {
     $case = Setup-Case 'plugin-subdir-layout'
+    New-Release 'v0.1.0-test' (Join-Path $case 'release') @{
+        'tuitube-plugin.dll' = 'fixture payload'
+        'PLUGIN-DEPS.txt' = "runtime.dll`ntuitube-plugin.dll`n"
+    }
     Add-FakeMpvToPath $case
     $oldPath = $script:MpvOldPath
     try {
@@ -1013,7 +1017,8 @@ function Test-PluginSubdirLayout {
         $subdir = Join-Path $scriptsRoot 'tuitube'
         Assert-True 'main.dll present in tuitube subdir' (Test-Path -LiteralPath (Join-Path $subdir 'main.dll') -PathType Leaf)
         Assert-True 'runtime.dll beside main.dll' (Test-Path -LiteralPath (Join-Path $subdir 'runtime.dll') -PathType Leaf)
-        Assert-True 'main.dll content is the plugin' ([IO.File]::ReadAllText((Join-Path $subdir 'main.dll')) -eq 'fixture dll')
+        Assert-Equal 'payload beside main.dll' 'fixture payload' ([IO.File]::ReadAllText((Join-Path $subdir 'tuitube-plugin.dll')))
+        Assert-True 'main.dll content is the plugin entry point' ([IO.File]::ReadAllText((Join-Path $subdir 'main.dll')) -eq 'fixture dll')
         Assert-True 'zero dll files at scripts root' (@(Get-ChildItem -LiteralPath $scriptsRoot -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count -eq 0)
         Assert-True 'no flat tuitube.dll at scripts root' (-not (Test-Path -LiteralPath (Join-Path $scriptsRoot 'tuitube.dll')))
     } finally {
