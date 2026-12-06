@@ -1820,26 +1820,46 @@ static void test_player_reuse_helpers(void) {
     test_rmdir(tmpdir);
 }
 
+static void test_autoplay_target(void) {
+    const char *body =
+        "{\"contents\":{\"twoColumnWatchNextResults\":{"
+        "\"autoplay\":{\"autoplay\":{\"sets\":[{\"autoplayVideo\":{"
+        "\"watchEndpoint\":{\"videoId\":\"upnext00001\"}}}]}},"
+        "\"secondaryResults\":{\"secondaryResults\":{\"results\":["
+        "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\","
+        "\"title\":{\"simpleText\":\"First recommendation\"}}}]}}}}}";
+    MediaItem item = {0};
+    assert(innertube_parse_autoplay_json(body, strlen(body), "current0001", true, &item));
+    assert(strcmp(item.id, "upnext00001") == 0);
+    media_item_free_fields(&item);
+    assert(!innertube_parse_autoplay_json(body, strlen(body), "upnext00001", true, &item));
+    const char *no_target =
+        "{\"contents\":{\"twoColumnWatchNextResults\":{"
+        "\"secondaryResults\":{\"secondaryResults\":{\"results\":["
+        "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\"}}]}}}}}";
+    assert(!innertube_parse_autoplay_json(no_target, strlen(no_target), "current0001", true, &item));
+}
+
 static void test_player_reuse_command_and_config(void) {
     TuiTubeConfig cfg;
     config_init_defaults(&cfg);
-    assert(cfg.reuse_player);
+    assert(cfg.reuse_player && !cfg.autoplay);
 
     char cfg_dir[PATH_MAX];
     test_make_temp_dir("tuitube_test_reuse_cfg", cfg_dir, sizeof(cfg_dir));
     char cfg_file[PATH_MAX + 32];
     snprintf(cfg_file, sizeof(cfg_file), "%s/tuitube.json", cfg_dir);
-    const char *json_cfg = "{\"reuse_player\": false}\n";
+    const char *json_cfg = "{\"reuse_player\": false, \"autoplay\": true}\n";
     assert(tt_write_file_atomic(cfg_file, json_cfg, strlen(json_cfg)));
     TuiTubeConfig loaded;
     assert(config_load(&loaded, cfg_dir));
-    assert(!loaded.reuse_player);
+    assert(!loaded.reuse_player && loaded.autoplay);
     config_free(&loaded);
 
-    json_cfg = "{\"reuse_player\": \"yes\"}\n";
+    json_cfg = "{\"reuse_player\": \"yes\", \"autoplay\": \"yes\"}\n";
     assert(tt_write_file_atomic(cfg_file, json_cfg, strlen(json_cfg)));
     assert(config_load(&loaded, cfg_dir));
-    assert(loaded.reuse_player);
+    assert(loaded.reuse_player && !loaded.autoplay);
     config_free(&loaded);
     test_unlink_file(cfg_file);
     test_rmdir(cfg_dir);
@@ -1947,6 +1967,65 @@ static void test_player_reuse_owned_ipc(void) {
     config_free(&cfg);
 }
 
+static void test_player_autoplay_observer(void) {
+    PlayerTarget target = {0};
+    snprintf(target.marker, sizeof(target.marker), "%032lx", (unsigned long)getpid());
+    snprintf(target.endpoint, sizeof(target.endpoint), "@tuitube-%s", target.marker);
+    PlayerObserver *obs = player_observer_create(&target);
+    assert(obs);
+    PlayerPlayback sample = {0};
+    assert(player_observer_poll(obs, &sample) == 0);
+
+    int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(server >= 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    size_t len = strlen(target.endpoint);
+    memcpy(addr.sun_path + 1, target.endpoint + 1, len - 1);
+    assert(bind(server, (struct sockaddr *)&addr,
+                (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) == 0);
+    assert(listen(server, 1) == 0);
+    assert(player_observer_poll(obs, &sample) == 0);
+    int peer = accept(server, NULL, NULL);
+    assert(peer >= 0);
+    char reply[256];
+    int n = snprintf(reply, sizeof(reply),
+                     "{\"request_id\":1,\"data\":{\"tuitube_owned\":\"%s\"}}\n", target.marker);
+    assert(write(peer, reply, (size_t)n) == n);
+    assert(player_observer_poll(obs, &sample) == 0);
+    assert(player_observer_poll(obs, &sample) == 0);
+    const char *start =
+        "{\"event\":\"start-file\",\"playlist_entry_id\":7}\n"
+        "{\"request_id\":2,\"data\":\"https://www.youtube.com/watch?v=current0001\"}\n"
+        "{\"request_id\":3,\"data\":\"no\"}\n"
+        "{\"request_id\":4,\"data\":[{\"playing\":true,\"id\":7}]}\n"
+        "{\"request_id\":5,\"data\":true}\n"
+        "{\"request_id\":6,\"data\":1}\n"
+        "{\"request_id\":7,\"data\":\"no\"}\n"
+        "{\"request_id\":8,\"data\":\"no\"}\n"
+        "{\"request_id\":9,";
+    const char *end = "\"data\":5.0}\n";
+    assert(write(peer, start, strlen(start)) == (ssize_t)strlen(start));
+    assert(player_observer_poll(obs, &sample) == 0);
+    assert(write(peer, end, strlen(end)) == (ssize_t)strlen(end));
+    assert(player_observer_poll(obs, &sample) == 1);
+    assert(sample.entry == 7 && sample.eof && sample.loaded && sample.single);
+    assert(strcmp(sample.keep_open, "no") == 0);
+    close(peer);
+    assert(player_observer_poll(obs, &sample) == -1);
+    player_observer_destroy(obs);
+
+    obs = player_observer_create(&target);
+    assert(obs && player_observer_poll(obs, &sample) == 0);
+    peer = accept(server, NULL, NULL);
+    assert(peer >= 0);
+    const char *invalid = "{\"request_id\":1,\"data\":{}}\n";
+    assert(write(peer, invalid, strlen(invalid)) == (ssize_t)strlen(invalid));
+    assert(player_observer_poll(obs, &sample) == -1);
+    player_observer_destroy(obs);
+    close(peer);
+    close(server);
+}
+
 #endif
 
 static void test_player_reuse_disabled_state_cleanup(void) {
@@ -1984,6 +2063,28 @@ static void test_player_reuse_disabled_state_cleanup(void) {
     assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
                                             marker, sizeof(marker),
                                             player, sizeof(player), &pid));
+    cfg.reuse_player = true;
+    PlayerTarget separate;
+    assert(player_launch_target(&cfg, &vid, true, true, &separate, err, sizeof(err)));
+    assert(!separate.reusable && separate.endpoint[0] && strcmp(separate.endpoint, endpoint_fixture) != 0);
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                            marker, sizeof(marker), player, sizeof(player), &pid));
+    assert(strcmp(endpoint, endpoint_fixture) == 0 && pid == 1);
+    TuiTubeConfig empty_cache = cfg;
+    char *empty_path = tt_path_join(tmpdir, "empty-cache");
+    assert(empty_path);
+    snprintf(empty_cache.cache_dir, sizeof(empty_cache.cache_dir), "%s", empty_path);
+    free(empty_path);
+    assert(player_launch_target(&empty_cache, &vid, true, false, &separate, err, sizeof(err)));
+    char record[PATH_MAX];
+    assert(player_state_path_for(&empty_cache, record, sizeof(record)));
+    assert(!tt_file_exists(record));
+    free(cfg.player_path);
+    cfg.player_path = tt_path_join(tmpdir, "missing-mpv-executable");
+    assert(!player_launch_target(&cfg, &vid, true, true, &separate, err, sizeof(err)));
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                            marker, sizeof(marker), player, sizeof(player), &pid));
+    assert(strcmp(endpoint, endpoint_fixture) == 0 && pid == 1);
     media_item_free_fields(&vid);
     config_free(&cfg);
     test_rmdir(tmpdir);
@@ -3629,10 +3730,12 @@ int main(void) {
     RUN_TEST(test_player_launch_and_exe_resolution);
     RUN_TEST(test_player_reuse_helpers);
     RUN_TEST(test_player_reuse_command_and_config);
+    RUN_TEST(test_autoplay_target);
     RUN_TEST(test_player_playlist_playback_url);
     RUN_TEST(test_player_reuse_state_roundtrip);
 #ifndef _WIN32
     RUN_TEST(test_player_reuse_owned_ipc);
+    RUN_TEST(test_player_autoplay_observer);
 #endif
     RUN_TEST(test_player_reuse_disabled_state_cleanup);
     RUN_TEST(test_player_reuse_vlc_no_state);

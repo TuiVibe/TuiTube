@@ -95,6 +95,7 @@ typedef struct {
     int playlist_width;
     char *player_path;
     bool reuse_player;
+    bool autoplay;
     char *ytdlp_path;
     bool has_ytdlp_path;
     char *video_format;

@@ -21,6 +21,7 @@ typedef enum {
     JOB_FEED,
     JOB_RESOLVE_URL,
     JOB_THUMBNAIL,
+    JOB_AUTOPLAY,
     JOB_ORIGINAL_TITLE
 } HttpJobType;
 

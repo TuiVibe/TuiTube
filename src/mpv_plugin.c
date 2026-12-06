@@ -463,7 +463,7 @@ void wayland_ime_set_cursor_rect(WaylandApp *wl, int32_t x, int32_t y,
 }
 
 /* Playback hook */
-static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
+static bool mpv_host_advance(void *play_ctx, const TuiTubeConfig *cfg,
                                 const MediaItem *video,
                                 char *err_buf, size_t err_cap) {
     WaylandApp *wl = play_ctx;
@@ -587,7 +587,58 @@ static bool mpv_host_play_video(void *play_ctx, const TuiTubeConfig *cfg,
 
     int pause_flag = 0;
     mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
-    mpv_overlay_set_visible(wl, false);
+    return true;
+}
+
+static bool mpv_host_play_video(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
+                                char *error, size_t cap) {
+    if (!mpv_host_advance(ctx, cfg, item, error, cap)) return false;
+    mpv_overlay_set_visible(ctx, false);
+    return true;
+}
+
+static bool host_string(WaylandApp *wl, const char *name, char *out, size_t cap) {
+    char *value = NULL;
+    if (mpv_get_property(wl->mpv, name, MPV_FORMAT_STRING, &value) < 0 || !value) return false;
+    snprintf(out, cap, "%s", value);
+    mpv_free(value);
+    return true;
+}
+
+static bool host_playback_sample(void *ctx, PlayerPlayback *out) {
+    WaylandApp *wl = ctx;
+    int64_t count = 0, position = -1;
+    int eof = 0;
+    double time_pos;
+    char property[64], loop_file[8], loop_playlist[8];
+    mpv_get_property(wl->mpv, "playlist-count", MPV_FORMAT_INT64, &count);
+    mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &position);
+    if (position >= 0) {
+        snprintf(property, sizeof(property), "playlist/%lld/id", (long long)position);
+        int64_t entry = 0;
+        mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &entry);
+        out->entry = entry;
+    }
+    host_string(wl, "path", out->path, sizeof(out->path));
+    host_string(wl, "options/keep-open", out->keep_open, sizeof(out->keep_open));
+    mpv_get_property(wl->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof);
+    out->eof = eof != 0;
+    out->loaded = mpv_get_property(wl->mpv, "time-pos", MPV_FORMAT_DOUBLE, &time_pos) >= 0;
+    out->single = count == 1 &&
+                  host_string(wl, "options/loop-file", loop_file, sizeof(loop_file)) &&
+                  host_string(wl, "options/loop-playlist", loop_playlist, sizeof(loop_playlist)) &&
+                  strcmp(loop_file, "no") == 0 && strcmp(loop_playlist, "no") == 0;
+    return true;
+}
+
+static bool host_keep_open(void *ctx, const char *value, bool resume) {
+    WaylandApp *wl = ctx;
+    const char *args[] = {"set", "file-local-options/keep-open", value, NULL};
+    if (mpv_command(wl->mpv, args) < 0) return false;
+    if (resume) {
+        int paused = 0;
+        mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &paused);
+    }
     return true;
 }
 
@@ -1059,6 +1110,11 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         return -1;
     }
     wl.app = &app;
+    app.host = (AppHostPlayback){
+        .sample = host_playback_sample,
+        .keep_open = host_keep_open,
+        .advance = mpv_host_advance,
+    };
 
     mpv_observe_property(mpv, OBS_OSD_W, "osd-width", MPV_FORMAT_INT64);
     mpv_observe_property(mpv, OBS_OSD_H, "osd-height", MPV_FORMAT_INT64);
@@ -1078,6 +1134,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         if (wl.quit) break;
 
         app_poll_downloads(&app);
+        bool tracking = app_poll_playback(&app);
         mpv_overlay_render_if_needed(&wl);
 
 #ifdef _WIN32
@@ -1087,7 +1144,8 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         if (notify_h) {
             handles[hcount++] = notify_h;
         }
-        DWORD timeout_ms = (player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250u : INFINITE;
+        DWORD timeout_ms = tracking ? 50u :
+            ((player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250u : INFINITE);
         DWORD wr = WaitForMultipleObjects(hcount, handles, FALSE, timeout_ms);
         if (wr == WAIT_FAILED) {
             break;
@@ -1116,7 +1174,8 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
             nfds++;
         }
 
-        int timeout_ms = (player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250 : -1;
+        int timeout_ms = tracking ? 50 :
+            ((player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250 : -1);
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;

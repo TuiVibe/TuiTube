@@ -2249,9 +2249,50 @@ bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
     return true;
 }
 
-bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
-                    MediaItem *out_details, MediaList *out_recommended,
-                    char *err_buf, size_t err_cap) {
+bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
+                                    bool hide_members_only, MediaItem *out) {
+    if (!json || !video_id || !out) return false;
+    memset(out, 0, sizeof(*out));
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return false;
+    yyjson_val *contents = yyjson_obj_get(yyjson_doc_get_root(doc), "contents");
+    yyjson_val *watch = yyjson_obj_get(contents, "twoColumnWatchNextResults");
+    yyjson_val *autoplay = yyjson_obj_get(yyjson_obj_get(watch, "autoplay"), "autoplay");
+    yyjson_val *sets = yyjson_obj_get(autoplay, "sets");
+    const char *id = NULL;
+    size_t idx, count;
+    yyjson_val *set;
+    yyjson_arr_foreach(sets, idx, count, set) {
+        yyjson_val *video = yyjson_obj_get(set, "autoplayVideo");
+        yyjson_val *value = yyjson_obj_get(yyjson_obj_get(video, "watchEndpoint"), "videoId");
+        id = yyjson_get_str(value);
+        if (id) {
+            if (yyjson_get_len(value) != strlen(id)) id = NULL;
+            break;
+        }
+    }
+    bool ok = is_valid_video_id(id) && strcmp(video_id, id) != 0;
+    if (ok) {
+        MediaList cards;
+        media_list_init(&cards);
+        innertube_parse_next_json(json, len, video_id, NULL, &cards, NULL, 0);
+        out->kind = ITEM_VIDEO;
+        snprintf(out->id, sizeof(out->id), "%s", id);
+        for (size_t i = 0; i < cards.count; i++) {
+            const MediaItem *card = &cards.items[i];
+            if (card->kind == ITEM_VIDEO && strcmp(card->id, id) == 0) {
+                ok = !(hide_members_only && card->is_members_only) && media_item_copy(out, card);
+                break;
+            }
+        }
+        media_list_free(&cards);
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool post_next(CURL *curl, const char *video_id, const char *continuation,
+                      HttpResponse *resp, char *err_buf, size_t err_cap) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -2263,11 +2304,24 @@ bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
         yyjson_mut_obj_add_str(doc, root, "videoId", video_id ? video_id : "");
     }
 
-    HttpResponse resp;
-    bool posted = innertube_post(curl, "next", doc, &resp, err_buf, err_cap);
+    bool posted = innertube_post(curl, "next", doc, resp, err_buf, err_cap);
     yyjson_mut_doc_free(doc);
-    if (!posted) return false;
+    return posted;
+}
 
+bool innertube_autoplay(CURL *curl, const char *video_id, bool hide_members_only, MediaItem *out) {
+    HttpResponse resp;
+    if (!post_next(curl, video_id, NULL, &resp, NULL, 0)) return false;
+    bool ok = innertube_parse_autoplay_json(resp.data, resp.len, video_id, hide_members_only, out);
+    http_response_free(&resp);
+    return ok;
+}
+
+bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
+                    MediaItem *out_details, MediaList *out_recommended,
+                    char *err_buf, size_t err_cap) {
+    HttpResponse resp;
+    if (!post_next(curl, video_id, continuation, &resp, err_buf, err_cap)) return false;
     bool ok = innertube_parse_next_json(resp.data, resp.len, video_id,
                                         out_details, out_recommended, err_buf, err_cap);
     http_response_free(&resp);

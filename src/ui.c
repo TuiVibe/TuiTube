@@ -85,6 +85,7 @@ typedef enum {
     HIT_DETAIL_THUMB,
     HIT_DETAIL_AUTHOR,
     HIT_ACT_PLAY,
+    HIT_ACT_AUTOPLAY,
     HIT_ACT_PLAYLIST,
     HIT_ACT_DOWNLOAD,
     HIT_ACT_CHANNEL,
@@ -104,6 +105,8 @@ typedef enum {
 typedef enum {
     CTX_ACT_PLAY = 0,
     CTX_ACT_PLAYLIST,
+    CTX_ACT_NEW_WINDOW,
+    CTX_ACT_AUTOPLAY,
     CTX_ACT_DOWNLOAD,
     CTX_ACT_CHANNEL,
     CTX_ACT_RECOMMENDED,
@@ -113,14 +116,19 @@ typedef enum {
     CTX_ACT_COPY_DESC
 } CtxAction;
 
+enum { CTX_MENU_CAP = 10 };
+
 typedef struct {
     bool open;
+    bool detail;
+    size_t row;
+    char video_id[sizeof(((MediaItem *)0)->id)];
     double x;
     double y;
-    CtxAction actions[8];
-    char labels[8][48];
-    UiIcon icons[8];
-    Rect item_rects[8];
+    CtxAction actions[CTX_MENU_CAP];
+    char labels[CTX_MENU_CAP][48];
+    UiIcon icons[CTX_MENU_CAP];
+    Rect item_rects[CTX_MENU_CAP];
     Rect box;
     size_t count;
     ssize_t hover_idx;
@@ -139,7 +147,7 @@ typedef struct {
     Rect splitter;
     Rect right_pane;
     Rect detail_thumb, detail_author;
-    Rect act_play, act_playlist, act_download, act_channel, act_recommended, act_fav, act_copy;
+    Rect act_play, act_autoplay, act_playlist, act_download, act_channel, act_recommended, act_fav, act_copy;
     Rect desc_area, desc_scrollbar;
     Rect status_bar;
     Rect help_modal_box, help_close_btn;
@@ -799,6 +807,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
         L->detail_thumb = prev.detail_thumb;
         L->detail_author = prev.detail_author;
         L->act_play = prev.act_play;
+        L->act_autoplay = prev.act_autoplay;
         L->act_playlist = prev.act_playlist;
         L->act_download = prev.act_download;
         L->act_channel = prev.act_channel;
@@ -1360,8 +1369,13 @@ static Rect desc_scrollbar_thumb_rect(const UiState *ui, Rect track) {
     return (Rect){track.x, ty, track.w, th};
 }
 
+static const char *autoplay_label(const UiState *ui) {
+    return ui->cfg->autoplay ? "Autoplay: On" : "Autoplay: Off";
+}
+
 static void compute_right_action_rects(const UiState *ui, const Layout *L, const MediaItem *item,
-                                       double top_y, Rect *play_r, Rect *playlist_r, Rect *dl_r,
+                                       double top_y, Rect *play_r, Rect *autoplay_r,
+                                       Rect *playlist_r, Rect *dl_r,
                                        Rect *chan_r,
                                        Rect *rec_r, Rect *fav_r, Rect *copy_r, double *out_next_y) {
     double rx = L->right_pane.x + SP_LG;
@@ -1375,6 +1389,19 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
     double w_play = measure_btn_width(ui, true, play_lbl, 76.0);
     *play_r = (Rect){x, y, w_play, bh};
     x += w_play + gap;
+
+    *autoplay_r = (Rect){0};
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_toggle_autoplay && rw > 0.0) {
+        double width = fmax(measure_btn_width(ui, false, "Autoplay: On", 0.0),
+                            measure_btn_width(ui, false, "Autoplay: Off", 0.0));
+        width = fmin(width, rw);
+        if (x + width > rx + rw) {
+            x = rx;
+            y += bh + gap;
+        }
+        *autoplay_r = (Rect){x, y, width, bh};
+        x += width + gap;
+    }
 
     if (item->kind == ITEM_PLAYLIST) {
         double w_pll = measure_btn_width(ui, true, "Play", 76.0);
@@ -1667,6 +1694,7 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     L->detail_thumb = (Rect){0};
     L->detail_author = (Rect){0};
     L->act_play = (Rect){0};
+    L->act_autoplay = (Rect){0};
     L->act_playlist = (Rect){0};
     L->act_download = (Rect){0};
     L->act_channel = (Rect){0};
@@ -1834,13 +1862,17 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     /* Action buttons */
     double desc_y = y;
     compute_right_action_rects(ui, L, item, y,
-                               &L->act_play, &L->act_playlist, &L->act_download, &L->act_channel,
-                               &L->act_recommended, &L->act_fav,
-                               &L->act_copy, &desc_y);
+                               &L->act_play, &L->act_autoplay, &L->act_playlist,
+                               &L->act_download, &L->act_channel, &L->act_recommended,
+                               &L->act_fav, &L->act_copy, &desc_y);
 
     draw_button_ex(cr, ui, L->act_play, ICON_PLAY,
                    item->kind == ITEM_VIDEO ? "Play" : "Open",
                    HIT_ACT_PLAY, false, true, true);
+    if (L->act_autoplay.w > 0) {
+        draw_button_ex(cr, ui, L->act_autoplay, ICON_NONE, autoplay_label(ui),
+                       HIT_ACT_AUTOPLAY, ui->cfg->autoplay, true, false);
+    }
     if (L->act_playlist.w > 0) {
         draw_button_ex(cr, ui, L->act_playlist, ICON_PLAYLIST, "Play",
                        HIT_ACT_PLAYLIST, false, true, false);
@@ -2203,17 +2235,31 @@ static void render_empty_or_error_list(UiState *ui, cairo_t *cr, const Layout *L
     }
 }
 
-static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double y) {
+static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double y, bool detail) {
     CtxMenu *m = &ui->ctx_menu;
     memset(m, 0, sizeof(*m));
     m->hover_idx = -1;
     if (!item) return;
+    m->detail = detail;
+    m->row = ui->selected_idx < 0 ? ui->list.count : (size_t)ui->selected_idx;
+    snprintf(m->video_id, sizeof(m->video_id), "%s", item->id);
 
     size_t c = 0;
     m->actions[c] = CTX_ACT_PLAY;
     snprintf(m->labels[c], sizeof(m->labels[c]), "%s",
              item->kind == ITEM_VIDEO ? "Play Video" : "Open");
     m->icons[c++] = ICON_PLAY;
+
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_play_separate) {
+        m->actions[c] = CTX_ACT_NEW_WINDOW;
+        snprintf(m->labels[c], sizeof(m->labels[c]), "Open mpv in new window");
+        m->icons[c++] = ICON_PLAY;
+    }
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_toggle_autoplay) {
+        m->actions[c] = CTX_ACT_AUTOPLAY;
+        snprintf(m->labels[c], sizeof(m->labels[c]), "%s", autoplay_label(ui));
+        m->icons[c++] = ICON_SPARKLE;
+    }
 
     if (item->kind == ITEM_PLAYLIST) {
         m->actions[c] = CTX_ACT_PLAYLIST;
@@ -2275,7 +2321,8 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
         measure_text_size(ui, m->labels[i], 0.92, PANGO_WEIGHT_NORMAL, &tw, NULL);
         if (tw + 48.0 > max_tw) max_tw = tw + 48.0;
     }
-    double mw = ceil(max_tw);
+    row_h = fmin(row_h, fmax(1.0, (H - SP_SM * 3.0) / (double)c));
+    double mw = fmin(ceil(max_tw), fmax(1.0, W - SP_SM * 2.0));
     double mh = (double)c * row_h + SP_SM;
 
     double mx = x;
@@ -2908,6 +2955,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
         if (pt_in_rect(x, y, L->detail_thumb)) return HIT_DETAIL_THUMB;
         if (pt_in_rect(x, y, L->detail_author)) return HIT_DETAIL_AUTHOR;
         if (pt_in_rect(x, y, L->act_play)) return HIT_ACT_PLAY;
+        if (pt_in_rect(x, y, L->act_autoplay)) return HIT_ACT_AUTOPLAY;
         if (pt_in_rect(x, y, L->act_playlist)) return HIT_ACT_PLAYLIST;
         if (pt_in_rect(x, y, L->act_download)) return HIT_ACT_DOWNLOAD;
         if (pt_in_rect(x, y, L->act_channel)) return HIT_ACT_CHANNEL;
@@ -2992,6 +3040,7 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
         case HIT_DETAIL_THUMB:
         case HIT_DETAIL_AUTHOR:
         case HIT_ACT_PLAY:
+        case HIT_ACT_AUTOPLAY:
         case HIT_ACT_PLAYLIST:
         case HIT_ACT_CHANNEL:
         case HIT_ACT_RECOMMENDED:
@@ -3169,6 +3218,17 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
                 ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
             }
             break;
+        case CTX_ACT_NEW_WINDOW: {
+            const CtxMenu *m = &ui->ctx_menu;
+            const MediaItem *item = m->detail ? ui_get_detail_item(ui) :
+                                   (m->row < ui->list.count ? &ui->list.items[m->row] : NULL);
+            if (item && strcmp(item->id, m->video_id) == 0 && ui->cbs.on_play_separate)
+                ui->cbs.on_play_separate(ui->user_ctx, item);
+            break;
+        }
+        case CTX_ACT_AUTOPLAY:
+            if (ui->cbs.on_toggle_autoplay) ui->cbs.on_toggle_autoplay(ui->user_ctx);
+            break;
         case CTX_ACT_PLAYLIST:
             if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
             break;
@@ -3281,13 +3341,13 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             if (idx < ui->list.count) {
                 set_focus_zone(ui, FOCUS_LIST);
                 select_list_row(ui, idx);
-                build_ctx_menu(ui, ui_get_detail_item(ui), lx, ly);
+                build_ctx_menu(ui, &ui->list.items[idx], lx, ly, false);
             } else {
                 ui->ctx_menu.open = false;
             }
         } else if (pt_in_rect(lx, ly, L.right_pane)) {
             const MediaItem *item = ui_get_detail_item(ui);
-            if (item) build_ctx_menu(ui, item, lx, ly);
+            if (item) build_ctx_menu(ui, item, lx, ly, true);
             else ui->ctx_menu.open = false;
         } else {
             ui->ctx_menu.open = false;
@@ -3474,6 +3534,9 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
                 ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
             }
+            break;
+        case HIT_ACT_AUTOPLAY:
+            if (ui->cbs.on_toggle_autoplay) ui->cbs.on_toggle_autoplay(ui->user_ctx);
             break;
         case HIT_ACT_PLAYLIST:
             if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);

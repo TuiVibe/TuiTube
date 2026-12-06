@@ -60,6 +60,42 @@ bool player_build_title_args(const MediaItem *video, char **out_mpv, char **out_
 bool player_build_title_args_for(const MediaItem *video, bool use_original,
                                  char **out_mpv, char **out_vlc);
 
+#define TT_PLAYER_REPLACEMENT_LIMIT 40
+
+typedef struct {
+    char endpoint[256];
+    char marker[33];
+    long long child_pid;
+    long long entry_id;
+    bool reusable;
+    int load_count;
+} PlayerTarget;
+
+typedef struct PlayerObserver PlayerObserver;
+typedef struct {
+    char path[256];
+    char keep_open[8];
+    long long entry;
+    bool eof;
+    bool single;
+    bool loaded;
+} PlayerPlayback;
+
+uint64_t player_clock_ms(void);
+PlayerObserver *player_observer_create(const PlayerTarget *target);
+void player_observer_destroy(PlayerObserver *observer);
+int player_observer_poll(PlayerObserver *observer, PlayerPlayback *playback);
+bool player_observer_keep_open(PlayerObserver *observer, const char *value, bool resume);
+bool player_observer_load(PlayerObserver *observer, const TuiTubeConfig *cfg,
+                          const MediaItem *video);
+bool player_target_count_load(PlayerTarget *target, const TuiTubeConfig *cfg);
+bool player_child_running(long long child_pid);
+
+bool player_is_vlc(const char *path);
+bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
+                          bool separate, bool monitor, PlayerTarget *target,
+                          char *err_buf, size_t err_cap);
+
 bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
                    char *err_buf, size_t err_cap);
 

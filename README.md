@@ -91,10 +91,12 @@ Launch `tuitube` (or find it in your app menu), type a search, press `Enter` to 
 | `Ctrl+F` / `Ctrl+R` / `Ctrl+H` | Favorites / subscription feed / watch history |
 | `Ctrl+D` | Add or remove channel/playlist in Favorites |
 | `/` or `Ctrl+L` | Jump to search |
-| Right-click | Context menu (play, download, copy link, …) |
+| Right-click a video | Open mpv in new window, toggle Autoplay, download, or copy link |
 | `Alt+←` / `Backspace` | Back |
 | `Ctrl+Q` | Quit |
 | `F1` or `?` | Full shortcut list |
+
+In TuiTube or its F12 mpv overlay, **Open mpv in new window** keeps the current video playing. Ordinary Play targets the usual window. **Autoplay** follows YouTube’s Up next choice in each window. Use the **Autoplay** button beside **Play**, or use the video’s right-click menu. The toggle applies immediately to videos playing in the current TuiTube instance and lasts for that session. Set `"autoplay": true` in `tuitube.json` to enable it at startup. Keep the originating TuiTube app or mpv host running. The overlay can stay hidden.
 
 Downloads merge to a single file automatically when `ffmpeg` is installed; without it you still get one playable file from YouTube's muxed formats, commonly 360p.
 

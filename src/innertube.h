@@ -97,6 +97,9 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
 bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
                               const char *continuation, bool hide_members_only,
                               MediaList *out_list, char *err_buf, size_t err_cap);
+bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
+                                    bool hide_members_only, MediaItem *out);
+bool innertube_autoplay(CURL *curl, const char *video_id, bool hide_members_only, MediaItem *out);
 bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
                     MediaItem *out_details, MediaList *out_recommended,
                     char *err_buf, size_t err_cap);

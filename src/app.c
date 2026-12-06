@@ -728,14 +728,331 @@ static void cb_select_item(void *ctx, size_t index) {
     }
 }
 
-static bool is_vlc_player_name(const char *player_path) {
-    if (!player_path) return false;
-    const char *slash = strrchr(player_path, '/');
-    const char *bslash = strrchr(player_path, '\\');
-    const char *sep = slash;
-    if (bslash && (!sep || bslash > sep)) sep = bslash;
-    const char *base = sep ? sep + 1 : player_path;
-    return tt_strcasecmp(base, "vlc") == 0 || tt_strcasecmp(base, "vlc.exe") == 0;
+struct AppPlayback {
+    AppPlayback *next;
+    PlayerObserver *observer;
+    PlayerTarget target;
+    MediaItem current;
+    MediaItem successor;
+    char visited[TT_PLAYER_REPLACEMENT_LIMIT + 1][sizeof(((MediaItem *)0)->id)];
+    size_t visited_count;
+    long long entry;
+    long long previous_entry;
+    char keep_open[8];
+    uint64_t generation;
+    uint64_t deadline;
+    bool pending;
+    bool automatic;
+    bool eof;
+    bool dormant;
+};
+
+struct AppChild {
+    AppChild *next;
+    long long pid;
+};
+
+static void record_play(AppState *app, const MediaItem *item) {
+    if (!app->cfg.save_history) return;
+    history_record(&app->history, item, (int64_t)time(NULL));
+    char *path = history_path(app);
+    if (path) {
+        history_save(&app->history, path);
+        free(path);
+    }
+    ui_mark_video_watched(app->ui, item->id);
+}
+
+static bool playback_keep_open(AppState *app, AppPlayback *play, const char *value, bool resume) {
+    if (play->observer) return player_observer_keep_open(play->observer, value, resume);
+    return app->host.keep_open(app->play_ctx, value, resume);
+}
+
+static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
+    if (restore && play->keep_open[0]) {
+        PlayerPlayback snapshot = {0};
+        if (!play->observer && app->host.sample(app->play_ctx, &snapshot)) {
+            restore = snapshot.entry == play->entry;
+            play->eof = snapshot.eof;
+        }
+        if (restore) playback_keep_open(app, play, play->keep_open, play->eof);
+    }
+    player_observer_destroy(play->observer);
+    play->observer = NULL;
+    play->keep_open[0] = 0;
+    play->generation = 0;
+    play->pending = false;
+    play->visited_count = 0;
+    play->dormant = true;
+    media_item_free_fields(&play->successor);
+}
+
+static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
+    AppPlayback *play = *link;
+    *link = play->next;
+    playback_suspend(app, play, restore);
+    media_item_free_fields(&play->current);
+    free(play);
+}
+
+typedef struct {
+    char id[sizeof(((MediaItem *)0)->id)];
+    bool hide_members_only;
+} AutoplayRequest;
+
+static void free_autoplay_result(void *data) {
+    MediaItem *item = data;
+    if (item) media_item_free_fields(item);
+    free(item);
+}
+
+static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) {
+    (void)gen;
+    (void)pool;
+    AutoplayRequest *req = data;
+    MediaItem *item = calloc(1, sizeof(*item));
+    if (item && innertube_autoplay(curl, req->id, req->hide_members_only, item)) return item;
+    free_autoplay_result(item);
+    return NULL;
+}
+
+static bool request_autoplay(AppState *app, AppPlayback *play) {
+    AutoplayRequest *req = calloc(1, sizeof(*req));
+    if (!req) return false;
+    snprintf(req->id, sizeof(req->id), "%s", play->current.id);
+    req->hide_members_only = app->cfg.hide_members_only;
+    play->generation = ++app->play_gen;
+    play->deadline = player_clock_ms() + 20000;
+    return http_pool_submit(app->pool, JOB_AUTOPLAY, play->generation, req,
+                            run_autoplay, free, free_autoplay_result);
+}
+
+static void handle_autoplay_result(AppState *app, const HttpResult *res) {
+    for (AppPlayback *play = app->playback; play; play = play->next) {
+        if (play->generation != res->request_gen || !play->pending) continue;
+        play->pending = false;
+        const MediaItem *next = res->data;
+        if (!next) return;
+        for (size_t i = 0; i < play->visited_count; i++) {
+            if (strcmp(play->visited[i], next->id) == 0) return;
+        }
+        if (!media_item_copy(&play->successor, next))
+            media_item_free_fields(&play->successor);
+        return;
+    }
+}
+
+static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
+    PlayerPlayback state = {0};
+    int ready = play->observer ? player_observer_poll(play->observer, &state) :
+                (int)app->host.sample(app->play_ctx, &state);
+    uint64_t now = player_clock_ms();
+    *restore = play->entry != 0 && ready >= 0;
+    if (ready < 0) return false;
+    if (ready == 0) return now < play->deadline || play->generation != 0;
+
+    char expected[128];
+    if (!player_build_playback_url(&play->current, expected, sizeof(expected))) return false;
+    if (!play->entry) {
+        if (state.entry <= 0 || state.entry == play->previous_entry ||
+            (play->target.entry_id > 0 && state.entry != play->target.entry_id) ||
+            strcmp(state.path, expected) != 0 || !state.loaded)
+            return now < play->deadline;
+        if (play->automatic) record_play(app, &play->current);
+        play->entry = state.entry;
+    }
+
+    if (state.entry != play->entry || strcmp(state.path, expected) != 0) {
+        *restore = false;
+        return false;
+    }
+    play->eof = state.eof;
+    *restore = true;
+    if (!app->cfg.autoplay || !state.single || !state.keep_open[0] ||
+        (play->pending && now >= play->deadline) ||
+        (play->generation && !play->pending && !play->successor.id[0])) {
+        playback_suspend(app, play, true);
+        return true;
+    }
+
+    if (!play->generation) {
+        if (play->visited_count >= TT_PLAYER_REPLACEMENT_LIMIT + 1 ||
+            (play->target.reusable && play->target.load_count >= TT_PLAYER_REPLACEMENT_LIMIT)) {
+            playback_suspend(app, play, true);
+            return true;
+        }
+        if (strcmp(state.keep_open, "yes") != 0) {
+            if (!playback_keep_open(app, play, "yes", false)) return false;
+            snprintf(play->keep_open, sizeof(play->keep_open), "%s", state.keep_open);
+        }
+        snprintf(play->visited[play->visited_count++], sizeof(play->visited[0]), "%s", play->current.id);
+        play->pending = request_autoplay(app, play);
+        if (!play->pending) playback_suspend(app, play, true);
+        return true;
+    }
+
+    if (play->pending) return true;
+    if (!state.eof) return true;
+
+    if (play->target.reusable && !player_target_count_load(&play->target, &app->cfg)) return false;
+    bool loaded = play->observer ? player_observer_load(play->observer, &app->cfg, &play->successor) :
+                  app->host.advance(app->play_ctx, &app->cfg, &play->successor, NULL, 0);
+    if (!loaded) return false;
+    media_item_free_fields(&play->current);
+    play->current = play->successor;
+    memset(&play->successor, 0, sizeof(play->successor));
+    play->previous_entry = play->entry;
+    play->target.entry_id = 0;
+    play->generation = 0;
+    play->entry = 0;
+    play->keep_open[0] = 0;
+    play->deadline = now + 15000;
+    play->automatic = true;
+    play->eof = false;
+    return true;
+}
+
+bool app_poll_playback(AppState *app) {
+    bool tracking = false;
+    for (AppPlayback **link = &app->playback; *link;) {
+        AppPlayback *play = *link;
+        bool restore = false;
+        if (play->dormant || playback_tick(app, play, &restore)) {
+            tracking |= !play->dormant;
+            link = &play->next;
+        } else {
+            if (app->cfg.autoplay && !play->entry && !play->automatic)
+                ui_set_status(app->ui, "Autoplay is unavailable for this video");
+            playback_remove(app, link, restore);
+        }
+    }
+    for (AppChild **link = &app->children; *link;) {
+        AppChild *child = *link;
+        if (player_child_running(child->pid)) link = &child->next;
+        else {
+            *link = child->next;
+            free(child);
+        }
+    }
+    return tracking || app->children;
+}
+
+static void track_playback(AppState *app, const MediaItem *item, const PlayerTarget *target,
+                           bool host, long long previous_entry) {
+    AppPlayback *play = calloc(1, sizeof(*play));
+    if (!play) return;
+    if (target) {
+        play->target = *target;
+        play->observer = player_observer_create(target);
+    }
+    if ((!host && !play->observer) || !media_item_copy(&play->current, item)) {
+        player_observer_destroy(play->observer);
+        media_item_free_fields(&play->current);
+        free(play);
+        if (app->cfg.autoplay) ui_set_status(app->ui, "Autoplay is unavailable");
+        return;
+    }
+    play->deadline = player_clock_ms() + 15000;
+    play->previous_entry = previous_entry;
+    play->next = app->playback;
+    app->playback = play;
+}
+
+static void cancel_target(AppState *app, const char *endpoint) {
+    for (AppPlayback **link = &app->playback; *link;) {
+        AppPlayback *play = *link;
+        bool same = endpoint ? strcmp(play->target.endpoint, endpoint) == 0 : !play->target.endpoint[0];
+        if (same) playback_remove(app, link, false);
+        else link = &play->next;
+    }
+}
+
+static void cb_toggle_autoplay(void *ctx) {
+    AppState *app = ctx;
+    app->cfg.autoplay = !app->cfg.autoplay;
+    for (AppPlayback **link = &app->playback; *link;) {
+        AppPlayback *play = *link;
+        if (!app->cfg.autoplay) {
+            if (play->entry && !play->dormant) playback_suspend(app, play, true);
+        } else if (play->dormant) {
+            if (play->target.endpoint[0]) {
+                play->observer = player_observer_create(&play->target);
+                if (!play->observer) {
+                    playback_remove(app, link, false);
+                    continue;
+                }
+            }
+            play->deadline = player_clock_ms() + 15000;
+            play->dormant = false;
+        }
+        link = &play->next;
+    }
+    ui_set_status(app->ui, "Autoplay %s", app->cfg.autoplay ? "on" : "off");
+}
+
+static void play_video(AppState *app, const MediaItem *it, bool separate) {
+    char err[256] = {0};
+    const bool plugin = app->player_label[0] != 0;
+    const bool host = plugin && !separate;
+    PlayerTarget target = {0};
+    PlayerPlayback previous = {0};
+    bool played;
+    if (host || (!separate && player_is_vlc(app->cfg.player_path) && app->play_fn)) {
+        if (host && app->host.sample) app->host.sample(app->play_ctx, &previous);
+        played = app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err));
+    } else {
+        TuiTubeConfig cfg = app->cfg;
+        if (plugin && player_is_vlc(cfg.player_path)) cfg.player_path = NULL;
+        AppChild *child = plugin ? calloc(1, sizeof(*child)) : NULL;
+        if (plugin && !child) {
+            ui_set_status(app->ui, "Out of memory");
+            return;
+        }
+        played = player_launch_target(&cfg, it, separate, true, &target, err, sizeof(err));
+        if (played && child && target.child_pid > 0) {
+            child->pid = target.child_pid;
+            child->next = app->children;
+            app->children = child;
+        } else {
+            free(child);
+        }
+    }
+
+    if (played) {
+        if (host) cancel_target(app, NULL);
+        else if (target.reusable) cancel_target(app, target.endpoint);
+        const char *pname = app->player_label[0]
+                                ? app->player_label
+                                : (app->cfg.player_path ? app->cfg.player_path : "mpv");
+        const char *vtitle = player_video_title_for(it, app->cfg.original_titles);
+        bool warn_ytdlp = false;
+        bool has_custom_ytdlp = (app->cfg.ytdlp_path && app->cfg.ytdlp_path[0] != '\0');
+        if ((!app->player_label[0] && !player_is_vlc(pname)) || has_custom_ytdlp) {
+            bool has_ytdlp = true;
+            player_check_deps(&app->cfg, NULL, &has_ytdlp);
+            warn_ytdlp = !has_ytdlp;
+        }
+        if (warn_ytdlp && has_custom_ytdlp) {
+            ui_set_status(app->ui,
+                          "Launched %s: %s (warning: ytdlp_path '%s' not found)",
+                          pname, vtitle, app->cfg.ytdlp_path);
+        } else if (warn_ytdlp) {
+            ui_set_status(app->ui,
+                          "Launched %s: %s (warning: yt-dlp not found — install yt-dlp or set ytdlp_path)",
+                          pname, vtitle);
+        } else {
+            ui_set_status(app->ui, "Launched %s: %s", pname, vtitle);
+        }
+        record_play(app, it);
+        if ((host && app->host.sample) || (!host && !player_is_vlc(app->cfg.player_path)) || separate)
+            track_playback(app, it, host ? NULL : &target, host, previous.entry);
+    } else {
+        ui_set_status(app->ui, "%s", err[0] ? err : "Playback unavailable");
+    }
+}
+
+static void cb_play_separate(void *ctx, const MediaItem *item) {
+    if (item && item->kind == ITEM_VIDEO && item->id[0]) play_video(ctx, item, true);
 }
 
 static void cb_activate_item(void *ctx, size_t index) {
@@ -743,44 +1060,8 @@ static void cb_activate_item(void *ctx, size_t index) {
     MediaList *ml = ui_get_list(app->ui);
     if (!ml || index >= ml->count) return;
     MediaItem *it = &ml->items[index];
-
     if (it->kind == ITEM_VIDEO) {
-        char err[256] = {0};
-        if (app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err))) {
-            const char *pname = app->player_label[0]
-                                    ? app->player_label
-                                    : (app->cfg.player_path ? app->cfg.player_path : "mpv");
-            const char *vtitle = player_video_title_for(it, app->cfg.original_titles);
-            bool warn_ytdlp = false;
-            bool has_custom_ytdlp = (app->cfg.ytdlp_path && app->cfg.ytdlp_path[0] != '\0');
-            if ((!app->player_label[0] && !is_vlc_player_name(pname)) || has_custom_ytdlp) {
-                bool has_ytdlp = true;
-                player_check_deps(&app->cfg, NULL, &has_ytdlp);
-                warn_ytdlp = !has_ytdlp;
-            }
-            if (warn_ytdlp && has_custom_ytdlp) {
-                ui_set_status(app->ui,
-                              "Launched %s: %s (warning: ytdlp_path '%s' not found)",
-                              pname, vtitle, app->cfg.ytdlp_path);
-            } else if (warn_ytdlp) {
-                ui_set_status(app->ui,
-                              "Launched %s: %s (warning: yt-dlp not found — install yt-dlp or set ytdlp_path)",
-                              pname, vtitle);
-            } else {
-                ui_set_status(app->ui, "Launched %s: %s", pname, vtitle);
-            }
-            if (app->cfg.save_history) {
-                history_record(&app->history, it, (int64_t)time(NULL));
-                char *hp = history_path(app);
-                if (hp) {
-                    history_save(&app->history, hp);
-                    free(hp);
-                }
-                ui_mark_video_watched(app->ui, it->id);
-            }
-        } else {
-            ui_set_status(app->ui, "%s", err[0] ? err : "Playback unavailable");
-        }
+        play_video(app, it, false);
     } else if (it->kind == ITEM_CHANNEL) {
         submit_browse(app, it->id, INNERTUBE_CHAN_VIDEOS_PARAMS, NULL, it->title, false, true);
     } else if (it->kind == ITEM_PLAYLIST) {
@@ -798,14 +1079,21 @@ static void cb_play_playlist(void *ctx) {
         return;
     }
     char err[256] = {0};
-    if (app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err))) {
+    bool host = app->player_label[0] != 0;
+    PlayerTarget target = {0};
+    bool use_hook = host || (player_is_vlc(app->cfg.player_path) && app->play_fn);
+    bool played = use_hook ? app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err))
+                           : player_launch_target(&app->cfg, it, false, false, &target, err, sizeof(err));
+    if (played) {
+        if (host) cancel_target(app, NULL);
+        else if (target.reusable) cancel_target(app, target.endpoint);
         const char *pname = app->player_label[0]
                                 ? app->player_label
                                 : (app->cfg.player_path ? app->cfg.player_path : "mpv");
         const char *ptitle = (it->title && it->title[0]) ? it->title : it->id;
         bool warn_ytdlp = false;
         bool has_custom_ytdlp = (app->cfg.ytdlp_path && app->cfg.ytdlp_path[0] != '\0');
-        if ((!app->player_label[0] && !is_vlc_player_name(pname)) || has_custom_ytdlp) {
+        if ((!app->player_label[0] && !player_is_vlc(pname)) || has_custom_ytdlp) {
             bool has_ytdlp = true;
             player_check_deps(&app->cfg, NULL, &has_ytdlp);
             warn_ytdlp = !has_ytdlp;
@@ -1060,6 +1348,10 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_select_item = cb_select_item,
         .on_activate_item = cb_activate_item,
         .on_play_playlist = cb_play_playlist,
+        .on_play_separate = app->player_label[0] || !player_is_vlc(app->cfg.player_path)
+                                ? cb_play_separate : NULL,
+        .on_toggle_autoplay = app->player_label[0] || !player_is_vlc(app->cfg.player_path)
+                                ? cb_toggle_autoplay : NULL,
         .on_download_video = cb_download_video,
         .on_view_channel = cb_view_channel,
         .on_view_recommended = cb_view_recommended,
@@ -1086,7 +1378,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
     const char *pname = is_plugin
                             ? app->player_label
                             : ((app->cfg.player_path && app->cfg.player_path[0]) ? app->cfg.player_path : "mpv");
-    bool is_vlc = !is_plugin && is_vlc_player_name(pname);
+    bool is_vlc = !is_plugin && player_is_vlc(pname);
     bool has_custom_ytdlp = (app->cfg.ytdlp_path && app->cfg.ytdlp_path[0] != '\0');
 
     if (has_custom_ytdlp && !has_ytdlp) {
@@ -1117,6 +1409,13 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
 
 void app_destroy(AppState *app) {
     if (!app) return;
+    while (app->playback) playback_remove(app, &app->playback, true);
+    while (app->children) {
+        AppChild *child = app->children;
+        app->children = child->next;
+        player_child_running(child->pid);
+        free(child);
+    }
     if (app->ui) {
         ui_destroy(app->ui);
         app->ui = NULL;
@@ -1327,6 +1626,9 @@ void app_process_async_results(AppState *app) {
             case JOB_DETAIL:
             case JOB_NEXT:
                 handle_next_job_result(app, &res);
+                break;
+            case JOB_AUTOPLAY:
+                handle_autoplay_result(app, &res);
                 break;
             case JOB_ORIGINAL_TITLE:
                 handle_original_title_result(app, &res, &history_dirty);

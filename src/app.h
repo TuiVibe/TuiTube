@@ -6,6 +6,7 @@
 #include "image.h"
 #include "innertube.h"
 #include "model.h"
+#include "player.h"
 #include "ui.h"
 #include "wayland.h"
 
@@ -26,6 +27,15 @@ typedef bool (*AppPlayVideoFn)(void *play_ctx, const TuiTubeConfig *cfg,
                                const MediaItem *video,
                                char *err_buf, size_t err_cap);
 
+typedef struct AppPlayback AppPlayback;
+typedef struct AppChild AppChild;
+
+typedef struct {
+    bool (*sample)(void *ctx, PlayerPlayback *out);
+    bool (*keep_open)(void *ctx, const char *value, bool resume);
+    AppPlayVideoFn advance;
+} AppHostPlayback;
+
 typedef struct {
     TuiTubeConfig cfg;
     FavoriteList favs;
@@ -38,6 +48,10 @@ typedef struct {
     AppPlayVideoFn play_fn;
     void *play_ctx;
     char player_label[64];
+    AppHostPlayback host;
+    AppPlayback *playback;
+    AppChild *children;
+    uint64_t play_gen;
 
     uint64_t list_gen;
     uint64_t detail_gen;
@@ -62,6 +76,7 @@ void app_destroy(AppState *app);
 int app_notify_fd(const AppState *app);
 void *app_notify_handle(const AppState *app);
 void app_process_async_results(AppState *app);
+bool app_poll_playback(AppState *app);
 void app_poll_downloads(AppState *app);
 void app_release_hidden_resources(AppState *app);
 
