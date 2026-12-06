@@ -234,19 +234,57 @@ static bool reuse_random_token(char out[TT_REUSE_TOKEN_LEN + 1]) {
     return true;
 }
 
-bool player_state_path_for(const TuiTubeConfig *cfg, char *out, size_t out_cap) {
+static bool reuse_state_path(const TuiTubeConfig *cfg, char *out, size_t out_cap, bool legacy) {
     if (!cfg || !out || out_cap == 0) return false;
     out[0] = '\0';
     if (!cfg->cache_dir[0]) return false;
+#ifdef _WIN32
+    /* The Windows installer preserves the thumbs subtree across app swaps. */
+    (void)legacy;
+#else
+    size_t len = strlen(cfg->cache_dir);
+    while (len && (cfg->cache_dir[len - 1] == '/' || cfg->cache_dir[len - 1] == '\\')) len--;
+    const size_t leaf_len = sizeof("thumbs") - 1;
+    if (!legacy && len > leaf_len) {
+        size_t parent_len = len - leaf_len;
+        char separator = cfg->cache_dir[parent_len - 1];
+        if ((separator == '/' || separator == '\\') &&
+            memcmp(cfg->cache_dir + parent_len, "thumbs", leaf_len) == 0) {
+            int written = snprintf(out, out_cap, "%.*splayer-state.json", (int)parent_len, cfg->cache_dir);
+            if (written >= 0 && (size_t)written < out_cap) return true;
+            out[0] = '\0';
+            return false;
+        }
+    }
+#endif
     char *path = tt_path_join(cfg->cache_dir, "player-state.json");
     if (!path) return false;
-    if (strlen(path) >= out_cap) {
-        free(path);
-        return false;
-    }
-    snprintf(out, out_cap, "%s", path);
+    bool fits = strlen(path) < out_cap;
+    if (fits) memcpy(out, path, strlen(path) + 1);
     free(path);
-    return true;
+    return fits;
+}
+
+bool player_state_path_for(const TuiTubeConfig *cfg, char *out, size_t out_cap) {
+    return reuse_state_path(cfg, out, out_cap, false);
+}
+
+static void reuse_state_remove_file(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = tt_utf8_to_wide(path);
+    if (wide) {
+        DeleteFileW(wide);
+        free(wide);
+    }
+#else
+    unlink(path);
+#endif
+}
+
+static void reuse_state_remove_legacy(const TuiTubeConfig *cfg, const char *current) {
+    char legacy[PATH_MAX];
+    if (reuse_state_path(cfg, legacy, sizeof(legacy), true) && strcmp(current, legacy) != 0)
+        reuse_state_remove_file(legacy);
 }
 
 static void reuse_state_clear(PlayerReuseState *st) {
@@ -269,6 +307,10 @@ static bool reuse_state_load(const TuiTubeConfig *cfg, PlayerReuseState *out) {
     if (!player_state_path_for(cfg, path, sizeof(path))) return false;
     size_t len = 0;
     char *raw = tt_read_file(path, &len);
+#ifndef _WIN32
+    if (!raw && !tt_file_exists(path) && reuse_state_path(cfg, path, sizeof(path), true))
+        raw = tt_read_file(path, &len);
+#endif
     if (!raw) return false;
     yyjson_doc *doc = yyjson_read(raw, len, 0);
     free(raw);
@@ -333,21 +375,15 @@ static bool reuse_state_save(const TuiTubeConfig *cfg, const PlayerReuseState *s
 #ifndef _WIN32
     if (ok) chmod(path, 0600);
 #endif
+    if (ok) reuse_state_remove_legacy(cfg, path);
     return ok;
 }
 
 static void reuse_state_remove(const TuiTubeConfig *cfg) {
     char path[PATH_MAX];
     if (!player_state_path_for(cfg, path, sizeof(path))) return;
-#ifdef _WIN32
-    wchar_t *w = tt_utf8_to_wide(path);
-    if (w) {
-        DeleteFileW(w);
-        free(w);
-    }
-#else
-    unlink(path);
-#endif
+    reuse_state_remove_file(path);
+    reuse_state_remove_legacy(cfg, path);
 }
 
 bool player_reuse_state_write_for_test(const TuiTubeConfig *cfg, const char *endpoint,

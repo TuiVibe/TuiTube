@@ -333,7 +333,7 @@ static void *run_feed_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
 }
 
 typedef struct {
-    char *cache_dir;
+    ThumbCache *cache;
     char *key;
     char *url;
 } ThumbJobReq;
@@ -347,7 +347,6 @@ typedef struct {
 static void free_thumb_req(void *p) {
     ThumbJobReq *r = p;
     if (!r) return;
-    free(r->cache_dir);
     free(r->key);
     free(r->url);
     free(r);
@@ -369,7 +368,7 @@ static void *run_thumb_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) 
     res->key = tt_strdup(req->key);
 
     size_t disk_len = 0;
-    uint8_t *disk_bytes = thumb_disk_load(req->cache_dir, req->key, &disk_len);
+    uint8_t *disk_bytes = thumb_disk_load(req->cache, req->key, &disk_len);
     if (disk_bytes) {
         res->ok = image_decode_bytes(disk_bytes, disk_len, &res->img);
         free(disk_bytes);
@@ -381,7 +380,7 @@ static void *run_thumb_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) 
         if (resp.status_code >= 200 && resp.status_code < 300 && resp.data && resp.len > 0) {
             res->ok = image_decode_bytes((const uint8_t *)resp.data, resp.len, &res->img);
             if (res->ok) {
-                thumb_disk_save(req->cache_dir, req->key, (const uint8_t *)resp.data, resp.len);
+                thumb_disk_save(req->cache, req->key, (const uint8_t *)resp.data, resp.len);
             }
         }
         http_response_free(&resp);
@@ -1278,7 +1277,7 @@ static void cb_clear_cache(void *ctx) {
 static void cb_request_thumb(void *ctx, const char *key, const char *url) {
     AppState *app = ctx;
     ThumbJobReq *req = calloc(1, sizeof(ThumbJobReq));
-    req->cache_dir = tt_strdup(app->cfg.cache_dir);
+    req->cache = app->thumbs;
     req->key = tt_strdup(key);
     req->url = tt_strdup(url);
     http_pool_submit(app->pool, JOB_THUMBNAIL, 0, req,

@@ -5,8 +5,12 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -301,12 +305,17 @@ struct ThumbCache {
     ThumbNode *head;
     ThumbNode *tail;
     size_t count;
+    atomic_uint disk_writes;
+    atomic_bool pruning;
 };
 
 ThumbCache *thumb_cache_create(const char *cache_dir) {
     ThumbCache *tc = calloc(1, sizeof(ThumbCache));
     if (!tc) return NULL;
     tc->cache_dir = tt_strdup(cache_dir ? cache_dir : "");
+    atomic_init(&tc->disk_writes, 0);
+    atomic_init(&tc->pruning, false);
+    thumb_disk_prune(tc->cache_dir, THUMB_CACHE_MAX_DISK_BYTES);
     return tc;
 }
 
@@ -395,57 +404,121 @@ void thumb_cache_flush_ram(ThumbCache *tc) {
     thumb_cache_flush_mem(tc);
 }
 
+typedef struct {
+    char *name;
+    uint64_t size;
+    uint64_t modified;
+} ThumbDiskEntry;
+
+static bool thumb_disk_remove(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = tt_utf8_to_wide(path);
+    if (!wide) return false;
+    bool removed = DeleteFileW(wide) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND;
+    free(wide);
+    return removed;
+#else
+    return unlink(path) == 0 || errno == ENOENT;
+#endif
+}
+
+static bool thumb_disk_record(const char *cache_dir, const char *name, uint64_t size,
+                              uint64_t modified, uint64_t limit, ThumbDiskEntry **entries,
+                              size_t *count, size_t *capacity) {
+    size_t len = strlen(name);
+    if (len <= 4 || strcmp(name + len - 4, ".img") != 0) return true;
+
+    if (limit == 0) {
+        char *path = tt_path_join(cache_dir, name);
+        if (path) {
+            thumb_disk_remove(path);
+            free(path);
+        }
+        return true;
+    }
+
+    if (*count == *capacity) {
+        size_t next = *capacity ? *capacity * 2 : 64;
+        ThumbDiskEntry *grown = realloc(*entries, next * sizeof(**entries));
+        if (!grown) return false;
+        *entries = grown;
+        *capacity = next;
+    }
+    char *copy = tt_strdup(name);
+    if (!copy) return false;
+    (*entries)[(*count)++] = (ThumbDiskEntry){copy, size, modified};
+    return true;
+}
+
+static int thumb_oldest_first(const void *a, const void *b) {
+    const ThumbDiskEntry *left = a, *right = b;
+    if (left->modified < right->modified) return -1;
+    if (left->modified > right->modified) return 1;
+    return strcmp(left->name, right->name);
+}
+
+void thumb_disk_prune(const char *cache_dir, uint64_t limit) {
+    if (!cache_dir || !cache_dir[0]) return;
+    ThumbDiskEntry *entries = NULL;
+    size_t count = 0, capacity = 0;
+    bool complete = true;
+
+#ifdef _WIN32
+    char *pattern = tt_path_join(cache_dir, "*.img");
+    if (!pattern) return;
+    wchar_t *wide = tt_utf8_to_wide(pattern);
+    free(pattern);
+    if (!wide) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wide, &fd);
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        char *name = tt_wide_to_utf8(fd.cFileName);
+        if (!name) continue;
+        uint64_t size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        uint64_t modified = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
+                            fd.ftLastWriteTime.dwLowDateTime;
+        complete = thumb_disk_record(cache_dir, name, size, modified, limit,
+                                     &entries, &count, &capacity);
+        free(name);
+    } while (complete && FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR *dir = opendir(cache_dir);
+    if (!dir) return;
+    struct dirent *ent;
+    while (complete && (ent = readdir(dir)) != NULL) {
+        struct stat st;
+        if (fstatat(dirfd(dir), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+        uint64_t modified = st.st_mtim.tv_sec > 0
+            ? (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec
+            : 0;
+        complete = thumb_disk_record(cache_dir, ent->d_name, (uint64_t)st.st_size, modified,
+                                     limit, &entries, &count, &capacity);
+    }
+    closedir(dir);
+#endif
+
+    uint64_t total = 0;
+    for (size_t i = 0; i < count; i++) total += entries[i].size;
+    if (complete && total > limit) {
+        qsort(entries, count, sizeof(*entries), thumb_oldest_first);
+        for (size_t i = 0; i < count && total > limit; i++) {
+            char *path = tt_path_join(cache_dir, entries[i].name);
+            if (path && thumb_disk_remove(path)) total -= entries[i].size;
+            free(path);
+        }
+    }
+    for (size_t i = 0; i < count; i++) free(entries[i].name);
+    free(entries);
+}
+
 void thumb_cache_clear(ThumbCache *tc) {
     if (!tc) return;
     thumb_cache_flush_mem(tc);
-    if (!tc->cache_dir || !tc->cache_dir[0]) return;
-#ifdef _WIN32
-    char *pattern = tt_path_join(tc->cache_dir, "*.img");
-    if (!pattern) return;
-    wchar_t *wpat = tt_utf8_to_wide(pattern);
-    free(pattern);
-    if (!wpat) return;
-
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(wpat, &fd);
-    free(wpat);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        char *name = tt_wide_to_utf8(fd.cFileName);
-        if (name) {
-            size_t nlen = strlen(name);
-            if (nlen > 4 && strcmp(name + nlen - 4, ".img") == 0) {
-                char *p = tt_path_join(tc->cache_dir, name);
-                if (p) {
-                    wchar_t *wp = tt_utf8_to_wide(p);
-                    if (wp) {
-                        DeleteFileW(wp);
-                        free(wp);
-                    }
-                    free(p);
-                }
-            }
-            free(name);
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-#else
-    DIR *d = opendir(tc->cache_dir);
-    if (!d) return;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        size_t nlen = strlen(ent->d_name);
-        if (nlen > 4 && strcmp(ent->d_name + nlen - 4, ".img") == 0) {
-            char *p = tt_path_join(tc->cache_dir, ent->d_name);
-            if (p) {
-                unlink(p);
-                free(p);
-            }
-        }
-    }
-    closedir(d);
-#endif
+    thumb_disk_prune(tc->cache_dir, 0);
 }
 
 static char *disk_cache_path(const char *cache_dir, const char *key) {
@@ -458,19 +531,24 @@ static char *disk_cache_path(const char *cache_dir, const char *key) {
     return tt_path_join(cache_dir, fname);
 }
 
-uint8_t *thumb_disk_load(const char *cache_dir, const char *key, size_t *out_len) {
-    char *p = disk_cache_path(cache_dir, key);
+uint8_t *thumb_disk_load(const ThumbCache *tc, const char *key, size_t *out_len) {
+    char *p = disk_cache_path(tc->cache_dir, key);
     if (!p) return NULL;
     char *data = tt_read_file(p, out_len);
     free(p);
     return (uint8_t *)data;
 }
 
-bool thumb_disk_save(const char *cache_dir, const char *key, const uint8_t *data, size_t len) {
+bool thumb_disk_save(ThumbCache *tc, const char *key, const uint8_t *data, size_t len) {
     if (!data || len == 0) return false;
-    char *p = disk_cache_path(cache_dir, key);
+    char *p = disk_cache_path(tc->cache_dir, key);
     if (!p) return false;
     bool ok = tt_write_file_atomic(p, data, len);
     free(p);
+    if (ok && (atomic_fetch_add_explicit(&tc->disk_writes, 1, memory_order_relaxed) + 1) % 32 == 0 &&
+        !atomic_exchange_explicit(&tc->pruning, true, memory_order_acquire)) {
+        thumb_disk_prune(tc->cache_dir, THUMB_CACHE_MAX_DISK_BYTES);
+        atomic_store_explicit(&tc->pruning, false, memory_order_release);
+    }
     return ok;
 }

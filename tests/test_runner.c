@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utime.h>
 #endif
 
 static int g_tests_run = 0;
@@ -1458,7 +1459,7 @@ static void test_thumb_cache_flush_ram_and_drop_jobs(void) {
     assert(tc != NULL);
 
     const uint8_t dummy[] = {1, 2, 3, 4};
-    assert(thumb_disk_save(tmpdir, "k1", dummy, sizeof(dummy)));
+    assert(thumb_disk_save(tc, "k1", dummy, sizeof(dummy)));
 
     cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
     thumb_cache_put(tc, "k1", s);
@@ -1470,10 +1471,35 @@ static void test_thumb_cache_flush_ram_and_drop_jobs(void) {
     assert(thumb_cache_get(tc, "k1") == NULL);
 
     size_t dlen = 0;
-    uint8_t *disk = thumb_disk_load(tmpdir, "k1", &dlen);
+    uint8_t *disk = thumb_disk_load(tc, "k1", &dlen);
     assert(disk != NULL && dlen == sizeof(dummy));
     free(disk);
 
+    char *other = tt_path_join(tmpdir, "player-state.json");
+    assert(other && tt_write_file_atomic(other, "metadata", 8));
+    thumb_disk_prune(tmpdir, sizeof(dummy));
+    assert(tt_file_exists(other));
+    disk = thumb_disk_load(tc, "k1", &dlen);
+    assert(disk && dlen == sizeof(dummy));
+    free(disk);
+    thumb_disk_prune(tmpdir, sizeof(dummy) - 1);
+    assert(thumb_disk_load(tc, "k1", &dlen) == NULL);
+    assert(tt_file_exists(other));
+#ifndef _WIN32
+    assert(thumb_disk_save(tc, "new", dummy, sizeof(dummy)));
+    assert(thumb_disk_save(tc, "old", dummy, sizeof(dummy)));
+    char *old_thumb = tt_path_join(tmpdir, "old.img");
+    const struct utimbuf old_time = {1, 1};
+    assert(old_thumb && utime(old_thumb, &old_time) == 0);
+    thumb_disk_prune(tmpdir, sizeof(dummy));
+    assert(!tt_file_exists(old_thumb));
+    disk = thumb_disk_load(tc, "new", &dlen);
+    assert(disk && dlen == sizeof(dummy));
+    free(disk);
+    free(old_thumb);
+#endif
+    test_unlink_file(other);
+    free(other);
     thumb_cache_clear(tc);
     thumb_cache_destroy(tc);
     test_rmdir(tmpdir);
@@ -2293,6 +2319,31 @@ static void test_player_reuse_state_roundtrip(void) {
     assert(strcmp(got_marker, marker) == 0);
     assert(strcmp(player, "mpv") == 0);
     assert(pid == 1234);
+#ifndef _WIN32
+    char *thumbs = tt_path_join(tmpdir, "thumbs");
+    char *legacy = tt_path_join(thumbs, "player-state.json");
+    assert(thumbs && legacy && tt_mkdir_p(thumbs, 0700));
+    char new_path[PATH_MAX];
+    assert(player_state_path_for(&cfg, new_path, sizeof(new_path)));
+    size_t legacy_len = 0;
+    char *legacy_json = tt_read_file(new_path, &legacy_len);
+    assert(legacy_json && tt_write_file_atomic(legacy, legacy_json, legacy_len));
+    free(legacy_json);
+    test_unlink_file(new_path);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", thumbs);
+    assert(player_reuse_state_read_for_test(&cfg, endpoint, sizeof(endpoint),
+                                           got_marker, sizeof(got_marker),
+                                           player, sizeof(player), &pid));
+    assert(pid == 1234 && strcmp(endpoint, endpoint_fixture) == 0);
+    assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture, marker, "mpv", 1234));
+    assert(tt_file_exists(new_path));
+    assert(!tt_file_exists(legacy));
+    test_rmdir(thumbs);
+    free(thumbs);
+    free(legacy);
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", tmpdir);
+#endif
+
     assert(player_reuse_state_write_for_test(&cfg, endpoint_fixture,
                                              marker, "mpv", 1234));
     char state_path_early[PATH_MAX];

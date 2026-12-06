@@ -36,6 +36,11 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 | Thumbnail Cache | `$XDG_CACHE_HOME/tuitube/thumbs` or `~/.cache/tuitube/thumbs` | `%LOCALAPPDATA%\tuitube\thumbs` | `<exe_dir>/cache/thumbs` *(standalone only — plugin uses the standard location)* |
 | Default Downloads (`download_dir: ""`) | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | `%USERPROFILE%\Downloads` | `<exe_dir>/downloads` *(standalone only — plugin uses the standard location)* |
 
+TuiTube trims thumbnail files to 64 MiB at startup and checks again after every
+32 thumbnail writes. It evicts the oldest writes first. On Linux,
+the desktop player stores mpv reuse state in `player-state.json` beside the
+`thumbs` directory.
+
 ---
 
 ## 2. Runtime Binaries (`yt-dlp` & `mpv`) Placement & Lookup

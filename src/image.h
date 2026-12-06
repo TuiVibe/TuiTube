@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #define THUMB_CACHE_MAX_MEM 256
+#define THUMB_CACHE_MAX_DISK_BYTES (64u * 1024u * 1024u)
 
 typedef struct {
     int width;
@@ -34,7 +35,8 @@ void thumb_cache_put(ThumbCache *tc, const char *key, cairo_surface_t *surf);
 void thumb_cache_flush_ram(ThumbCache *tc);
 void thumb_cache_clear(ThumbCache *tc);
 
-uint8_t *thumb_disk_load(const char *cache_dir, const char *key, size_t *out_len);
-bool thumb_disk_save(const char *cache_dir, const char *key, const uint8_t *data, size_t len);
+void thumb_disk_prune(const char *cache_dir, uint64_t limit);
+uint8_t *thumb_disk_load(const ThumbCache *tc, const char *key, size_t *out_len);
+bool thumb_disk_save(ThumbCache *tc, const char *key, const uint8_t *data, size_t len);
 
 #endif
