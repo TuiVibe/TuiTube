@@ -181,6 +181,16 @@ exit 0'
     ]
   },
   {
+    "tag_name": "v0.1.1-1",
+    "published_at": "2026-01-03T00:00:00Z",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {"name": "tuitube-linux-x64.tar.gz"},
+      {"name": "SHA256SUMS.txt"}
+    ]
+  },
+  {
     "tag_name": "v9.9.9-draft",
     "published_at": "2027-01-01T00:00:00Z",
     "draft": true,
@@ -1091,11 +1101,18 @@ test_api_resolution_without_jq() {
 
 test_atom_fallback() {
     setup_case atom-fallback
+    make_release v0.1.0 "$CASE/release"
+    cat > "$CASE/releases.atom" <<'ATOM'
+<feed>
+  <entry><link href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.1-1"/></entry>
+  <entry><link href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.0"/></entry>
+</feed>
+ATOM
     rm -f "$CASE/releases.json"
     if make_tool_bin "$CASE/system-bin"
     PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_FALLBACK_TAG= sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err"; then
         ok "Atom fallback exits zero"
-        if grep -q 'v0.1.0-test installed' "$CASE/out"; then
+        if grep -q 'v0.1.0 installed' "$CASE/out"; then
             ok "Atom fallback selects valid tag"
         else
             not_ok "Atom fallback selects valid tag"
@@ -1109,11 +1126,12 @@ test_atom_fallback() {
 
 test_embedded_fallback() {
     setup_case embedded-fallback
+    make_release v0.1.0 "$CASE/release"
     rm -f "$CASE/releases.json" "$CASE/releases.atom"
     if make_tool_bin "$CASE/system-bin"
-    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_FALLBACK_TAG=v0.1.0-test sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err"; then
+    PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_FALLBACK_TAG=v0.1.0 sh "$INSTALLER" > "$CASE/out" 2> "$CASE/err"; then
         ok "embedded fallback exits zero"
-        if grep -q 'v0.1.0-test installed' "$CASE/out"; then
+        if grep -q 'v0.1.0 installed' "$CASE/out"; then
             ok "embedded fallback selects valid tag"
         else
             not_ok "embedded fallback selects valid tag"

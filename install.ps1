@@ -28,7 +28,7 @@ try {
 }
 
 $script:Prog = 'install.ps1'
-$script:DefaultFallbackTag = 'v0.1.4'
+$script:DefaultFallbackTag = 'v0.1.6'
 $script:DefaultReleasesApiUrl = 'https://api.github.com/repos/TuiVibe/TuiTube/releases?per_page=20'
 $script:DefaultReleasesAtomUrl = 'https://github.com/TuiVibe/TuiTube/releases.atom'
 $script:DefaultReleasesBaseUrl = 'https://github.com/TuiVibe/TuiTube/releases/download'
@@ -797,7 +797,7 @@ function Resolve-ReleaseFromApi([object]$Releases, [string]$Archive) {
     $bestDate = $null
     foreach ($release in @($Releases)) {
         if ($null -eq $release) { continue }
-        if ($release.draft -eq $true) { continue }
+        if ($release.draft -eq $true -or $release.prerelease -eq $true) { continue }
         $names = @()
         foreach ($asset in @($release.assets)) {
             if ($null -ne $asset -and $null -ne $asset.name) { $names += [string]$asset.name }
@@ -821,7 +821,8 @@ function Resolve-ReleaseFromAtom([string]$Path) {
     $text = [IO.File]::ReadAllText($Path)
     foreach ($match in [regex]::Matches($text, 'releases/tag/([^"''<>\s]+)')) {
         $tag = [System.Net.WebUtility]::HtmlDecode($match.Groups[1].Value)
-        if (Test-Tag $tag) { return $tag }
+        # The Atom feed has no prerelease flag. Our prerelease tags contain a hyphen.
+        if ($tag -notlike '*-*' -and (Test-Tag $tag)) { return $tag }
     }
     return $null
 }
@@ -841,7 +842,7 @@ function Resolve-Release {
         return
     }
 
-    Write-Check 'Resolving the newest release with a Windows archive'
+    Write-Check 'Resolving the newest stable release with a Windows archive'
     $jsonPath = Join-Path $script:TempDir 'releases.json'
     $rc = Download-Retry -Url $apiUrl -Destination $jsonPath -Attempts 1 -ApiHeaders
     if ($rc -eq 0) {
@@ -863,7 +864,7 @@ function Resolve-Release {
     }
 
     if ([string]::IsNullOrEmpty($script:ResolvedVersion) -and -not [string]::IsNullOrEmpty($fallback)) {
-        if (Test-Tag $fallback) {
+        if ($fallback -notlike '*-*' -and (Test-Tag $fallback)) {
             $script:ResolvedVersion = $fallback
             Write-Warn "Using embedded fallback tag $fallback"
         }

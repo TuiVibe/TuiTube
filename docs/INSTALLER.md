@@ -26,7 +26,7 @@ nothing executes. Prompts never come from the pipe: `install.sh` reads `/dev/tty
 `install.ps1` reads `[Console]::In`, so interactive installs work normally. When piped,
 `install.ps1` does not terminate the host console (it sets `$LASTEXITCODE` instead of
 calling `exit`), since a bare `exit` inside `iex` would close the user's window. Both
-scripts resolve the newest eligible release, verify the archive against
+scripts resolve the newest eligible stable release, verify the archive against
 `SHA256SUMS.txt`, stage beside the destination, smoke-test, and only then swap the app
 into place.
 
@@ -246,8 +246,7 @@ only) or remove the plugin file manually.
 
 Re-run the same install command to update, or run `tuitube --update`, which downloads and
 re-invokes the platform installer. `tuitube --uninstall` does the same for removal. Both
-need network access on first use. The installer resolves the newest release by default;
-the installer's `--version <tag>` flag pins one.
+need network access on first use. The installer resolves the newest eligible stable release by default. To install a prerelease, pin it with `--version v0.1.6-1` on Linux or `-Version v0.1.6-1` on Windows.
 
 On Linux, a same-version run can skip the archive when the installed executable
 successfully reports the requested tag with `tuitube --version`. That path still repairs
@@ -294,9 +293,7 @@ prompted for update when upstream changed (default Yes); a package-manager-manag
 reported with the command to run and is never modified; external copies are left alone.
 Update mode never installs or upgrades system packages, including missing dependencies.
 
-The hard-coded fallback tag (`v0.1.4`) is used only when both the releases API and
-Atom feed fail. Maintainers should update it at release time. Normal resolution does not
-depend on it.
+The embedded stable fallback (`v0.1.6`) is used when neither the releases API nor the Atom feed yields a stable tag. The Atom fallback skips hyphenated tags because the release workflow marks them as prereleases.
 
 ## Uninstall
 

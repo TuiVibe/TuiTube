@@ -221,6 +221,16 @@ function Setup-Case([string]$Name) {
             )
         }
     )
+    $releases += [ordered]@{
+        tag_name = 'v0.1.1-1'
+        published_at = '2026-01-03T00:00:00Z'
+        draft = $false
+        prerelease = $true
+        assets = @(
+            [ordered]@{ name = 'tuitube-windows-x64-bundled.zip' },
+            [ordered]@{ name = 'SHA256SUMS.txt' }
+        )
+    }
     ConvertTo-Json -InputObject $releases -Depth 8 | Set-Content -LiteralPath (Join-Path $case 'releases.json') -Encoding UTF8
     [IO.File]::WriteAllText((Join-Path $case 'releases.atom'), '<feed><entry><link rel="alternate" href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.0-test"/></entry></feed>')
     return $case
@@ -243,6 +253,28 @@ function Test-DryRunNoWrite {
     Assert-Exit 'dry run exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-DryRun') }
     $after = @(Get-ChildItem -LiteralPath (Join-Path $case 'root') -Recurse -Force | Select-Object -ExpandProperty FullName | Sort-Object)
     Assert-Equal 'dry run leaves test root unchanged' ($before -join '|') ($after -join '|')
+}
+
+function Test-StableReleaseSelection {
+    $case = Setup-Case 'stable-release'
+    Assert-Exit 'automatic install skips newer prerelease' 0 { Invoke-Installer @('-Yes') }
+    Assert-Equal 'automatic version' 'v0.1.0-test' ([string](Get-Manifest $case).version)
+
+    New-Release 'v0.1.1-1' (Join-Path $case 'release')
+    New-AppProbe $case 'match' 'v0.1.1-1' | Out-Null
+    Assert-Exit 'explicit prerelease pin succeeds' 0 { Invoke-Installer @('-Yes','-Version','v0.1.1-1') }
+    Assert-Equal 'explicit version' 'v0.1.1-1' ([string](Get-Manifest $case).version)
+}
+
+function Test-StableAtomFallback {
+    $case = Setup-Case 'stable-atom'
+    Remove-Item -LiteralPath (Join-Path $case 'releases.json')
+    New-Release 'v0.1.0' (Join-Path $case 'release')
+    New-AppProbe $case 'match' 'v0.1.0' | Out-Null
+    $feed = '<feed><entry><link href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.1-1"/></entry><entry><link href="https://github.com/TuiVibe/TuiTube/releases/tag/v0.1.0"/></entry></feed>'
+    [IO.File]::WriteAllText((Join-Path $case 'releases.atom'), $feed)
+    Assert-Exit 'Atom install skips prerelease' 0 { Invoke-Installer @('-Yes') }
+    Assert-Equal 'Atom stable version' 'v0.1.0' ([string](Get-Manifest $case).version)
 }
 
 function Test-HappyPath {
@@ -1319,6 +1351,8 @@ try {
     [Console]::Out.WriteLine('TAP version 13')
     Test-Help
     Test-DryRunNoWrite
+    Test-StableReleaseSelection
+    Test-StableAtomFallback
     Test-HappyPath
     Test-PromptDefaultsEnter
     Test-PromptPluginDeclined

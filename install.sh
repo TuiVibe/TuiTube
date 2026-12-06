@@ -8,7 +8,7 @@ set -f
 umask 022
 
 PROG=install.sh
-DEFAULT_FALLBACK_TAG=v0.1.4
+DEFAULT_FALLBACK_TAG=v0.1.6
 DEFAULT_RELEASES_API_URL='https://api.github.com/repos/TuiVibe/TuiTube/releases?per_page=20'
 DEFAULT_RELEASES_ATOM_URL='https://github.com/TuiVibe/TuiTube/releases.atom'
 DEFAULT_RELEASES_BASE_URL='https://github.com/TuiVibe/TuiTube/releases/download'
@@ -962,7 +962,7 @@ resolve_release_from_api() {
     _ra_archive=$2
     if [ "$HAVE_JQ" -eq 1 ]; then
         jq -r --arg archive "$_ra_archive" '
-            map(select(.draft != true))
+            map(select(.draft != true and .prerelease != true))
             | map(select(((.assets // []) | any(.name == $archive))
                 and ((.assets // []) | any(.name == "SHA256SUMS.txt"))))
             | sort_by(.published_at // .created_at // "")
@@ -1042,7 +1042,7 @@ resolve_release_from_api() {
             return 0
         }
         function consider(s,    tag, date) {
-            if (get_bool(s, "draft")) return
+            if (get_bool(s, "draft") || get_bool(s, "prerelease")) return
             if (!has_asset(s, archive) || !has_asset(s, sums)) return
             tag = get_string(s, "tag_name")
             if (tag == "" || tag !~ /^v?[0-9A-Za-z._-]+$/ || index(tag, "..") > 0) return
@@ -1108,6 +1108,8 @@ resolve_release_from_atom() {
     _aa_file=$1
     sed -n 's/.*releases\/tag\/\([^"<]*\).*/\1/p' "$_aa_file" |
         while IFS= read -r _aa_tag; do
+            # The Atom feed has no prerelease flag. Our prerelease tags contain a hyphen.
+            case $_aa_tag in *-*) continue ;; esac
             if validate_tag "$_aa_tag"; then
                 printf '%s\n' "$_aa_tag"
                 break
@@ -1134,7 +1136,7 @@ resolve_release() {
     fi
 
     _rr_rc=0
-    log_check "Resolving the newest release with a Linux archive"
+    log_check "Resolving the newest stable release with a Linux archive"
     fetch_release_api "$_rr_api" "$TEMP_DIR/releases.json" || _rr_rc=$?
     if [ "$_rr_rc" -eq 0 ]; then
         RESOLVED_VERSION=$(resolve_release_from_api "$TEMP_DIR/releases.json" "$ARCHIVE_NAME" || true)
@@ -1151,7 +1153,7 @@ resolve_release() {
     fi
 
     if [ -z "$RESOLVED_VERSION" ] && [ -n "$_rr_fallback" ]; then
-        if validate_tag "$_rr_fallback"; then
+        if validate_tag "$_rr_fallback" && [ "${_rr_fallback#*-}" = "$_rr_fallback" ]; then
             RESOLVED_VERSION=$_rr_fallback
             log_warn "Using embedded fallback tag $RESOLVED_VERSION"
         fi
