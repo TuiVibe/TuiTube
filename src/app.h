@@ -20,7 +20,8 @@ typedef enum {
     MODE_NEXT,
     MODE_FEED,
     MODE_FAVORITES,
-    MODE_HISTORY
+    MODE_HISTORY,
+    MODE_VIDEO
 } ViewMode;
 
 typedef bool (*AppPlayVideoFn)(void *play_ctx, const TuiTubeConfig *cfg,

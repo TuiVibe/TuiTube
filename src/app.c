@@ -13,6 +13,7 @@ static UiViewKind view_mode_to_ui_kind(ViewMode m) {
     switch (m) {
         case MODE_SEARCH:    return UI_VIEW_SEARCH;
         case MODE_BROWSE:    return UI_VIEW_BROWSE;
+        case MODE_VIDEO:
         case MODE_NEXT:      return UI_VIEW_NEXT;
         case MODE_FEED:      return UI_VIEW_FEED;
         case MODE_FAVORITES: return UI_VIEW_FAVORITES;
@@ -159,6 +160,7 @@ typedef struct {
     bool append;
     bool hide_members_only;
     bool original_titles;
+    bool direct_video;
 } NextJobReq;
 
 typedef struct {
@@ -193,7 +195,8 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     res->load_list = req->load_list;
     res->append = req->append;
     media_list_init(&res->recommended);
-    res->recommended.heading = tt_strdup("Recommended");
+    res->recommended.heading = tt_strdup(req->direct_video ? "Video and recommendations"
+                                                           : "Recommended");
     res->ok = innertube_next(curl, req->video_id, req->continuation,
                              req->continuation ? NULL : &res->details,
                              req->load_list ? &res->recommended : NULL,
@@ -219,6 +222,20 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     }
     if (res->ok && req->load_list && req->hide_members_only) {
         media_list_filter_members_only(&res->recommended);
+    }
+    if (res->ok && req->direct_video && !req->append) {
+        MediaList *list = &res->recommended;
+        if (strcmp(res->details.id, req->video_id) != 0) {
+            res->ok = false;
+            snprintf(res->error, sizeof(res->error), "Could not load the linked video");
+        } else if (!media_list_append_copy(list, &res->details)) {
+            res->ok = false;
+            snprintf(res->error, sizeof(res->error), "Could not display the linked video");
+        } else {
+            MediaItem linked = list->items[list->count - 1];
+            memmove(list->items + 1, list->items, (list->count - 1) * sizeof(linked));
+            list->items[0] = linked;
+        }
     }
     return res;
 }
@@ -463,7 +480,7 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
 }
 
 static void submit_next(AppState *app, const char *video_id, const char *continuation,
-                        bool load_list, bool append, bool push_nav) {
+                        bool load_list, bool append, bool push_nav, ViewMode mode) {
     NextJobReq *req = calloc(1, sizeof(NextJobReq));
     req->video_id = tt_strdup(video_id);
     req->continuation = tt_strdup(continuation);
@@ -471,6 +488,7 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
     req->original_titles = app->cfg.original_titles;
+    req->direct_video = mode == MODE_VIDEO;
 
     if (load_list && !append && push_nav) push_current_nav(app);
     uint64_t gen = load_list ? bump_list_gen(app) : ++app->detail_gen;
@@ -478,18 +496,27 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
         http_pool_set_active_detail_gen(app->pool, gen);
     }
     if (load_list) {
-        app->view_mode = MODE_NEXT;
+        app->view_mode = mode;
         app->has_view = true;
         if (!append) {
             free(app->last_next_video_id);
             app->last_next_video_id = tt_strdup(req->video_id);
             free(app->last_heading);
-            app->last_heading = tt_strdup("Recommended");
+            app->last_heading = tt_strdup(req->direct_video ? "Video and recommendations"
+                                                            : "Recommended");
             ui_set_error(app->ui, NULL);
+            if (req->direct_video) {
+                MediaList pending;
+                media_list_init(&pending);
+                pending.heading = tt_strdup(app->last_heading);
+                ui_set_list(app->ui, &pending, false);
+                http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+            }
             ui_set_busy(app->ui, true);
         }
         sync_ui_nav(app);
-        ui_set_status(app->ui, "Loading recommended videos...");
+        ui_set_status(app->ui, req->direct_video && !append ? "Opening linked video..."
+                                                          : "Loading recommended videos...");
     }
 
     http_pool_submit(app->pool, load_list ? JOB_NEXT : JOB_DETAIL, gen, req,
@@ -500,7 +527,7 @@ static void sync_selected_item_details(AppState *app) {
     if (!app || !app->ui) return;
     const MediaItem *sel = ui_get_selected_item(app->ui);
     if (sel && sel->kind == ITEM_VIDEO && sel->id[0] && !sel->details_loaded) {
-        submit_next(app, sel->id, NULL, false, false, false);
+        submit_next(app, sel->id, NULL, false, false, false, MODE_NEXT);
     } else {
         app->detail_gen++;
         http_pool_set_active_detail_gen(app->pool, app->detail_gen);
@@ -523,7 +550,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             free(vl);
             return;
         } else if (parsed.kind == URL_VIDEO) {
-            submit_next(app, parsed.id, NULL, true, false, push_nav);
+            submit_next(app, parsed.id, NULL, true, false, push_nav, MODE_VIDEO);
             return;
         } else if (parsed.kind == URL_PLAYLIST) {
             char *vl = tt_asprintf("VL%s", parsed.id);
@@ -603,8 +630,9 @@ static void cb_next_page(void *ctx) {
     } else if (app->view_mode == MODE_BROWSE) {
         submit_browse(app, app->last_browse_id, app->last_browse_params,
                       cur->continuation_token, app->last_heading, true, false);
-    } else if (app->view_mode == MODE_NEXT) {
-        submit_next(app, app->last_next_video_id, cur->continuation_token, true, true, false);
+    } else if (app->view_mode == MODE_NEXT || app->view_mode == MODE_VIDEO) {
+        submit_next(app, app->last_next_video_id, cur->continuation_token,
+                    true, true, false, app->view_mode);
     } else {
         ui_set_loading_more(app->ui, false);
     }
@@ -722,7 +750,7 @@ static void cb_select_item(void *ctx, size_t index) {
     if (!ml || index >= ml->count) return;
     const MediaItem *it = &ml->items[index];
     if (it->kind == ITEM_VIDEO && it->id[0]) {
-        submit_next(app, it->id, NULL, false, false, false);
+        submit_next(app, it->id, NULL, false, false, false, MODE_NEXT);
     } else {
         app->detail_gen++;
         http_pool_set_active_detail_gen(app->pool, app->detail_gen);
@@ -1303,7 +1331,7 @@ static void cb_view_recommended(void *ctx) {
     AppState *app = ctx;
     const MediaItem *it = ui_get_detail_item(app->ui);
     if (!it || it->kind != ITEM_VIDEO || !it->id[0]) return;
-    submit_next(app, it->id, NULL, true, false, true);
+    submit_next(app, it->id, NULL, true, false, true, MODE_NEXT);
 }
 
 static void cb_navigate_back(void *ctx) {
@@ -1356,9 +1384,10 @@ static void cb_retry(void *ctx) {
                               NULL, app->last_heading, false, false);
             }
             break;
+        case MODE_VIDEO:
         case MODE_NEXT:
             if (app->last_next_video_id && app->last_next_video_id[0]) {
-                submit_next(app, app->last_next_video_id, NULL, true, false, false);
+                submit_next(app, app->last_next_video_id, NULL, true, false, false, app->view_mode);
             }
             break;
         case MODE_FEED:
@@ -1672,15 +1701,20 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
                 ui_set_detail_item(app->ui, &nr->details);
             }
             enqueue_original_title_jobs_from(app, title_start);
-            ui_set_status(app->ui, "Loaded %zu recommended videos",
-                          ui_get_list(app->ui)->count);
+            if (app->view_mode == MODE_VIDEO && !nr->append) {
+                ui_set_status(app->ui, "Linked video selected");
+            } else {
+                size_t count = ui_get_list(app->ui)->count;
+                if (app->view_mode == MODE_VIDEO && count > 0) count--;
+                ui_set_status(app->ui, "Loaded %zu recommended videos", count);
+            }
         } else {
             const char *emsg = nr->error[0] ? nr->error : "Failed loading video";
             ui_set_loading_more(app->ui, false);
             if (!nr->append) {
                 MediaList empty;
                 media_list_init(&empty);
-                empty.heading = tt_strdup("Recommended");
+                empty.heading = tt_strdup(app->last_heading);
                 ui_set_list(app->ui, &empty, false);
                 sync_selected_item_details(app);
                 ui_set_error(app->ui, emsg);
@@ -1699,7 +1733,7 @@ static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
     if (res->request_gen != app->list_gen || !rr) return;
     if (rr->ok) {
         if (rr->parsed.kind == URL_VIDEO) {
-            submit_next(app, rr->parsed.id, NULL, true, false, false);
+            submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO);
         } else {
             ui_set_busy(app->ui, false);
             ui_set_error(app->ui, NULL);
