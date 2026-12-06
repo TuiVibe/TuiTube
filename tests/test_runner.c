@@ -4,6 +4,7 @@
 #include "innertube.h"
 #include "model.h"
 #include "player.h"
+#include "sponsorblock.h"
 #include "util.h"
 
 #include <assert.h>
@@ -1125,6 +1126,7 @@ static void test_http_pool_detail_gen_independence(void) {
     int ran_stale_search = 0;
     int ran_stale_detail = 0;
     int ran_valid_detail = 0;
+    int ran_playback_lookup = 0;
 
     PoolTestArg *a1 = calloc(1, sizeof(PoolTestArg));
     a1->id = 101;
@@ -1135,22 +1137,27 @@ static void test_http_pool_detail_gen_independence(void) {
     PoolTestArg *a3 = calloc(1, sizeof(PoolTestArg));
     a3->id = 103;
     a3->ran_flag = &ran_valid_detail;
+    PoolTestArg *playback_lookup = calloc(1, sizeof(*playback_lookup));
+    playback_lookup->id = 104;
+    playback_lookup->ran_flag = &ran_playback_lookup;
 
     assert(http_pool_submit(pool, JOB_SEARCH, 9, a1, pool_test_work, free, free));
     assert(http_pool_submit(pool, JOB_DETAIL, 0, a2, pool_test_work, free, free));
     assert(http_pool_submit(pool, JOB_DETAIL, 1, a3, pool_test_work, free, free));
+    assert(http_pool_submit(pool, JOB_SPONSORBLOCK, 1, playback_lookup, pool_test_work, free, free));
+    bool got_sponsorblock = false;
 
 #ifdef _WIN32
     HANDLE nh = (HANDLE)http_pool_notify_handle(pool);
     assert(nh != NULL);
     bool got_valid = false;
-    for (int iter = 0; iter < 50 && !got_valid; iter++) {
+    for (int iter = 0; iter < 50 && (!got_valid || !got_sponsorblock); iter++) {
         WaitForSingleObject(nh, 100);
         http_pool_drain_notify(pool);
 #else
     int nfd = http_pool_notify_fd(pool);
     bool got_valid = false;
-    for (int iter = 0; iter < 50 && !got_valid; iter++) {
+    for (int iter = 0; iter < 50 && (!got_valid || !got_sponsorblock); iter++) {
         struct pollfd pfd = {.fd = nfd, .events = POLLIN};
         poll(&pfd, 1, 100);
         http_pool_drain_notify(pool);
@@ -1160,11 +1167,15 @@ static void test_http_pool_detail_gen_independence(void) {
             if (res.kind == RES_JOB_DONE && res.job_type == JOB_DETAIL && res.request_gen == 1) {
                 assert(res.data != NULL && *(int *)res.data == 103);
                 got_valid = true;
+            } else if (res.kind == RES_JOB_DONE && res.job_type == JOB_SPONSORBLOCK) {
+                assert(res.request_gen == 1 && res.data && *(int *)res.data == 104);
+                got_sponsorblock = true;
             }
             http_result_free(&res);
         }
     }
-    assert(got_valid);
+    assert(got_valid && got_sponsorblock);
+    assert(ran_playback_lookup == 1);
     assert(ran_valid_detail == 1);
     assert(ran_stale_search == 0);
     assert(ran_stale_detail == 0);
@@ -1864,6 +1875,166 @@ static void test_autoplay_target(void) {
         "\"secondaryResults\":{\"secondaryResults\":{\"results\":["
         "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\"}}]}}}}}";
     assert(!innertube_parse_autoplay_json(no_target, strlen(no_target), "current0001", true, &item));
+}
+
+static void test_sponsorblock_config(void) {
+    char dir[PATH_MAX], path[PATH_MAX + 32];
+    test_make_temp_dir("tuitube_test_sponsorblock", dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/tuitube.json", dir);
+    const struct {
+        const char *json;
+        SponsorBlockMode mode;
+        const char *key;
+    } cases[] = {
+        {"{}", SPONSORBLOCK_AUTO, "F9"},
+        {"{\"sponsorblock\":true}", SPONSORBLOCK_OFF, "F9"},
+        {"{\"sponsorblock\":\"unknown\"}", SPONSORBLOCK_OFF, "F9"},
+        {"{\"sponsorblock\":\"off\"}", SPONSORBLOCK_OFF, "F9"},
+        {"{\"sponsorblock\":\"manual\",\"key_bindings\":["
+         "{\"action\":\"skip_sponsor\",\"key\":\"F8\"},"
+         "{\"action\":\"skip_sponsor\",\"mod\":\"Ctrl\",\"key\":\"j\"},"
+         "{\"action\":\"skip_sponsor\",\"mod\":\"Invalid\",\"key\":\"F7\"}]}",
+         SPONSORBLOCK_MANUAL, "Ctrl+j"},
+        {"{\"sponsorblock\":\"auto\"}", SPONSORBLOCK_AUTO, "F9"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        TuiTubeConfig config;
+        assert(tt_write_file_atomic(path, cases[i].json, strlen(cases[i].json)));
+        assert(config_load(&config, dir));
+        assert(config.sponsorblock == cases[i].mode);
+        assert(strcmp(config.sponsorblock_key, cases[i].key) == 0);
+        assert(config_match_keybinding(&config, TT_MOD_CTRL, XKB_KEY_J) == ACT_NONE);
+        config_free(&config);
+        assert(config_load_from(&config, dir, path));
+        assert(config.sponsorblock == cases[i].mode);
+        assert(strcmp(config.sponsorblock_key, cases[i].key) == 0);
+        config_free(&config);
+    }
+    test_unlink_file(path);
+    test_rmdir(dir);
+}
+
+static void test_sponsorblock_segments(void) {
+    const char *id = "dQw4w9WgXcQ";
+    char prefix[5];
+    assert(sponsorblock_prefix(id, prefix) && strcmp(prefix, "5f6b") == 0);
+    assert(!sponsorblock_prefix("bad?v=abcde", prefix));
+    const char *json =
+        "[{\"videoID\":\"different01\",\"segments\":["
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[0,100]}]},"
+        "{\"videoID\":\"dQw4w9WgXcQ\",\"segments\":["
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[3,9]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[2,4]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[2,4]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[0,4],\"videoDuration\":99},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[-1,4]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[0,\"4\"]},"
+        "{\"category\":\"intro\",\"actionType\":\"skip\",\"segment\":[0,9]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"mute\",\"segment\":[0,9]}]}]";
+    SponsorSegments *list = sponsorblock_parse(json, strlen(json), id);
+    assert(list && list->count == 4);
+    sponsorblock_normalize(list, 8);
+    assert(list->count == 1 && list->segments[0].start == 2 && list->segments[0].end == 8);
+    assert(!sponsorblock_at(list, 1.99));
+    assert(sponsorblock_at(list, 2) == &list->segments[0]);
+    assert(!sponsorblock_at(list, 8));
+    free(list);
+    assert(!sponsorblock_parse("[]", 2, id));
+    assert(!sponsorblock_parse("[", 1, id));
+}
+
+static void test_sponsorblock_chapters(void) {
+    const char *json = "[{\"videoID\":\"dQw4w9WgXcQ\",\"segments\":["
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[10,20]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[30,40]},"
+        "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[50,60]}]}]";
+    SponsorSegments *segments = sponsorblock_parse(json, strlen(json), "dQw4w9WgXcQ");
+    assert(segments);
+    sponsorblock_normalize(segments, 60);
+    const SponsorChapter creator[] = {
+        {21, "Review"}, {0, "Introduction"}, {29, "A word from our SPONSOR"},
+        {39, "Main topic"}, {55, "Credits"}
+    };
+    size_t count;
+    SponsorChapter *merged = sponsorblock_merge_chapters(
+        segments, 60, creator, sizeof(creator) / sizeof(*creator), &count);
+    assert(merged && count == 7);
+    const SponsorChapter expected[] = {
+        {0, "Introduction"}, {10, "Sponsor start"}, {21, "Review"},
+        {29, "A word from our SPONSOR"}, {39, "Main topic"},
+        {50, "Sponsor start"}, {55, "Credits"}
+    };
+    for (size_t i = 0; i < count; i++) {
+        assert(merged[i].time == expected[i].time);
+        assert(strcmp(merged[i].title, expected[i].title) == 0);
+    }
+    free(merged);
+
+    merged = sponsorblock_merge_chapters(segments, 60, NULL, 0, &count);
+    assert(merged && count == 5 && merged[1].time == 20);
+    assert(strcmp(merged[1].title, "Sponsor end") == 0);
+    free(merged);
+    assert(!sponsorblock_merge_chapters(segments, 0, NULL, 0, &count));
+    free(segments);
+}
+
+static void test_sponsorblock_bindings(void) {
+    PlayerBinding bindings[] = {
+        {"F9", "script-message-to ipc_0 " TT_SPONSOR_SKIP, 20, true},
+        {"F9", "ignore", 10, false},
+        {"Ctrl+j", "script-message  " TT_SPONSOR_SKIP, 10, false},
+        {"Ctrl+J", "ignore", 10, false},
+        {"F1", "script-message " TT_SPONSOR_SKIP, -1, false},
+        {"F3", "script-message " TT_SPONSOR_SKIP, 10, false},
+    };
+    assert(!player_sponsor_binding(NULL, 0, "ipc_0", "F9"));
+    assert(strcmp(player_sponsor_binding(bindings, 1, "ipc_0", "F9"), "F9") == 0);
+    assert(!player_sponsor_binding(bindings, 2, "ipc_0", "F9"));
+    assert(strcmp(player_sponsor_binding(bindings, 6, "ipc_0", "F9"), "Ctrl+j") == 0);
+    assert(strcmp(player_sponsor_binding(bindings + 1, 5, "ipc_0", "F3"), "F3") == 0);
+    bindings[2].command = "show-text hello; script-message " TT_SPONSOR_SKIP;
+    assert(strcmp(player_sponsor_binding(bindings, 6, "ipc_0", "F9"), "F3") == 0);
+}
+
+static void test_autoplay_preference(void) {
+    char dir[PATH_MAX], state[PATH_MAX + 32], settings[PATH_MAX + 32];
+    test_make_temp_dir("tuitube_test_autoplay_state", dir, sizeof(dir));
+    snprintf(state, sizeof(state), "%s/playback-state.json", dir);
+    snprintf(settings, sizeof(settings), "%s/tuitube.json", dir);
+
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir) && !cfg.autoplay);
+    assert(!tt_file_exists(state));
+    config_free(&cfg);
+
+    const char *legacy = "{\"autoplay\":true}";
+    assert(tt_write_file_atomic(settings, legacy, strlen(legacy)));
+    assert(config_load(&cfg, dir) && cfg.autoplay);
+    cfg.autoplay = false;
+    assert(config_save_autoplay(&cfg));
+    config_free(&cfg);
+
+    assert(config_load_from(&cfg, dir, settings) && !cfg.autoplay);
+    cfg.autoplay = true;
+    assert(config_save_autoplay(&cfg));
+    config_free(&cfg);
+    size_t len;
+    char *contents = tt_read_file(settings, &len);
+    assert(contents && strcmp(contents, legacy) == 0);
+    free(contents);
+
+    test_unlink_file(settings);
+    assert(config_load(&cfg, dir) && cfg.autoplay);
+    config_free(&cfg);
+
+    const char *invalid[] = {"{\"autoplay\":\"true\"}", "{"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        assert(tt_write_file_atomic(state, invalid[i], strlen(invalid[i])));
+        assert(config_load(&cfg, dir) && !cfg.autoplay);
+        config_free(&cfg);
+    }
+    test_unlink_file(state);
+    test_rmdir(dir);
 }
 
 static void test_player_reuse_command_and_config(void) {
@@ -3781,7 +3952,12 @@ int main(void) {
     RUN_TEST(test_player_launch_and_exe_resolution);
     RUN_TEST(test_player_reuse_helpers);
     RUN_TEST(test_player_reuse_command_and_config);
+    RUN_TEST(test_sponsorblock_config);
+    RUN_TEST(test_sponsorblock_segments);
+    RUN_TEST(test_sponsorblock_bindings);
+    RUN_TEST(test_sponsorblock_chapters);
     RUN_TEST(test_autoplay_target);
+    RUN_TEST(test_autoplay_preference);
     RUN_TEST(test_player_playlist_playback_url);
     RUN_TEST(test_player_reuse_state_roundtrip);
 #ifndef _WIN32

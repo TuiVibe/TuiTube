@@ -340,7 +340,7 @@ static void worker_main_impl(HttpPool *pool) {
         bool stale = false;
         if (job.type == JOB_DETAIL) {
             stale = (job.request_gen < active_detail_gen);
-        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY) {
+        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY && job.type != JOB_SPONSORBLOCK) {
             stale = (job.request_gen < active_gen);
         }
         if (stale) {

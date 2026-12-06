@@ -96,7 +96,10 @@ Launch `tuitube` (or find it in your app menu), type a search, press `Enter` to 
 | `Ctrl+Q` | Quit |
 | `F1` or `?` | Full shortcut list |
 
-In TuiTube or its F12 mpv overlay, **Open mpv in new window** keeps the current video playing. Ordinary Play targets the usual window. **Autoplay** follows YouTube’s Up next choice in each window. Use the **Autoplay** button beside **Play**, or use the video’s right-click menu. The toggle applies immediately to videos playing in the current TuiTube instance and lasts for that session. Set `"autoplay": true` in `tuitube.json` to enable it at startup. Keep the originating TuiTube app or mpv host running. The overlay can stay hidden.
+In TuiTube or its F12 mpv overlay, **Open mpv in new window** keeps the current video playing. Ordinary Play targets the usual window. **Autoplay** follows YouTube’s Up next choice in each window. Use the **Autoplay** button beside **Play**, or use the video’s right-click menu. The toggle applies immediately to videos playing in the current TuiTube instance and is remembered across restarts. Keep the originating TuiTube app or mpv host running. The overlay can stay hidden.
+
+**SponsorBlock** marks sponsor boundaries on the mpv timeline and skips each sponsor segment once per playback by default. Rewind to watch a skipped segment. Set `"sponsorblock": "manual"` to skip with **F9** or `"sponsorblock": "off"` to disable the lookup. [Remap the skip key](docs/CONFIGURATION.md#sponsorblock-shortcut).
+
 
 Downloads merge to a single file automatically when `ffmpeg` is installed; without it you still get one playable file from YouTube's muxed formats, commonly 360p.
 

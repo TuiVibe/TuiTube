@@ -465,6 +465,8 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->player_path = tt_strdup("mpv");
     cfg->reuse_player = true;
     cfg->autoplay = false;
+    cfg->sponsorblock = SPONSORBLOCK_AUTO;
+    snprintf(cfg->sponsorblock_key, sizeof(cfg->sponsorblock_key), "F9");
     cfg->ytdlp_path = tt_strdup("");
     cfg->has_ytdlp_path = false;
     cfg->video_format = tt_strdup("1080p60");
@@ -656,6 +658,37 @@ static void copy_parent_dir(const char *path, char *out, size_t out_cap) {
     out[dlen] = '\0';
 }
 
+static char *playback_state_path(const TuiTubeConfig *cfg) {
+    return cfg->config_dir[0] ? tt_path_join(cfg->config_dir, "playback-state.json") : NULL;
+}
+
+static bool load_saved_autoplay(TuiTubeConfig *cfg) {
+    char *path = playback_state_path(cfg);
+    if (!path) return false;
+    size_t len = 0;
+    char *raw = tt_read_file(path, &len);
+    free(path);
+    if (!raw) return false;
+
+    yyjson_doc *doc = yyjson_read(raw, len, 0);
+    free(raw);
+    if (!doc) return false;
+    yyjson_val *value = yyjson_obj_get(yyjson_doc_get_root(doc), "autoplay");
+    bool found = yyjson_is_bool(value);
+    if (found) cfg->autoplay = yyjson_get_bool(value);
+    yyjson_doc_free(doc);
+    return found;
+}
+
+bool config_save_autoplay(const TuiTubeConfig *cfg) {
+    char *path = playback_state_path(cfg);
+    if (!path) return false;
+    const char *json = cfg->autoplay ? "{\"autoplay\":true}\n" : "{\"autoplay\":false}\n";
+    bool saved = tt_write_file_atomic(path, json, strlen(json));
+    free(path);
+    return saved;
+}
+
 bool config_load(TuiTubeConfig *cfg, const char *cli_config_dir) {
     return config_load_from(cfg, cli_config_dir, NULL);
 }
@@ -667,6 +700,7 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
                      cfg->config_dir, sizeof(cfg->config_dir),
                      cfg->cache_dir, sizeof(cfg->cache_dir),
                      &cfg->portable_mode);
+    bool saved_autoplay = load_saved_autoplay(cfg);
 
     size_t len = 0;
     char *raw = NULL;
@@ -730,7 +764,14 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
 
     replace_str_field(root, "player_path", &cfg->player_path);
     read_bool_field(root, "reuse_player", &cfg->reuse_player);
-    read_bool_field(root, "autoplay", &cfg->autoplay);
+    if (!saved_autoplay) read_bool_field(root, "autoplay", &cfg->autoplay);
+    yyjson_val *sponsorblock = yyjson_obj_get(root, "sponsorblock");
+    if (sponsorblock) {
+        const char *mode = yyjson_get_str(sponsorblock);
+        if (mode && strcmp(mode, "manual") == 0) cfg->sponsorblock = SPONSORBLOCK_MANUAL;
+        else if (mode && strcmp(mode, "auto") == 0) cfg->sponsorblock = SPONSORBLOCK_AUTO;
+        else cfg->sponsorblock = SPONSORBLOCK_OFF;
+    }
     replace_str_field(root, "ytdlp_path", &cfg->ytdlp_path);
     trim_ascii_and_outer_quotes_inplace(cfg->ytdlp_path);
     cfg->has_ytdlp_path = (cfg->ytdlp_path && cfg->ytdlp_path[0] != '\0');
@@ -789,7 +830,18 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
             uint32_t mods = 0;
             const char *mstr = (vm && yyjson_is_str(vm)) ? yyjson_get_str(vm) : "";
             xkb_keysym_t sym = XKB_KEY_NoSymbol;
-            if (act != ACT_NONE &&
+            if (strcmp(yyjson_get_str(va), "skip_sponsor") == 0) {
+                char key[16];
+                if ((!vm || yyjson_is_str(vm)) && config_mods_from_string(mstr, &mods) &&
+                    config_key_from_string(yyjson_get_str(vk), &sym) &&
+                    config_mpv_key_name(sym, key, sizeof(key))) {
+                    snprintf(cfg->sponsorblock_key, sizeof(cfg->sponsorblock_key), "%s%s%s%s%s",
+                             (mods & TT_MOD_CTRL) ? "Ctrl+" : "",
+                             (mods & TT_MOD_ALT) ? "Alt+" : "",
+                             (mods & TT_MOD_SHIFT) ? "Shift+" : "",
+                             (mods & TT_MOD_SUPER) ? "Meta+" : "", key);
+                }
+            } else if (act != ACT_NONE &&
                 config_mods_from_string(mstr, &mods) &&
                 config_key_from_string(yyjson_get_str(vk), &sym)) {
                 add_keybinding(cfg, act, mods, sym);

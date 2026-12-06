@@ -16,7 +16,7 @@ TARGET_OS := linux
 endif
 endif
 
-CORE_SRCS := src/util.c src/config.c src/model.c src/http.c src/innertube.c src/image.c src/player.c
+CORE_SRCS := src/util.c src/config.c src/model.c src/http.c src/innertube.c src/image.c src/player.c src/sponsorblock.c
 TEST_SRCS := $(CORE_SRCS) tests/test_runner.c
 
 .PHONY: all release plugin debug test lint clean FORCE
@@ -25,7 +25,7 @@ all: release
 
 ifeq ($(TARGET_OS),windows)
 
-WIN_PKG_DEPS := cairo pangocairo libcurl yyjson libjpeg libpng
+WIN_PKG_DEPS := cairo pangocairo glib-2.0 libcurl yyjson libjpeg libpng
 WIN_PKG_CFLAGS := $(shell pkg-config --cflags $(WIN_PKG_DEPS))
 WIN_PKG_LIBS := $(shell pkg-config --libs $(WIN_PKG_DEPS))
 WIN_SYS_LIBS := -lgdi32 -luser32 -ladvapi32 -limm32 -ldwmapi -lshell32 -lole32 -luuid -lm
@@ -98,11 +98,11 @@ build/win-test/%.o: %.c | $(VERSION_FILE)
 
 else
 
-PKG_DEPS := wayland-client wayland-cursor xkbcommon cairo pangocairo fontconfig libcurl yyjson libjpeg libpng
+PKG_DEPS := wayland-client wayland-cursor xkbcommon cairo pangocairo fontconfig glib-2.0 libcurl yyjson libjpeg libpng
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKG_DEPS))
 PKG_LIBS := $(shell pkg-config --libs $(PKG_DEPS)) -lpthread -lm
 
-PLUGIN_PKG_DEPS := xkbcommon cairo pangocairo fontconfig libcurl yyjson libjpeg libpng
+PLUGIN_PKG_DEPS := xkbcommon cairo pangocairo fontconfig glib-2.0 libcurl yyjson libjpeg libpng
 PLUGIN_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L -Isrc $(shell pkg-config --cflags $(PLUGIN_PKG_DEPS)) -Os -flto=auto -ffunction-sections -fdata-sections -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic
 PLUGIN_LIBS := $(shell pkg-config --libs $(PLUGIN_PKG_DEPS)) -lpthread -lm -ldl
 

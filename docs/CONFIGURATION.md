@@ -120,7 +120,7 @@ All 29 configuration keys are optional; omitted keys keep their built-in default
 | `playlist_width` | `integer` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels (`Ctrl+]` / `Ctrl+[` adjusts interactively). |
 | `player_path` | `string` | `"mpv"` | Executable name or path (e.g. `"mpv"`, `"mpv.exe"`, `"vlc"`, `"C:\\mpv\\mpv.exe"`) | Used for ordinary desktop playback and for the overlay’s **Open mpv in new window** action. The overlay uses its host for ordinary Play and resolves mpv for a new window if this setting points to VLC. |
 | `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
-| `autoplay` | `boolean` | `false` | `true` / `false` | Enables YouTube’s Up next when a TuiTube video finishes in mpv. Each window advances independently. Use the Autoplay button beside Play or the video’s right-click menu. The toggle applies to the current app or F12 plugin instance. Turning it on also applies to videos already playing in windows started by the current TuiTube instance. The toggle is session-only. This setting controls the startup default. Turning it off lets current videos finish and cancels their pending advances. Keep the originating app or plugin host running for autoplay. |
+| `sponsorblock` | `string` | `"auto"` | `"manual"`, `"auto"`, `"off"` | Manual shows a skip prompt in mpv. Auto skips sponsors on first encounter and lets you rewind to watch them. Off disables SponsorBlock lookups. Manual and auto send your IP address and a four-character hash prefix of the video ID to SponsorBlock. |
 | `ytdlp_path` | `string` | `""` | `""` (auto-detect), `~`/`~/...`, file path, directory path (auto-appends `yt-dlp` / `yt-dlp.exe`), relative path (`<config_dir>` then `<exe_dir>`), or binary name. On Windows JSON, use forward slashes `"C:/Tools/yt-dlp.exe"` or escaped backslashes `"C:\\Tools\\yt-dlp.exe"`. | Used by dependency checks, standalone `mpv` (`--script-opts-append=ytdl_hook-ytdl_path=...`), `mpv` plugin (`loadfile` file-local `script-opts-append`), `Ctrl+S` downloads, and `yt-dlp` search fallback. Non-empty values are strict (no silent fallback to system `yt-dlp` on error). |
 | `video_format` | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | **Standalone:** empty falls back to `"1080p60"`. **`mpv` plugin:** empty omits `--ytdl-format` so `mpv.conf` applies; non-empty overrides host `ytdl-format`. |
 | `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
@@ -222,3 +222,42 @@ Combine zero or more of `CTRL`, `SHIFT`, `ALT`, `SUPER` (case-insensitive), sepa
 - **Function Keys:** `"F1"`–`"F12"`
 - **Named Keys (case-insensitive):** `"SPACE"`, `"ESCAPE"`, `"ENTER"`, `"RETURN"`, `"TAB"`, `"BACKSPACE"`, `"INSERT"`, `"DELETE"`, `"LEFT"`, `"RIGHT"`, `"UP"`, `"DOWN"`, `"PAGEUP"`, `"PAGEDOWN"`, `"HOME"`, `"END"`
 - **Punctuation:** `"'"`, `","`, `"-"`, `"."`, `"/"`, `"?"`, `";"`, `"="`, `"["`, `"]"`, `"\\"`, ``"`"``
+
+
+### Autoplay
+
+Use the **Autoplay** button beside **Play** or the video’s right-click menu.
+Turning it off lets current videos finish and cancels pending advances.
+Each window advances independently while its originating TuiTube app or F12
+plugin is running.
+
+The toggle is off by default and saves its last setting in `playback-state.json`
+in the TuiTube config directory. The standalone app and F12 plugin read that
+setting at startup when they use the same config directory. An existing
+`autoplay` value in `tuitube.json` supplies the initial setting until a toggle has
+been saved.
+
+### SponsorBlock shortcut
+
+Press **F9** during a sponsor segment to skip it in manual mode. You can add
+`{"action":"skip_sponsor","mod":"Ctrl","key":"j"}` to the `key_bindings` array
+in `tuitube.json`, or add this line to mpv's `input.conf`:
+
+```text
+Ctrl+j script-message tuitube-skip-sponsor
+```
+
+The prompt shows an active mpv skip binding when available and prefers an
+explicit mpv remap over the TuiTube shortcut. If the shortcut is occupied by
+another action and no skip binding is active, the prompt shows “Sponsor segment”.
+
+Manual and auto modes add **Sponsor start** and **Sponsor end** chapter markers
+to mpv's timeline. Creator chapters keep their labels and timestamps. If a creator
+chapter already marks the sponsor, or a boundary lies within a second of an existing
+chapter, TuiTube skips the overlapping marker. mpv includes these markers in chapter
+navigation. Custom seek bars choose how to render chapters.
+
+SponsorBlock covers single videos started from the standalone app or the F12
+overlay, including independent mpv windows and autoplay successors. Keep the
+originating app or plugin host running. The feature is scoped to mpv playback
+of individual YouTube videos.

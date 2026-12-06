@@ -2,6 +2,8 @@
 #include "util.h"
 
 #include <yyjson.h>
+#include <glib.h>
+#include <math.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -2664,9 +2666,70 @@ bool player_copy_wl_copy(const char *text) {
 #endif
 }
 
+static bool sponsor_command_matches(const char *command, const char *expected) {
+    while (*expected) {
+        while (*command == ' ' || *command == '\t') command++;
+        size_t token = strcspn(expected, " ");
+        if (strncmp(command, expected, token) != 0) return false;
+        command += token;
+        if (*command && *command != ' ' && *command != '\t') return false;
+        expected += token;
+        if (*expected) expected++;
+    }
+    return command[strspn(command, " \t")] == '\0';
+}
+
+const char *player_sponsor_binding(const PlayerBinding *rows, size_t count,
+                                  const char *client, const char *configured) {
+    char direct[128];
+    snprintf(direct, sizeof(direct), "script-message-to %s " TT_SPONSOR_SKIP, client);
+    const char *configured_key = configured;
+    for (size_t i = 0; i < count; i++) {
+        if (rows[i].key && rows[i].command && sponsor_command_matches(rows[i].command, direct)) {
+            configured_key = rows[i].key;
+            break;
+        }
+    }
+    const PlayerBinding *preferred = NULL;
+    for (size_t i = 0; i < count; i++) {
+        const PlayerBinding *candidate = &rows[i];
+        if (!candidate->key || !candidate->command || candidate->priority < 0) continue;
+        bool explicit = sponsor_command_matches(candidate->command, "script-message " TT_SPONSOR_SKIP);
+        if (!explicit && !sponsor_command_matches(candidate->command, direct)) continue;
+        bool active = true;
+        for (size_t j = 0; j < count; j++) {
+            const PlayerBinding *other = &rows[j];
+            if (i == j || !other->key || !other->command || other->priority < 0 ||
+                strcmp(candidate->key, other->key) != 0) continue;
+            if ((candidate->weak && !other->weak) ||
+                (candidate->weak == other->weak &&
+                 (other->priority > candidate->priority ||
+                  (other->priority == candidate->priority &&
+                   strcmp(candidate->command, other->command) != 0)))) {
+                active = false;
+                break;
+            }
+        }
+        if (!active) continue;
+        bool preferred_explicit = preferred &&
+            sponsor_command_matches(preferred->command, "script-message " TT_SPONSOR_SKIP);
+        if (!preferred || (explicit && !preferred_explicit) ||
+            (explicit == preferred_explicit && strcmp(preferred->key, configured_key) != 0 &&
+             (strcmp(candidate->key, configured_key) == 0 || strcmp(candidate->key, preferred->key) < 0)))
+            preferred = candidate;
+    }
+    return preferred ? preferred->key : NULL;
+}
+
+void player_sponsor_seek_arg(double end, char out[64]) {
+    g_ascii_dtostr(out, 64, end);
+}
+
 enum {
     OBS_OWNER = 1, OBS_PATH, OBS_KEEP, OBS_ENTRY, OBS_EOF, OBS_COUNT,
     OBS_LOOP_FILE, OBS_LOOP_PLAYLIST, OBS_LOADED, OBS_KEEP_SET, OBS_LOAD, OBS_RESUME,
+    OBS_DURATION, OBS_PAUSE, OBS_SEEKING, OBS_SEEKABLE, OBS_CLIENT,
+    OBS_SPONSOR_FIRST_REQUEST = 100,
 };
 
 struct PlayerObserver {
@@ -2676,6 +2739,27 @@ struct PlayerObserver {
     bool connected;
     bool owned;
     bool sampling;
+    bool sponsor;
+    bool discard_line;
+    bool invalid_sample;
+    bool skip_requested;
+    bool prompt_pending;
+    bool seek_pending;
+    bool seek_succeeded;
+    bool section_active;
+    long long section_entry;
+    long long cached_entry;
+    int sponsor_request;
+    int binding_request;
+    int chapter_request;
+    const SponsorSegments *chapter_segments;
+    double chapter_duration;
+    int seek_request;
+    uint64_t prompt_deadline;
+    uint64_t seek_deadline;
+    char client[48];
+    char section[80];
+    char key[48];
     PlayerPlayback sample;
     char output[8192];
     size_t output_len;
@@ -2734,6 +2818,7 @@ PlayerObserver *player_observer_create(const PlayerTarget *target) {
 void player_observer_destroy(PlayerObserver *observer) {
     if (!observer) return;
     if (observer->connected) {
+        player_observer_sponsor_clear(observer);
 #ifdef _WIN32
         if (observer->writing) {
             DWORD done;
@@ -2821,13 +2906,184 @@ static bool observer_queue(PlayerObserver *obs, const char *line) {
     return true;
 }
 
+static bool observer_command(PlayerObserver *obs, int id, const char *const args[]) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val *command = yyjson_mut_obj_add_arr(doc, root, "command");
+    bool ok = command && yyjson_mut_obj_add_int(doc, root, "request_id", id);
+    for (size_t i = 0; ok && args[i]; i++)
+        ok = yyjson_mut_arr_add_str(doc, command, args[i]);
+    char *line = ok ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    ok = line && observer_queue(obs, line);
+    free(line);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static void observer_prompt(PlayerObserver *obs, yyjson_val *data) {
+    if (!obs->prompt_pending) return;
+    obs->prompt_pending = false;
+    size_t count = yyjson_arr_size(data), i, max;
+    PlayerBinding *rows = count ? calloc(count, sizeof(*rows)) : NULL;
+    yyjson_val *row;
+    if (rows) yyjson_arr_foreach(data, i, max, row) {
+        yyjson_val *priority = yyjson_obj_get(row, "priority");
+        rows[i] = (PlayerBinding){
+            yyjson_get_str(yyjson_obj_get(row, "key")),
+            yyjson_get_str(yyjson_obj_get(row, "cmd")),
+            yyjson_is_int(priority) ? yyjson_get_sint(priority) : -1,
+            yyjson_get_bool(yyjson_obj_get(row, "is_weak"))
+        };
+    }
+    if (obs->section_active && !obs->invalid_sample) {
+        const char *key = rows ? player_sponsor_binding(rows, count, obs->client, obs->key) : NULL;
+        char label[128] = "Sponsor segment";
+        if (key && strlen(key) < 64) snprintf(label, sizeof(label), "Sponsor · %s to skip", key);
+        observer_command(obs, 0, (const char *[]){"show-text", label, "3000", NULL});
+    }
+    free(rows);
+}
+
+void player_observer_sponsor_enable(PlayerObserver *obs) {
+    if (!obs || obs->sponsor) return;
+    obs->sponsor = true;
+    observer_command(obs, OBS_CLIENT, (const char *[]){"client_name", NULL});
+    observer_queue(obs, "{\"command\":[\"enable_event\",\"client-message\"]}");
+}
+
+static int observer_sponsor_request(PlayerObserver *obs) {
+    if (obs->sponsor_request < OBS_SPONSOR_FIRST_REQUEST || obs->sponsor_request == INT_MAX)
+        obs->sponsor_request = OBS_SPONSOR_FIRST_REQUEST;
+    else
+        obs->sponsor_request++;
+    return obs->sponsor_request;
+}
+
+void player_observer_sponsor_markers(PlayerObserver *obs, const SponsorSegments *segments,
+                                     double duration) {
+    obs->chapter_segments = NULL;
+    if (!obs->owned || !segments) return;
+    obs->chapter_request = observer_sponsor_request(obs);
+    if (observer_command(obs, obs->chapter_request, (const char *[]){"get_property", "chapter-list", NULL})) {
+        obs->chapter_segments = segments;
+        obs->chapter_duration = duration;
+    }
+}
+
+static void observer_chapter_reply(PlayerObserver *obs, yyjson_val *data) {
+    const SponsorSegments *segments = obs->chapter_segments;
+    obs->chapter_segments = NULL;
+    if (!segments || obs->invalid_sample || !yyjson_is_arr(data)) return;
+    size_t count = yyjson_arr_size(data), i, max;
+    if (count > 2048) return;
+    SponsorChapter *chapters = count ? calloc(count, sizeof(*chapters)) : NULL;
+    if (count && !chapters) return;
+    yyjson_val *row;
+    yyjson_arr_foreach(data, i, max, row) {
+        yyjson_val *time = yyjson_obj_get(row, "time");
+        chapters[i] = (SponsorChapter){
+            yyjson_is_num(time) ? yyjson_get_num(time) : NAN,
+            yyjson_get_str(yyjson_obj_get(row, "title"))
+        };
+    }
+    size_t merged_count;
+    SponsorChapter *merged = sponsorblock_merge_chapters(segments, obs->chapter_duration,
+                                                          chapters, count, &merged_count);
+    yyjson_mut_doc *doc = merged ? yyjson_mut_doc_new(NULL) : NULL;
+    if (doc) {
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_val *command = yyjson_mut_obj_add_arr(doc, root, "command");
+        bool ok = command && yyjson_mut_arr_add_str(doc, command, "set_property") &&
+            yyjson_mut_arr_add_str(doc, command, "chapter-list");
+        yyjson_mut_val *list = ok ? yyjson_mut_arr_add_arr(doc, command) : NULL;
+        ok = list != NULL;
+        for (size_t j = 0; ok && j < merged_count; j++) {
+            yyjson_mut_val *map = yyjson_mut_arr_add_obj(doc, list);
+            ok = map && yyjson_mut_obj_add_real(doc, map, "time", merged[j].time) &&
+                (!merged[j].title || yyjson_mut_obj_add_str(doc, map, "title", merged[j].title));
+        }
+        char *encoded = ok ? yyjson_mut_write(doc, 0, NULL) : NULL;
+        if (encoded) observer_queue(obs, encoded);
+        free(encoded);
+        yyjson_mut_doc_free(doc);
+    }
+    free(merged);
+    free(chapters);
+}
+
+bool player_observer_sponsor_prompt(PlayerObserver *obs, const char *key) {
+    if (!obs->owned || !obs->client[0] || obs->prompt_pending) return false;
+    char binding[160];
+    snprintf(binding, sizeof(binding), "%s script-message-to %s " TT_SPONSOR_SKIP,
+             key, obs->client);
+    snprintf(obs->key, sizeof(obs->key), "%s", key);
+    obs->section_active = true;
+    obs->section_entry = obs->sample.entry;
+    obs->prompt_pending = true;
+    obs->binding_request = observer_sponsor_request(obs);
+    /* The event loop must get turns both to send the query and read the reply. */
+    obs->prompt_deadline = player_clock_ms() + 1000;
+    if (!observer_command(obs, 0, (const char *[]){"define-section", obs->section, binding, "default", NULL}) ||
+        !observer_command(obs, 0, (const char *[]){"enable-section", obs->section, NULL}) ||
+        !observer_command(obs, obs->binding_request, (const char *[]){"get_property", "input-bindings", NULL}))
+        observer_prompt(obs, NULL);
+    return true;
+}
+
+void player_observer_sponsor_clear(PlayerObserver *obs) {
+    if (!obs || !obs->section_active) return;
+    obs->section_active = obs->prompt_pending = obs->skip_requested = false;
+    observer_command(obs, 0, (const char *[]){"disable-section", obs->section, NULL});
+    observer_command(obs, 0, (const char *[]){"define-section", obs->section, "", NULL});
+    observer_flush(obs);
+}
+
+bool player_observer_sponsor_seek(PlayerObserver *obs, double end) {
+    if (!obs->owned || obs->seek_pending || !isfinite(end)) return false;
+    char value[64];
+    player_sponsor_seek_arg(end, value);
+    obs->seek_request = observer_sponsor_request(obs);
+    obs->seek_pending = observer_command(obs, obs->seek_request,
+                                         (const char *[]){"seek", value, "absolute+exact", NULL});
+    obs->seek_deadline = player_clock_ms() + 2500;
+    return obs->seek_pending;
+}
+
 static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *line) {
     const char *event = yyjson_get_str(yyjson_obj_get(root, "event"));
     if (event && (strcmp(event, "shutdown") == 0 || strcmp(event, "queue-overflow") == 0))
         return -1;
+    if (obs->sponsor && event) {
+        if (strcmp(event, "start-file") == 0 || strcmp(event, "end-file") == 0) {
+            obs->invalid_sample = true;
+            obs->cached_entry = 0;
+            obs->chapter_segments = NULL;
+            obs->seek_pending = obs->seek_succeeded = false;
+            player_observer_sponsor_clear(obs);
+        } else if (strcmp(event, "client-message") == 0 && obs->section_active &&
+                   yyjson_arr_size(yyjson_obj_get(root, "args")) == 1 &&
+                   yyjson_equals_str(yyjson_arr_get_first(yyjson_obj_get(root, "args")), TT_SPONSOR_SKIP)) {
+            obs->skip_requested = true;
+        }
+    }
     int64_t id = yyjson_get_sint(yyjson_obj_get(root, "request_id"));
     yyjson_val *data = yyjson_obj_get(root, "data");
     const char *value = yyjson_get_str(data);
+    if (id >= OBS_SPONSOR_FIRST_REQUEST) {
+        if (id == obs->binding_request) observer_prompt(obs, data);
+        if (id == obs->chapter_request) observer_chapter_reply(obs, data);
+        if (id == obs->seek_request && obs->seek_pending) {
+            obs->seek_pending = false;
+            if (!obs->invalid_sample && yyjson_equals_str(yyjson_obj_get(root, "error"), "success")) {
+                obs->seek_succeeded = true;
+                observer_command(obs, 0, (const char *[]){"show-text", "Sponsor skipped", "1500", NULL});
+            }
+        }
+        return 0;
+    }
     switch (id) {
         case OBS_OWNER:
             obs->owned = reuse_reply_script_opt_matches(line, obs->target.marker);
@@ -2857,9 +3113,27 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
         case OBS_EOF:
             obs->sample.eof = yyjson_get_bool(data);
             break;
+        case OBS_CLIENT:
+            if (value && strlen(value) < sizeof(obs->client) &&
+                strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(value)) {
+                snprintf(obs->client, sizeof(obs->client), "%s", value);
+                snprintf(obs->section, sizeof(obs->section), "tuitube_sponsor_%s", value);
+            }
+            break;
+        case OBS_DURATION: obs->sample.duration = yyjson_get_num(data); break;
+        case OBS_PAUSE: obs->sample.paused = !yyjson_is_bool(data) || yyjson_get_bool(data); break;
+        case OBS_SEEKING: obs->sample.seeking = !yyjson_is_bool(data) || yyjson_get_bool(data); break;
+        case OBS_SEEKABLE: obs->sample.seekable = yyjson_get_bool(data); break;
         case OBS_LOADED:
             obs->sample.loaded = yyjson_is_num(data);
             obs->sampling = false;
+            obs->sample.position = obs->sample.loaded ? yyjson_get_num(data) : NAN;
+            if (obs->invalid_sample) return 0;
+            obs->cached_entry = obs->sample.entry;
+            obs->sample.skip_requested = obs->skip_requested && obs->sample.entry == obs->section_entry;
+            obs->skip_requested = false;
+            obs->sample.sponsor_seek_succeeded = obs->seek_succeeded;
+            obs->seek_succeeded = false;
             return 1;
         case OBS_KEEP_SET:
         case OBS_LOAD:
@@ -2879,6 +3153,8 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
         if (!obs->connected) return now < obs->deadline ? 0 : -1;
         observer_queue(obs, "{\"command\":[\"get_property\",\"options/script-opts\"],\"request_id\":1}");
     }
+    if (obs->seek_pending && now >= obs->seek_deadline) obs->seek_pending = false;
+    if (obs->prompt_pending && now >= obs->prompt_deadline) observer_prompt(obs, NULL);
     if ((!obs->owned || obs->sampling) && now >= obs->deadline) return -1;
     if (obs->owned && !obs->sampling) {
         static const char *const properties[] = {
@@ -2886,7 +3162,18 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
             "options/loop-file", "options/loop-playlist", "time-pos",
         };
         memset(&obs->sample, 0, sizeof(obs->sample));
+        obs->invalid_sample = false;
+        if (obs->sponsor) {
+            observer_command(obs, OBS_DURATION, (const char *[]){"get_property", "duration", NULL});
+            observer_command(obs, OBS_PAUSE, (const char *[]){"get_property", "pause", NULL});
+            observer_command(obs, OBS_SEEKING, (const char *[]){"get_property", "seeking", NULL});
+            observer_command(obs, OBS_SEEKABLE, (const char *[]){"get_property", "seekable", NULL});
+        }
         for (size_t i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
+            if (obs->sponsor && obs->cached_entry && i + OBS_PATH == OBS_ENTRY) {
+                obs->sample.entry = obs->cached_entry;
+                continue;
+            }
             char command[128];
             snprintf(command, sizeof(command),
                      "{\"command\":[\"%s\",\"%s\"],\"request_id\":%zu}",
@@ -2901,14 +3188,21 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
     for (int i = 0; i < 64; i++) {
         char *nl = memchr(obs->ipc.buf, '\n', obs->ipc.len);
         if (!nl) {
+            if (obs->ipc.len == sizeof(obs->ipc.buf) && obs->sponsor) {
+                obs->ipc.len = 0;
+                obs->discard_line = true;
+                observer_prompt(obs, NULL);
+            }
             int received = observer_read(obs);
             if (received <= 0) return received;
             continue;
         }
         *nl = '\0';
         size_t len = (size_t)(nl - obs->ipc.buf);
-        yyjson_doc *doc = yyjson_read(obs->ipc.buf, len, 0);
-        int result = doc ? observer_reply(obs, yyjson_doc_get_root(doc), obs->ipc.buf) : -1;
+        yyjson_doc *doc = obs->discard_line ? NULL : yyjson_read(obs->ipc.buf, len, 0);
+        int result = obs->discard_line ? 0 :
+            (doc ? observer_reply(obs, yyjson_doc_get_root(doc), obs->ipc.buf) : -1);
+        obs->discard_line = false;
         yyjson_doc_free(doc);
         obs->ipc.len -= len + 1;
         memmove(obs->ipc.buf, nl + 1, obs->ipc.len);

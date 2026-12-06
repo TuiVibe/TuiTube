@@ -34,6 +34,12 @@ typedef struct {
     bool (*sample)(void *ctx, PlayerPlayback *out);
     bool (*keep_open)(void *ctx, const char *value, bool resume);
     AppPlayVideoFn advance;
+    bool (*sponsor_prompt)(void *ctx, const char *key);
+    void (*sponsor_clear)(void *ctx);
+    void (*sponsor_markers)(void *ctx, const SponsorSegments *segments, double duration,
+                            long long entry);
+    bool (*sponsor_seek)(void *ctx, double end);
+
 } AppHostPlayback;
 
 typedef struct {
@@ -76,7 +82,9 @@ void app_destroy(AppState *app);
 int app_notify_fd(const AppState *app);
 void *app_notify_handle(const AppState *app);
 void app_process_async_results(AppState *app);
+enum { TT_PLAYBACK_POLL_MS = 250 };
 bool app_poll_playback(AppState *app);
+void app_skip_sponsor(AppState *app);
 void app_poll_downloads(AppState *app);
 void app_release_hidden_resources(AppState *app);
 

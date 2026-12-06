@@ -3,6 +3,7 @@
 
 #include "config.h"
 #include "model.h"
+#include "sponsorblock.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -79,8 +80,28 @@ typedef struct {
     bool eof;
     bool single;
     bool loaded;
+    double position, duration;
+    bool paused, seeking, seekable;
+    bool skip_requested;
+    bool sponsor_seek_succeeded;
 } PlayerPlayback;
 
+#define TT_SPONSOR_SKIP "tuitube-skip-sponsor"
+typedef struct {
+    const char *key, *command;
+    long long priority;
+    bool weak;
+} PlayerBinding;
+
+const char *player_sponsor_binding(const PlayerBinding *rows, size_t count,
+                                  const char *client, const char *configured);
+void player_sponsor_seek_arg(double end, char out[64]);
+void player_observer_sponsor_enable(PlayerObserver *observer);
+bool player_observer_sponsor_prompt(PlayerObserver *observer, const char *key);
+void player_observer_sponsor_clear(PlayerObserver *observer);
+void player_observer_sponsor_markers(PlayerObserver *observer, const SponsorSegments *segments,
+                                     double duration);
+bool player_observer_sponsor_seek(PlayerObserver *observer, double end);
 uint64_t player_clock_ms(void);
 PlayerObserver *player_observer_create(const PlayerTarget *target);
 void player_observer_destroy(PlayerObserver *observer);

@@ -12,7 +12,8 @@
   "player_path": "mpv",
   // Reuse the TuiTube-owned standalone mpv window for the next video (false = one process per play)
   "reuse_player": true,
-  "autoplay": false,
+  // manual prompts before skipping, auto skips on encounter, off disables SponsorBlock lookups
+  "sponsorblock": "auto",
   // Optional custom yt-dlp path or directory ("" auto-detects config dir, app dir, and PATH)
   "ytdlp_path": "",
   // Standalone defaults to "1080p60" when empty; mpv plugin passes through mpv.conf unless set
@@ -36,6 +37,7 @@
   "original_titles": true,
   "download_dir": "",
   "key_bindings": [
+    // {"action": "skip_sponsor", "mod": "Ctrl", "key": "j"},
     {"action": "set_light_theme", "mod": "", "key": "F2"},
     {"action": "set_dark_theme", "mod": "", "key": "F3"},
     {"action": "set_yuuka_theme", "mod": "", "key": "F4"},

@@ -624,10 +624,149 @@ static bool host_playback_sample(void *ctx, PlayerPlayback *out) {
     mpv_get_property(wl->mpv, "eof-reached", MPV_FORMAT_FLAG, &eof);
     out->eof = eof != 0;
     out->loaded = mpv_get_property(wl->mpv, "time-pos", MPV_FORMAT_DOUBLE, &time_pos) >= 0;
+    out->position = out->loaded ? time_pos : NAN;
+    if (wl->app->cfg.sponsorblock != SPONSORBLOCK_OFF) {
+        int flag = 0;
+        mpv_get_property(wl->mpv, "duration", MPV_FORMAT_DOUBLE, &out->duration);
+        out->paused = mpv_get_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &flag) < 0 || flag;
+        out->seeking = mpv_get_property(wl->mpv, "seeking", MPV_FORMAT_FLAG, &flag) < 0 || flag;
+        out->seekable = mpv_get_property(wl->mpv, "seekable", MPV_FORMAT_FLAG, &flag) >= 0 && flag;
+    }
+    int64_t confirmed_position = -1, confirmed_entry = 0;
+    if (out->entry && (mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &confirmed_position) < 0 ||
+                       confirmed_position != position ||
+                       mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &confirmed_entry) < 0 ||
+                       confirmed_entry != out->entry))
+        return false;
     out->single = count == 1 &&
                   host_string(wl, "options/loop-file", loop_file, sizeof(loop_file)) &&
                   host_string(wl, "options/loop-playlist", loop_playlist, sizeof(loop_playlist)) &&
                   strcmp(loop_file, "no") == 0 && strcmp(loop_playlist, "no") == 0;
+    return true;
+}
+
+static bool host_sponsor_prompt(void *ctx, const char *configured) {
+    WaylandApp *wl = ctx;
+    if (wl->visible) return false;
+    char binding[160];
+    snprintf(binding, sizeof(binding), "%s script-message-to %s " TT_SPONSOR_SKIP,
+             configured, wl->client_name);
+    mpv_command(wl->mpv, (const char *[]){"define-section", "tuitube_sponsor_host", binding, "default", NULL});
+    mpv_command(wl->mpv, (const char *[]){"enable-section", "tuitube_sponsor_host", NULL});
+    char label[128] = "Sponsor segment";
+    mpv_node node = {0};
+    if (mpv_get_property(wl->mpv, "input-bindings", MPV_FORMAT_NODE, &node) >= 0) {
+        if (node.format == MPV_FORMAT_NODE_ARRAY && node.u.list && node.u.list->num > 0) {
+            size_t count = (size_t)node.u.list->num;
+            PlayerBinding *rows = calloc(count, sizeof(*rows));
+            if (rows) {
+                for (size_t i = 0; i < count; i++) {
+                    const mpv_node *item = &node.u.list->values[i];
+                    rows[i].priority = -1;
+                    if (item->format != MPV_FORMAT_NODE_MAP || !item->u.list) continue;
+                    const mpv_node_list *map = item->u.list;
+                    for (int j = 0; j < map->num; j++) {
+                        const char *name = map->keys[j];
+                        const mpv_node *value = &map->values[j];
+                        if (strcmp(name, "key") == 0 && value->format == MPV_FORMAT_STRING)
+                            rows[i].key = value->u.string;
+                        else if (strcmp(name, "cmd") == 0 && value->format == MPV_FORMAT_STRING)
+                            rows[i].command = value->u.string;
+                        else if (strcmp(name, "is_weak") == 0 && value->format == MPV_FORMAT_FLAG)
+                            rows[i].weak = value->u.flag != 0;
+                        else if (strcmp(name, "priority") == 0 && value->format == MPV_FORMAT_INT64)
+                            rows[i].priority = value->u.int64;
+                    }
+                }
+                const char *key = player_sponsor_binding(rows, count, wl->client_name, configured);
+                if (key && strlen(key) < 64) snprintf(label, sizeof(label), "Sponsor · %s to skip", key);
+                free(rows);
+            }
+        }
+        mpv_free_node_contents(&node);
+    }
+    mpv_command(wl->mpv, (const char *[]){"show-text", label, "3000", NULL});
+    return true;
+}
+
+static void host_sponsor_markers(void *ctx, const SponsorSegments *segments, double duration,
+                                 long long entry) {
+    WaylandApp *wl = ctx;
+    mpv_node source = {0};
+    if (mpv_get_property(wl->mpv, "chapter-list", MPV_FORMAT_NODE, &source) < 0) return;
+    if (source.format != MPV_FORMAT_NODE_ARRAY || !source.u.list ||
+        source.u.list->num < 0 || source.u.list->num > 2048) {
+        mpv_free_node_contents(&source);
+        return;
+    }
+
+    size_t count = (size_t)source.u.list->num;
+    SponsorChapter *chapters = count ? calloc(count, sizeof(*chapters)) : NULL;
+    if (count && !chapters) {
+        mpv_free_node_contents(&source);
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        chapters[i].time = NAN;
+        const mpv_node *value = &source.u.list->values[i];
+        if (value->format != MPV_FORMAT_NODE_MAP || !value->u.list) continue;
+        const mpv_node_list *map = value->u.list;
+        for (int j = 0; j < map->num; j++) {
+            const mpv_node *field = &map->values[j];
+            if (strcmp(map->keys[j], "time") == 0 && field->format == MPV_FORMAT_DOUBLE)
+                chapters[i].time = field->u.double_;
+            else if (strcmp(map->keys[j], "title") == 0 && field->format == MPV_FORMAT_STRING)
+                chapters[i].title = field->u.string;
+        }
+    }
+
+    size_t merged_count;
+    SponsorChapter *merged = sponsorblock_merge_chapters(segments, duration, chapters, count, &merged_count);
+    free(chapters);
+    if (merged) {
+        struct ChapterNode {
+            mpv_node_list map;
+            mpv_node fields[2];
+        };
+        struct ChapterNode *rows = calloc(merged_count, sizeof(*rows));
+        mpv_node *values = calloc(merged_count, sizeof(*values));
+        if (rows && values) {
+            char *keys[] = {"time", "title"};
+            for (size_t i = 0; i < merged_count; i++) {
+                rows[i].fields[0] = (mpv_node){.format = MPV_FORMAT_DOUBLE, .u.double_ = merged[i].time};
+                rows[i].fields[1] = (mpv_node){.format = MPV_FORMAT_STRING, .u.string = (char *)merged[i].title};
+                rows[i].map = (mpv_node_list){
+                    .num = merged[i].title ? 2 : 1, .values = rows[i].fields, .keys = keys
+                };
+                values[i] = (mpv_node){.format = MPV_FORMAT_NODE_MAP, .u.list = &rows[i].map};
+            }
+            PlayerPlayback current = {0};
+            if (host_playback_sample(wl, &current) && current.entry == entry) {
+                mpv_node_list array = {.num = (int)merged_count, .values = values};
+                mpv_node result = {.format = MPV_FORMAT_NODE_ARRAY, .u.list = &array};
+                mpv_set_property(wl->mpv, "chapter-list", MPV_FORMAT_NODE, &result);
+            }
+        }
+        free(rows);
+        free(values);
+        free(merged);
+    }
+    mpv_free_node_contents(&source);
+}
+
+static void host_sponsor_clear(void *ctx) {
+    WaylandApp *wl = ctx;
+    mpv_command(wl->mpv, (const char *[]){"disable-section", "tuitube_sponsor_host", NULL});
+    mpv_command(wl->mpv, (const char *[]){"define-section", "tuitube_sponsor_host", "", NULL});
+}
+
+static bool host_sponsor_seek(void *ctx, double end) {
+    WaylandApp *wl = ctx;
+    char value[64];
+    player_sponsor_seek_arg(end, value);
+    if (mpv_command(wl->mpv, (const char *[]){"seek", value, "absolute+exact", NULL}) < 0)
+        return false;
+    mpv_command(wl->mpv, (const char *[]){"show-text", "Sponsor skipped", "1500", NULL});
     return true;
 }
 
@@ -923,6 +1062,10 @@ static void handle_client_message(WaylandApp *wl, const mpv_event_client_message
     if (!wl || !msg || msg->num_args < 1 || !msg->args || !msg->args[0]) return;
     const char *cmd = msg->args[0];
 
+    if (strcmp(cmd, TT_SPONSOR_SKIP) == 0 && msg->num_args == 1) {
+        if (!wl->visible) app_skip_sponsor(wl->app);
+        return;
+    }
     if (strcmp(cmd, "tuitube-toggle") == 0) {
         mpv_overlay_set_visible(wl, !wl->visible);
         return;
@@ -1114,6 +1257,10 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         .sample = host_playback_sample,
         .keep_open = host_keep_open,
         .advance = mpv_host_advance,
+        .sponsor_prompt = host_sponsor_prompt,
+        .sponsor_clear = host_sponsor_clear,
+        .sponsor_markers = host_sponsor_markers,
+        .sponsor_seek = host_sponsor_seek,
     };
 
     mpv_observe_property(mpv, OBS_OSD_W, "osd-width", MPV_FORMAT_INT64);
@@ -1144,7 +1291,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         if (notify_h) {
             handles[hcount++] = notify_h;
         }
-        DWORD timeout_ms = tracking ? 50u :
+        DWORD timeout_ms = tracking ? TT_PLAYBACK_POLL_MS :
             ((player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250u : INFINITE);
         DWORD wr = WaitForMultipleObjects(hcount, handles, FALSE, timeout_ms);
         if (wr == WAIT_FAILED) {
@@ -1174,7 +1321,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
             nfds++;
         }
 
-        int timeout_ms = tracking ? 50 :
+        int timeout_ms = tracking ? TT_PLAYBACK_POLL_MS :
             ((player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250 : -1);
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0) {

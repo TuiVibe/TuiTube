@@ -83,6 +83,12 @@ typedef struct {
     xkb_keysym_t keysym;
 } KeyBinding;
 
+typedef enum {
+    SPONSORBLOCK_OFF,
+    SPONSORBLOCK_MANUAL,
+    SPONSORBLOCK_AUTO
+} SponsorBlockMode;
+
 typedef struct {
     char *language;
     char *region;
@@ -96,6 +102,8 @@ typedef struct {
     char *player_path;
     bool reuse_player;
     bool autoplay;
+    SponsorBlockMode sponsorblock;
+    char sponsorblock_key[48];
     char *ytdlp_path;
     bool has_ytdlp_path;
     char *video_format;
@@ -154,6 +162,7 @@ bool config_apply_theme(TuiTubeConfig *cfg, const char *theme_name);
 double config_effective_ui_scale(const TuiTubeConfig *cfg);
 char *config_resolve_asset_path(const TuiTubeConfig *cfg, const char *rel_or_abs);
 char *config_resolve_download_dir(const TuiTubeConfig *cfg);
+bool config_save_autoplay(const TuiTubeConfig *cfg);
 void config_free(TuiTubeConfig *cfg);
 
 #endif

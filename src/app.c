@@ -1,7 +1,9 @@
 #include "app.h"
 #include "player.h"
+#include "sponsorblock.h"
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -744,6 +746,16 @@ struct AppPlayback {
     bool automatic;
     bool eof;
     bool dormant;
+    bool sponsor_done;
+    bool sponsor_normalized;
+    bool sponsor_markers_added;
+    bool sponsor_prompt;
+    bool sponsor_attempted;
+    bool sponsor_key_pending;
+    uint64_t sponsor_generation;
+    SponsorSegments *sponsor_segments;
+    SponsorSegment *sponsor_interval;
+    SponsorSegment *sponsor_seek_interval;
 };
 
 struct AppChild {
@@ -767,6 +779,122 @@ static bool playback_keep_open(AppState *app, AppPlayback *play, const char *val
     return app->host.keep_open(app->play_ctx, value, resume);
 }
 
+static bool sponsor_tracking(const AppState *app, const AppPlayback *play) {
+    return app->cfg.sponsorblock != SPONSORBLOCK_OFF && !play->sponsor_done;
+}
+
+static void sponsor_clear_prompt(AppState *app, AppPlayback *play) {
+    if (play->sponsor_prompt) {
+        if (play->observer) player_observer_sponsor_clear(play->observer);
+        else if (app->host.sponsor_clear) app->host.sponsor_clear(app->play_ctx);
+    }
+    play->sponsor_prompt = play->sponsor_key_pending = false;
+}
+
+static void sponsor_reset(AppState *app, AppPlayback *play) {
+    sponsor_clear_prompt(app, play);
+    if (play->observer) player_observer_sponsor_markers(play->observer, NULL, 0);
+    free(play->sponsor_segments);
+    play->sponsor_segments = NULL;
+    play->sponsor_interval = play->sponsor_seek_interval = NULL;
+    play->sponsor_generation = 0;
+    play->sponsor_done = play->sponsor_normalized = play->sponsor_attempted = false;
+    play->sponsor_markers_added = false;
+}
+
+static void release_idle_observer(AppState *app, AppPlayback *play) {
+    if (play->dormant && !sponsor_tracking(app, play)) {
+        player_observer_destroy(play->observer);
+        play->observer = NULL;
+    }
+}
+
+static void *run_sponsorblock(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
+    (void)gen;
+    (void)pool;
+    return sponsorblock_fetch(curl, arg);
+}
+
+static void handle_sponsorblock_result(AppState *app, HttpResult *result) {
+    for (AppPlayback *play = app->playback; play; play = play->next) {
+        if (play->sponsor_generation != result->request_gen) continue;
+        play->sponsor_segments = result->data;
+        result->data = NULL;
+        play->sponsor_done = !play->sponsor_segments || !play->sponsor_segments->count;
+        return;
+    }
+}
+
+void app_skip_sponsor(AppState *app) {
+    if (!app || app->cfg.sponsorblock != SPONSORBLOCK_MANUAL) return;
+    for (AppPlayback *play = app->playback; play; play = play->next) {
+        if (!play->target.endpoint[0] && play->entry && play->sponsor_prompt) {
+            play->sponsor_key_pending = true;
+            return;
+        }
+    }
+}
+
+static void sponsor_tick(AppState *app, AppPlayback *play, const PlayerPlayback *state) {
+    if (!sponsor_tracking(app, play)) return;
+    if (!play->sponsor_generation) {
+        char *id = tt_strdup(play->current.id);
+        play->sponsor_generation = ++app->play_gen;
+        play->sponsor_done = !id || !http_pool_submit(app->pool, JOB_SPONSORBLOCK,
+            play->sponsor_generation, id, run_sponsorblock, free, free);
+        return;
+    }
+    if (!play->sponsor_segments) return;
+    if (!play->sponsor_normalized) {
+        sponsorblock_normalize(play->sponsor_segments, state->duration);
+        play->sponsor_normalized = true;
+        if (!play->sponsor_segments->count) {
+            play->sponsor_done = true;
+            return;
+        }
+    }
+
+    if (!play->sponsor_markers_added && isfinite(state->duration) && state->duration > 0) {
+        play->sponsor_markers_added = true;
+        if (play->observer)
+            player_observer_sponsor_markers(play->observer, play->sponsor_segments, state->duration);
+        else if (app->host.sponsor_markers)
+            app->host.sponsor_markers(app->play_ctx, play->sponsor_segments, state->duration, state->entry);
+    }
+
+    if (state->sponsor_seek_succeeded && play->sponsor_seek_interval) {
+        play->sponsor_seek_interval->skipped = true;
+        play->sponsor_seek_interval = NULL;
+    }
+    bool key = state->skip_requested || play->sponsor_key_pending;
+    play->sponsor_key_pending = false;
+    if (state->seeking) return;
+    SponsorSegment *segment = state->loaded && !state->eof ?
+        sponsorblock_at(play->sponsor_segments, state->position) : NULL;
+    if (segment != play->sponsor_interval) {
+        sponsor_clear_prompt(app, play);
+        play->sponsor_interval = segment;
+        play->sponsor_attempted = false;
+        key = false;
+    }
+    if (!segment || !state->seekable) return;
+
+    bool manual = app->cfg.sponsorblock == SPONSORBLOCK_MANUAL;
+    if (manual && !play->sponsor_prompt) {
+        play->sponsor_prompt = play->observer ?
+            player_observer_sponsor_prompt(play->observer, app->cfg.sponsorblock_key) :
+            app->host.sponsor_prompt && app->host.sponsor_prompt(app->play_ctx, app->cfg.sponsorblock_key);
+    }
+    if (play->sponsor_attempted || (manual ? !key : state->paused || segment->skipped)) return;
+    play->sponsor_attempted = true;
+    bool accepted = play->observer ? player_observer_sponsor_seek(play->observer, segment->end) :
+        app->host.sponsor_seek && app->host.sponsor_seek(app->play_ctx, segment->end);
+    if (accepted && !manual) {
+        if (play->observer) play->sponsor_seek_interval = segment;
+        else segment->skipped = true;
+    }
+}
+
 static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
     if (restore && play->keep_open[0]) {
         PlayerPlayback snapshot = {0};
@@ -776,19 +904,20 @@ static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
         }
         if (restore) playback_keep_open(app, play, play->keep_open, play->eof);
     }
-    player_observer_destroy(play->observer);
-    play->observer = NULL;
     play->keep_open[0] = 0;
     play->generation = 0;
     play->pending = false;
     play->visited_count = 0;
     play->dormant = true;
+    release_idle_observer(app, play);
     media_item_free_fields(&play->successor);
 }
 
 static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
     AppPlayback *play = *link;
     *link = play->next;
+    sponsor_reset(app, play);
+    play->sponsor_done = true;
     playback_suspend(app, play, restore);
     media_item_free_fields(&play->current);
     free(play);
@@ -848,7 +977,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     uint64_t now = player_clock_ms();
     *restore = play->entry != 0 && ready >= 0;
     if (ready < 0) return false;
-    if (ready == 0) return now < play->deadline || play->generation != 0;
+    if (ready == 0) return play->entry != 0 || now < play->deadline;
 
     char expected[128];
     if (!player_build_playback_url(&play->current, expected, sizeof(expected))) return false;
@@ -867,6 +996,11 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     }
     play->eof = state.eof;
     *restore = true;
+    sponsor_tick(app, play, &state);
+    if (play->dormant) {
+        release_idle_observer(app, play);
+        return true;
+    }
     if (!app->cfg.autoplay || !state.single || !state.keep_open[0] ||
         (play->pending && now >= play->deadline) ||
         (play->generation && !play->pending && !play->successor.id[0])) {
@@ -897,6 +1031,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     bool loaded = play->observer ? player_observer_load(play->observer, &app->cfg, &play->successor) :
                   app->host.advance(app->play_ctx, &app->cfg, &play->successor, NULL, 0);
     if (!loaded) return false;
+    sponsor_reset(app, play);
     media_item_free_fields(&play->current);
     play->current = play->successor;
     memset(&play->successor, 0, sizeof(play->successor));
@@ -916,8 +1051,9 @@ bool app_poll_playback(AppState *app) {
     for (AppPlayback **link = &app->playback; *link;) {
         AppPlayback *play = *link;
         bool restore = false;
-        if (play->dormant || playback_tick(app, play, &restore)) {
-            tracking |= !play->dormant;
+        if ((play->dormant && !sponsor_tracking(app, play)) || playback_tick(app, play, &restore)) {
+            release_idle_observer(app, play);
+            tracking |= !play->dormant || sponsor_tracking(app, play);
             link = &play->next;
         } else {
             if (app->cfg.autoplay && !play->entry && !play->automatic)
@@ -951,6 +1087,7 @@ static void track_playback(AppState *app, const MediaItem *item, const PlayerTar
         if (app->cfg.autoplay) ui_set_status(app->ui, "Autoplay is unavailable");
         return;
     }
+    if (target && sponsor_tracking(app, play)) player_observer_sponsor_enable(play->observer);
     play->deadline = player_clock_ms() + 15000;
     play->previous_entry = previous_entry;
     play->next = app->playback;
@@ -974,7 +1111,7 @@ static void cb_toggle_autoplay(void *ctx) {
         if (!app->cfg.autoplay) {
             if (play->entry && !play->dormant) playback_suspend(app, play, true);
         } else if (play->dormant) {
-            if (play->target.endpoint[0]) {
+            if (play->target.endpoint[0] && !play->observer) {
                 play->observer = player_observer_create(&play->target);
                 if (!play->observer) {
                     playback_remove(app, link, false);
@@ -986,7 +1123,9 @@ static void cb_toggle_autoplay(void *ctx) {
         }
         link = &play->next;
     }
-    ui_set_status(app->ui, "Autoplay %s", app->cfg.autoplay ? "on" : "off");
+    bool saved = config_save_autoplay(&app->cfg);
+    ui_set_status(app->ui, "Autoplay %s%s", app->cfg.autoplay ? "on" : "off",
+                  saved ? "" : " for this session (could not save setting)");
 }
 
 static void play_video(AppState *app, const MediaItem *it, bool separate) {
@@ -1625,6 +1764,9 @@ void app_process_async_results(AppState *app) {
             case JOB_DETAIL:
             case JOB_NEXT:
                 handle_next_job_result(app, &res);
+                break;
+            case JOB_SPONSORBLOCK:
+                handle_sponsorblock_result(app, &res);
                 break;
             case JOB_AUTOPLAY:
                 handle_autoplay_result(app, &res);
