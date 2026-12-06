@@ -2754,20 +2754,15 @@ already_installed() {
     [ "$OLD_VERSION" = "$RESOLVED_VERSION" ] || return 1
     [ "$FORCE" -eq 0 ] || return 1
     [ -x "$INSTALL_DIR/tuitube" ] || return 1
-    _ai_version=
-    if ( cd "$INSTALL_DIR" && ./tuitube --version ) \
+    if ! ( cd "$INSTALL_DIR" && ./tuitube --version ) \
         >"$TEMP_DIR/installed-version.out" 2>/dev/null; then
-        _ai_version=$(head -n 1 "$TEMP_DIR/installed-version.out" | tr -d '\r')
+        log_check "Could not verify installed TuiTube version, reinstalling $RESOLVED_VERSION"
+        return 1
     fi
+    _ai_version=$(head -n 1 "$TEMP_DIR/installed-version.out" | tr -d '\r')
     if [ "$_ai_version" != "TuiTube $RESOLVED_VERSION" ]; then
-        if [ -z "$_ai_version" ] &&
-            ( cd "$INSTALL_DIR" && ./tuitube --help 2>/dev/null ) |
-            grep -Fq -- '--update'; then
-            log_check "Installed TuiTube predates --version; accepting compatible legacy binary"
-        else
-            log_check "Installed tuitube reports '$_ai_version'; reinstalling $RESOLVED_VERSION"
-            return 1
-        fi
+        log_check "Installed tuitube reports '$_ai_version', reinstalling $RESOLVED_VERSION"
+        return 1
     fi
     log_check "TuiTube $RESOLVED_VERSION is already installed at $INSTALL_DIR"
     run_installed_smoke

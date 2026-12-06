@@ -702,6 +702,21 @@ printf "TuiTube v0.0.1-old\n"'
     check_eq "stale repair installs expected binary" "TuiTube v0.1.0-test" "$("$CASE/root/data/tuitube/tuitube" --version)"
 }
 
+test_update_repairs_unverifiable_binary() {
+    setup_case update-unverifiable-binary
+    check_ok "seed install for unverifiable binary" run_installer
+    write_executable "$CASE/root/data/tuitube/tuitube" '#!/bin/sh
+case "${1:-}" in
+    --version) exit 2 ;;
+    --help) printf "%s\n" "TuiTube fixture" "  --update" "  --uninstall" ;;
+esac'
+    check_ok "update of unverifiable binary exits zero" run_installer --update
+    check_eq "update repairs unverifiable binary through shim" "TuiTube v0.1.0-test" "$("$CASE/root/bin/tuitube" --version)"
+    check_ok "second update of current release exits zero" run_installer --update
+    check "current release takes the same-version shortcut" grep -Fq \
+        'Already installed; app files were not changed' "$CASE/out"
+}
+
 test_staged_version_mismatch_rejected() {
     setup_case staged-version-mismatch
     make_release_custom v0.1.0-test "$CASE/release" 'TuiTube fixture
@@ -720,6 +735,11 @@ test_legacy_binary_accepted() {
     check_ok "legacy binary install exits zero" run_installer --version v0.1.0-test
     grep -q 'predates --version' "$CASE/out" || { not_ok "legacy binary reports compatibility"; return 1; }
     ok "legacy binary reports compatibility"
+    check_ok "pinned legacy reinstall exits zero" run_installer --version v0.1.0-test
+    check "legacy reinstall verifies archive checksum" grep -Fq \
+        'TuiTube archive checksum OK' "$CASE/out"
+    check "legacy reinstall passes installed smoke check" grep -Fq \
+        'Installed TuiTube predates --version; CLI update/uninstall support confirmed' "$CASE/out"
 }
 
 test_incompatible_binary_rejected() {
@@ -1189,6 +1209,7 @@ test_uninstall_dry_run_no_write
 test_post_swap_smoke_rollback
 test_same_version_preserves_ownership
 test_same_version_repairs_stale_binary
+test_update_repairs_unverifiable_binary
 test_staged_version_mismatch_rejected
 test_legacy_binary_accepted
 test_incompatible_binary_rejected

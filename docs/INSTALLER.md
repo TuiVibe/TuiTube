@@ -243,19 +243,18 @@ only) or remove the plugin file manually.
 Re-run the same install command to update, or run `tuitube --update`, which downloads and
 re-invokes the platform installer. `tuitube --uninstall` does the same for removal. Both
 need network access on first use. The installer resolves the newest release by default;
-the installer's `--version <tag>` flag pins one. A same-version re-run repairs the shim and preserves manifest
-ownership without creating a second backup.
+the installer's `--version <tag>` flag pins one.
 
-`tuitube --version` prints the installed release. During install and update, the installer
-checks the binary it actually installed: newer builds must report the requested tag, while
-pre-`--version` builds are accepted only when their help advertises `--update` and
-`--uninstall`. A same-version run that finds a stale or mismatched binary reinstalls the
-archive instead of reporting success.
+On Linux, a same-version run can skip the archive when the installed executable
+successfully reports the requested tag with `tuitube --version`. That path still repairs
+the shim and preserves manifest ownership. If the local version check fails or reports
+a different tag, the installer fetches and verifies the archive again, including for
+a pinned release.
 
-The legacy marker path exists because the published `v0.1.2` archive predates
-`tuitube --version`. It remains compatible for this hotfix; a binary with neither a valid
-version nor the update/uninstall help markers fails with exit code 8 instead of being
-accepted.
+The published `v0.1.2` archive predates `tuitube --version`. Once the archive checksum
+is verified, the installer can accept a legacy executable when its help advertises
+both `--update` and `--uninstall`. An executable that fails both the version and legacy
+smoke checks exits the installer with code 8.
 
 If a machine still runs an older binary after an interrupted upgrade, recover it with the
 command below — `bash -s --` forwards flags through the pipe. `--force` replaces the
