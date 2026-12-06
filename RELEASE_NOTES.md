@@ -10,6 +10,14 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.1.6
+
+- **SponsorBlock for mpv.** TuiTube marks sponsor segments on the timeline and skips each one on first encounter by default. Rewind to watch a skipped segment, set `"sponsorblock": "manual"` to skip with **F9**, or set it to `"off"` to disable lookups.
+- **Remembered Autoplay.** TuiTube saves your Autoplay setting across restarts. Toggling it also updates videos already playing in the current instance.
+- **Codec-neutral quality selection.** Plain settings like `1080p60` let yt-dlp rank eligible streams. Use `1080p60_avc` to keep the previous H.264 preference.
+- **Members-only videos hidden by default.** Set `"hide_members_only": false` to show marked videos. The [configuration guide](https://github.com/TuiVibe/TuiTube/blob/v0.1.6/docs/CONFIGURATION.md#youtube-cookie-setup) explains how to use an existing YouTube session with yt-dlp or mpv.
+- **Managed mpv plugin updates.** The installer offers to refresh an already managed plugin during an update.
+
 ### What's New in v0.1.5
 
 - **Independent mpv windows and YouTube Autoplay.** Open a video in a new mpv window from TuiTube or the F12 overlay. With Autoplay enabled, each window independently follows YouTube's Up next.
