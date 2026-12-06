@@ -917,6 +917,46 @@ test_plugin_install_and_uninstall() {
     check "managed plugin removed" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
 }
 
+test_update_refreshes_managed_plugin() {
+    setup_case update-managed-plugin
+    plugin_target=$CASE/root/config/mpv/scripts/tuitube.so
+    write_executable "$CASE/fakebin/yt-dlp" '#!/bin/sh
+exit 0'
+    check_ok "seed install with managed plugin for update" run_installer --install-plugin --version v0.1.0-test
+    make_release v0.2.0-test "$CASE/release"
+    write_prompt_input '2
+'
+    check_ok "declining plugin refresh still updates the app" run_installer_prompt --update --version v0.2.0-test
+    check "update asks about refreshing the managed plugin" grep -Fq 'Update the TuiTube-managed mpv plugin?' "$CASE/out"
+    check "declined plugin refresh shows Skip in summary" grep -Fq 'mpv plugin      Skip' "$CASE/out"
+    check_eq "update applied the new app version" 'TuiTube v0.2.0-test' "$("$CASE/root/bin/tuitube" --version)"
+    check_eq "declining plugin refresh preserves the mpv scripts copy" plugin-v0.1.0-test "$(cat "$plugin_target")"
+
+    write_prompt_input '
+'
+    check_ok "accepting the default refreshes the stale plugin" run_installer_prompt --update --version v0.2.0-test
+    check "plugin refresh recommends option 1" grep -Fxq '  1) Yes (recommended)' "$CASE/out"
+    check_eq "same-version update repairs the mpv scripts copy" plugin-v0.2.0-test "$(cat "$plugin_target")"
+    check "same-version plugin repair skips the app swap" grep -Fq 'Already installed; app files were not changed' "$CASE/out"
+
+    make_release v0.3.0-test "$CASE/release"
+    check_ok "unattended update with managed plugin exits zero" run_installer --update --yes --version v0.3.0-test
+    check_eq "unattended update refreshes the mpv scripts copy" plugin-v0.3.0-test "$(cat "$plugin_target")"
+    check_ok "uninstall after plugin update exits zero" run_installer --uninstall
+    check "updated plugin remains managed" test ! -e "$plugin_target"
+}
+
+test_update_preserves_unmanaged_plugin() {
+    setup_case update-unmanaged-plugin
+    plugin_target=$CASE/root/config/mpv/scripts/tuitube.so
+    check_ok "seed install without a managed plugin" run_installer --version v0.1.0-test
+    mkdir -p "$(dirname "$plugin_target")"
+    printf 'manual plugin\n' > "$plugin_target"
+    make_release v0.2.0-test "$CASE/release"
+    check_ok "update with a manually installed plugin exits zero" run_installer --update --version v0.2.0-test
+    check_eq "update preserves the manually installed plugin" 'manual plugin' "$(cat "$plugin_target")"
+}
+
 test_manifest_special_paths() {
     setup_case special-paths
     special="$CASE/root/data/with space \"quote\" ü"
@@ -1224,6 +1264,8 @@ test_uninstall_preserves_unrelated_shim
 test_uninstall_preserves_user_data
 test_uninstall_unmanaged_files_preserved
 test_plugin_install_and_uninstall
+test_update_refreshes_managed_plugin
+test_update_preserves_unmanaged_plugin
 test_manifest_special_paths
 test_launcher_special_character_path
 test_launcher_unwritable_dir_nonfatal

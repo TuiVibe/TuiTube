@@ -2640,12 +2640,12 @@ function Invoke-DryRun {
     Write-Check 'Dry run complete; no files or PATH entries were changed'
 }
 
-function Invoke-Install {
+function Invoke-Install([switch]$SkipPluginUpdate) {
     New-TempDir
     Prepare-ManifestState
     Resolve-Release
     Set-ReleaseUrls
-    if ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+    if (-not $SkipPluginUpdate -and $script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
         $script:InstallPlugin = $true
     }
     if ($script:Update) {
@@ -2757,6 +2757,10 @@ function Complete-InstallIntegration {
         $script:ManagedRuntimeDlls = @($script:PluginPlan | Where-Object {
             $_.Runtime -and $script:PluginPaths -contains $_.Target
         } | ForEach-Object { 'tuitube\' + $_.Name })
+    } elseif ($script:OldManifestOk -and $script:OldManifest.plugin_managed -eq $true) {
+        $script:PluginManaged = $true
+        $script:PluginPaths = @(Get-ManifestArray $script:OldManifest 'plugin_paths')
+        $script:ManagedRuntimeDlls = @(Get-ManifestArray $script:OldManifest 'managed_runtime_dlls')
     }
     if ($script:TestRoot -and $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST -eq '1') {
         Fail 9 'Test failure before manifest commit' 'Re-run without failure injection.'
@@ -2801,6 +2805,7 @@ function Invoke-Main {
         }
         Select-Archive
         Test-DestinationPreflight
+        $pluginUpdateChoice = $null
         if (Test-PromptSupported) {
             Show-Welcome
             # Manifest state is needed early: the launcher question is skipped when a
@@ -2829,16 +2834,14 @@ function Invoke-Main {
             }
 
             # HARD RULE: update mode never suggests installing additional packages.
-            # The plugin, ffmpeg and shortcut questions are install-mode only; update
-            # mode only refreshes TuiTube and (optionally) the managed yt-dlp.
+            # New plugin, ffmpeg and shortcut installation prompts are install-mode only.
+            $oldPluginManaged = $script:OldManifestOk -and ($script:OldManifest.plugin_managed -eq $true)
             if (-not $script:Update) {
                 # Question 2: mpv plugin — default flipped to Install; skipped when the
                 # manifest already records an installer-managed plugin (nothing to decide).
                 # The bundled archive supplies mpv, so the question is also reachable
                 # when mpv is not yet on PATH but will ship with TuiTube.
                 $mpvUsable = (Test-CommandAvailable 'mpv') -or $script:ArchiveIsBundled
-                $oldPluginManaged = $script:OldManifestOk -and $null -ne $script:OldManifest -and
-                    ($script:OldManifest.plugin_managed -eq $true)
                 if ($mpvUsable -and -not $script:InstallPlugin -and -not $oldPluginManaged) {
                     $pluginChoice = Show-Menu 'Mpv detected, do you want to also install the tuitube mpv-plugin?' @('Install (recommended)', 'Skip for now')
                     if ($null -eq $pluginChoice) {
@@ -2880,6 +2883,14 @@ function Invoke-Main {
                     }
                     if ($ytdlpChoice -eq 1) { $script:YtdlpUpdateConsent = $true }
                 }
+                if ($oldPluginManaged -and -not $script:InstallPlugin) {
+                    $pluginUpdateChoice = Show-Menu 'Update the TuiTube-managed mpv plugin?' @('Yes (recommended)', 'No')
+                    if ($null -eq $pluginUpdateChoice) {
+                        Write-Log 'Installation cancelled; nothing was changed.'
+                        return
+                    }
+                    if ($pluginUpdateChoice -eq 1) { $script:InstallPlugin = $true }
+                }
             }
 
             # Question 6: aligned two-column summary + proceed confirmation.
@@ -2894,6 +2905,11 @@ function Invoke-Main {
                     } else {
                         Write-SummaryRow 'yt-dlp' 'Skip'
                     }
+                }
+                if ($script:InstallPlugin) {
+                    Write-SummaryRow 'mpv plugin' 'Yes'
+                } elseif ($pluginUpdateChoice -eq 2) {
+                    Write-SummaryRow 'mpv plugin' 'Skip'
                 }
                 $proceedChoice = Show-Menu 'Proceed with update?' @('Yes  (recommended)', 'No, cancel')
             } else {
@@ -2934,7 +2950,7 @@ function Invoke-Main {
         if ($script:InstallPlugin) {
             Test-WritableTarget $script:PluginDir 'mpv plugin directory'
         }
-        Invoke-Install
+        Invoke-Install -SkipPluginUpdate:($pluginUpdateChoice -eq 2)
     } catch {
         $ex = $_.Exception
         $code = 1

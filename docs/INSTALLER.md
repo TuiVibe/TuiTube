@@ -118,13 +118,15 @@ does not apply:
    and does not drop manifest ownership of it. The question is not asked at all when a
    managed entry already exists (reinstall keeps it as-is).
 
-In **update mode** none of those questions is ever asked — update mode never suggests
-installing additional packages. It refreshes TuiTube and, when the manifest records a
-TuiTube-managed yt-dlp with an update available, asks one question instead:
+In **update mode**, the installer refreshes TuiTube and offers to refresh components
+it already manages:
 
 4. **yt-dlp** — `Update TuiTube-managed yt-dlp? (<current> -> <latest>)`, default
-   **Yes (recommended)**. This consent is collected up front, before any download or
-   mutation.
+   **Yes (recommended)**, when an update is available.
+5. **mpv plugin** — `Update the TuiTube-managed mpv plugin?`, default
+   **1) Yes (recommended)**. Choose **2) No** to keep the installed plugin and
+   continue updating TuiTube. `--install-plugin` / `-InstallPlugin` selects Yes
+   directly.
 
 Finally, every path ends with an aligned summary and the proceed confirmation:
 
@@ -144,14 +146,14 @@ Proceed with installation?
 Update summary:
   Operation       Update
   yt-dlp          Yes (2025.12.01 -> 2026.01.01)
+  mpv plugin      Yes
 
 Proceed with update?
 ```
 
-Rows appear only when applicable: no ffmpeg row when ffmpeg is already installed, no
-plugin row when mpv is unavailable or the plugin is already managed, no yt-dlp row when
-the copy is not TuiTube-managed. Windows uses `Start Menu shortcut` in place of
-`Desktop entry`. Choosing No, `q`, `quit`, `cancel`, or EOF at any prompt prints
+The summary shows the choices that apply to the selected operation. Windows uses
+`Start Menu shortcut` in place of `Desktop entry`. Choosing No at the proceed
+confirmation, or entering `q`, `quit`, `cancel`, or EOF at any prompt, prints
 `Installation cancelled; nothing was changed.` and exits 0 before downloads, temp
 directories, manifest work, or installation changes. Invalid input is re-asked up to
 five times. Ctrl+C uses the normal POSIX interrupt path and exits 130 without applying
@@ -161,10 +163,10 @@ Prompting is skipped in explicit non-interactive modes: `--yes` / `-Yes`, `--dry
 `-DryRun`, `--uninstall` / `-Uninstall`, and `--help` / `-Help`. `--yes` / `-Yes` means
 "skip prompts and accept recommended defaults" and is also the consent flag required by
 `--install-mpv` / `-InstallMpv` and `--install-ffmpeg` / `-InstallFfmpeg`; it does not
-install either package without its explicit flag, and does not enable the mpv plugin
-unless the plugin flag is also passed. When no prompt channel is available, the installer
-prints `Non-interactive input; using recommended defaults.` once as a warning and
-continues with ffmpeg off, plugin off, app entry on, and proceed yes.
+install either package without its explicit flag. On a fresh unattended install, use
+the plugin flag to opt in. Unattended updates refresh a managed plugin by default.
+When no prompt channel is available, the installer prints
+`Non-interactive input; using recommended defaults.` once as a warning and proceeds.
 
 Linux prompts use `/dev/tty`, not stdin, so `curl ... | bash` can still prompt when run
 from a terminal. If `/dev/tty` is unavailable or neither stdout nor stderr is a terminal,
@@ -221,13 +223,13 @@ The installer never deletes user config/state:
 
 ## Plugin Installation
 
-The plugin is opt-in only.
+Initial plugin installation is opt-in.
 
 - Linux target: `${XDG_CONFIG_HOME:-$HOME/.config}/mpv/scripts/tuitube.so`
 - Windows target: `%APPDATA%\mpv\scripts\tuitube\main.dll` plus archive runtime DLLs in the same folder (an mpv script-bundle subdirectory, so mpv auto-loads exactly one plugin and never scans the dependency DLLs)
 
-Windows updates and reinstalls refresh an installer-managed plugin automatically.
-For a legacy flat installation, the installer moves managed files out of
+Linux and Windows offer to refresh a managed plugin during updates. Windows reinstalls
+refresh it automatically. On Windows, migration moves legacy managed files out of
 `mpv\scripts` and installs the bundle in `mpv\scripts\tuitube`. It saves an
 unmanaged flat `tuitube.dll` under an inactive `.bak.<id>` name and leaves other
 unowned DLLs alone. If a running mpv process locks a plugin file, close mpv and

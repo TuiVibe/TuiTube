@@ -522,6 +522,31 @@ function Test-UpdatePromptYtdlpDecline {
     Assert-True 'declined yt-dlp keeps old binary' ([IO.File]::ReadAllText((Join-Path $case 'root\AppData\Local\TuiTube\yt-dlp.exe')) -eq 'fixture ytdlp')
 }
 
+function Test-UpdatePromptManagedPlugin {
+    $case = Setup-Case 'update-prompt-managed-plugin'
+    Add-FakeYtdlp $case
+    Assert-Exit 'seed install with managed plugin for update' 0 { Invoke-Installer @('-Version','v0.1.0-test','-InstallPlugin') }
+    $pluginDll = Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll'
+    $ownedPaths = (Get-Manifest $case).plugin_paths -join '|'
+    $ownedRuntime = (Get-Manifest $case).managed_runtime_dlls -join '|'
+    New-Release 'v0.2.0-test' (Join-Path $case 'release') @{ 'tuitube.dll' = 'updated plugin' }
+
+    Assert-Exit 'declining plugin refresh still updates the app' 0 { Invoke-InstallerPrompt @('-Update','-Version','v0.2.0-test') @('2','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'update asks about refreshing the managed plugin' ($out.Contains('Update the TuiTube-managed mpv plugin?'))
+    Assert-True 'plugin refresh recommends option 1' ($out.Contains('  1) Yes (recommended)'))
+    Assert-True 'declined plugin refresh shows Skip in summary' ($out.Contains('  mpv plugin          Skip'))
+    $manifest = Get-Manifest $case
+    Assert-Equal 'update applied the new app version' 'v0.2.0-test' $manifest.version
+    Assert-True 'declining plugin refresh retains ownership' ($manifest.plugin_managed -eq $true)
+    Assert-Equal 'declining plugin refresh retains owned paths' $ownedPaths ($manifest.plugin_paths -join '|')
+    Assert-Equal 'declining plugin refresh retains runtime ownership' $ownedRuntime ($manifest.managed_runtime_dlls -join '|')
+    Assert-Equal 'declining plugin refresh keeps the previous plugin' 'fixture dll' ([IO.File]::ReadAllText($pluginDll))
+
+    Assert-Exit 'accepting the default refreshes the stale plugin' 0 { Invoke-InstallerPrompt @('-Update','-Version','v0.2.0-test') @('','') }
+    Assert-Equal 'same-version update repairs the mpv scripts copy' 'updated plugin' ([IO.File]::ReadAllText($pluginDll))
+}
+
 function Test-UpdateMenuOperation {
     $case = Setup-Case 'update-menu'
     Initialize-ManagedYtdlpCase $case
@@ -1308,6 +1333,7 @@ try {
     Test-PromptReinstallManagedPluginNoRow
     Test-UpdatePromptFlow
     Test-UpdatePromptYtdlpDecline
+    Test-UpdatePromptManagedPlugin
     Test-UpdateMenuOperation
     Test-MenuUninstallOperation
     Test-ChecksumMismatch

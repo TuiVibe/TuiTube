@@ -2142,6 +2142,12 @@ run_installed_smoke() {
     log_verify "Installed TuiTube --help smoke test passed"
 }
 
+plugin_target_is_managed() {
+    [ "$OLD_MANIFEST_OK" -eq 1 ] && [ "$OLD_PLUGIN_MANAGED" -eq 1 ] &&
+        [ -s "$OLD_PLUGIN_PATHS_FILE" ] &&
+        grep -Fxq -- "$PLUGIN_TARGET" "$OLD_PLUGIN_PATHS_FILE"
+}
+
 prepare_plugin() {
     PLUGIN_SKIP_COPY=0
     PLUGIN_ALLOW_REPLACE=0
@@ -2186,9 +2192,7 @@ prepare_plugin() {
                 "Move it aside and re-run; the installer does not overwrite non-files."
         fi
         _pp_managed=0
-        if [ "$OLD_MANIFEST_OK" -eq 1 ] && [ "$OLD_PLUGIN_MANAGED" -eq 1 ] &&
-            [ -s "$OLD_PLUGIN_PATHS_FILE" ] &&
-            grep -Fx "$PLUGIN_TARGET" "$OLD_PLUGIN_PATHS_FILE" >/dev/null 2>&1; then
+        if plugin_target_is_managed; then
             _pp_managed=1
         fi
         PLUGIN_EXISTED=1
@@ -3202,8 +3206,7 @@ main() {
         fi
 
         # HARD RULE: update mode never suggests installing additional packages.
-        # The plugin, ffmpeg and shortcut questions are install-mode only; update
-        # mode only refreshes TuiTube and (optionally) the managed yt-dlp.
+        # New plugin, ffmpeg and shortcut installation prompts are install-mode only.
         if [ "$UPDATE_MODE" -eq 0 ]; then
             # Question 2: mpv plugin — default flipped to Install; skipped when the
             # manifest already records an installer-managed plugin (nothing to decide).
@@ -3245,6 +3248,15 @@ main() {
                     cancel) cancel_install ;;
                 esac
             fi
+            plugin_update_choice=
+            if [ "$INSTALL_PLUGIN" -eq 0 ] && plugin_target_is_managed; then
+                ask_menu 'Update the TuiTube-managed mpv plugin?' 'Yes (recommended)' 'No'
+                plugin_update_choice=$PROMPT_RESULT
+                case $plugin_update_choice in
+                    1) INSTALL_PLUGIN=1 ;;
+                    cancel) cancel_install ;;
+                esac
+            fi
         fi
 
         # Question 6: aligned two-column summary + proceed confirmation.
@@ -3258,6 +3270,11 @@ main() {
                 else
                     print_summary_row 'yt-dlp' 'Skip'
                 fi
+            fi
+            if [ "$INSTALL_PLUGIN" -eq 1 ]; then
+                print_summary_row 'mpv plugin' 'Yes'
+            elif [ "$plugin_update_choice" = 2 ]; then
+                print_summary_row 'mpv plugin' 'Skip'
             fi
             ask_menu 'Proceed with update?' 'Yes  (recommended)' 'No, cancel'
         else
@@ -3298,11 +3315,15 @@ main() {
             log_warn 'Non-interactive input; using recommended defaults.'
         fi
     fi
+    create_temp
+    prepare_manifest_state
+    if [ "$UPDATE_MODE" -eq 1 ] && [ "$PROMPT_SUPPORTED" -eq 0 ] &&
+        plugin_target_is_managed; then
+        INSTALL_PLUGIN=1
+    fi
     if [ "$INSTALL_PLUGIN" -eq 1 ]; then
         check_writable_target "$PLUGIN_DIR" "mpv plugin directory"
     fi
-    create_temp
-    prepare_manifest_state
     if [ "$UPDATE_MODE" -eq 1 ]; then
         INSTALL_FFMPEG=0
         update_managed_ytdlp
