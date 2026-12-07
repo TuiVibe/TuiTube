@@ -125,6 +125,8 @@ bool favlist_remove(FavoriteList *fl, const char *id);
 
 void history_init(HistoryList *hl);
 void history_free(HistoryList *hl);
+void history_build_media_list(const HistoryList *history, const char *query,
+                              bool original_titles, MediaList *out);
 bool history_load(HistoryList *hl, const char *path);
 bool history_save(const HistoryList *hl, const char *path);
 bool history_record(HistoryList *hl, const MediaItem *video, int64_t now);

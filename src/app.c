@@ -37,7 +37,7 @@ static void sync_ui_nav(AppState *app) {
 static void push_current_nav(AppState *app) {
     if (!app || !app->ui) return;
     MediaList *cur = ui_get_list(app->ui);
-    if (!cur || cur->count == 0) return;
+    if (!cur || (cur->count == 0 && app->view_mode != MODE_HISTORY)) return;
 
     NavEntry snap = {0};
     snap.list = *cur;
@@ -606,7 +606,20 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
 }
 
 static void cb_search(void *ctx, const char *query, SearchFilter filter) {
-    run_search_query((AppState *)ctx, query, filter, true);
+    AppState *app = ctx;
+    if (app->view_mode == MODE_HISTORY && !query[0]) {
+        push_current_nav(app);
+        bump_list_gen(app);
+        app->has_view = false;
+        app->view_mode = MODE_SEARCH;
+        MediaList empty;
+        media_list_init(&empty);
+        ui_set_list(app->ui, &empty, false);
+        sync_ui_nav(app);
+        ui_set_status(app->ui, "Enter a search query or YouTube URL");
+        return;
+    }
+    run_search_query(app, query, filter, true);
 }
 
 static void cb_next_page(void *ctx) {
@@ -705,6 +718,28 @@ static void cb_show_feed(void *ctx) {
     run_feed_internal((AppState *)ctx, true);
 }
 
+static void show_history_results(AppState *app, const char *query) {
+    MediaList list;
+    media_list_init(&list);
+    list.heading = tt_strdup("History");
+    history_build_media_list(&app->history, query, app->cfg.original_titles, &list);
+    ui_set_list(app->ui, &list, false);
+    ui_set_status(app->ui, "History (%zu of %zu videos)",
+                  ui_get_list(app->ui)->count, app->history.count);
+}
+
+static void cb_filter_history(void *ctx, const char *query) {
+    AppState *app = ctx;
+    if (app->view_mode != MODE_HISTORY ||
+        (app->last_query && strcmp(app->last_query, query) == 0)) return;
+    char *copy = tt_strdup(query);
+    if (!copy) return;
+    free(app->last_query);
+    app->last_query = copy;
+    http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+    show_history_results(app, query);
+}
+
 static void cb_show_history(void *ctx) {
     AppState *app = ctx;
     if (!(app->has_view && app->view_mode == MODE_HISTORY)) {
@@ -713,35 +748,17 @@ static void cb_show_history(void *ctx) {
     bump_list_gen(app);
     app->view_mode = MODE_HISTORY;
     app->has_view = true;
+    free(app->last_query);
+    app->last_query = NULL;
     free(app->last_heading);
     app->last_heading = tt_strdup("History");
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, false);
-
-    MediaList ml;
-    media_list_init(&ml);
-    ml.heading = tt_strdup("History");
-    for (size_t i = 0; i < app->history.count; i++) {
-        const HistoryEntry *h = &app->history.items[i];
-        MediaItem it = {0};
-        it.kind = ITEM_VIDEO;
-        snprintf(it.id, sizeof(it.id), "%s", h->video_id);
-        it.title = tt_strdup(h->title);
-        if (app->cfg.original_titles) {
-            it.original_title = tt_strdup(h->original_title);
-        }
-        it.author = tt_strdup(h->author);
-        it.author_id = tt_strdup(h->author_id);
-        it.duration_text = tt_strdup(h->duration_text);
-        it.thumbnail_url = tt_strdup(h->thumbnail_url);
-        it.watched = true;
-        media_list_append_move(&ml, &it);
-    }
-    ui_set_list(app->ui, &ml, false);
+    ui_set_search_text(app->ui, "");
+    show_history_results(app, "");
     sync_ui_nav(app);
     sync_selected_item_details(app);
     enqueue_original_title_jobs_from(app, 0);
-    ui_set_status(app->ui, "History (%zu videos)", app->history.count);
 }
 
 static void cb_select_item(void *ctx, size_t index) {
@@ -1359,6 +1376,9 @@ static void cb_navigate_back(void *ctx) {
 
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, false);
+    if (app->view_mode == MODE_HISTORY || app->view_mode == MODE_SEARCH) {
+        ui_set_search_text(app->ui, app->last_query);
+    }
     ui_restore_list_state(app->ui, &entry.list, entry.selected_idx, entry.scroll_y);
     sync_ui_nav(app);
     sync_selected_item_details(app);
@@ -1512,6 +1532,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_show_favorites = cb_show_favorites,
         .on_show_feed = cb_show_feed,
         .on_show_history = cb_show_history,
+        .on_filter_history = cb_filter_history,
         .on_select_item = cb_select_item,
         .on_activate_item = cb_activate_item,
         .on_play_playlist = cb_play_playlist,

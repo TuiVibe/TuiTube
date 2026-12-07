@@ -732,9 +732,10 @@ static void test_model_favlist_and_history_persistence(void) {
     /* History deduplication & round-trip */
     HistoryList hl;
     history_init(&hl);
-    MediaItem v1 = {.kind = ITEM_VIDEO, .title = "First"};
+    MediaItem v1 = {.kind = ITEM_VIDEO, .title = "First", .author = "Science Channel"};
     snprintf(v1.id, sizeof(v1.id), "vidA");
-    MediaItem v2 = {.kind = ITEM_VIDEO, .title = "Second"};
+    MediaItem v2 = {.kind = ITEM_VIDEO, .title = "Second",
+                    .original_title = "Caf\xC3\xA9", .author = "Science Channel"};
     snprintf(v2.id, sizeof(v2.id), "vidB");
 
     assert(history_record(&hl, &v1, 100));
@@ -753,6 +754,26 @@ static void test_model_favlist_and_history_persistence(void) {
     history_init(&hl);
     assert(history_load(&hl, hist_path));
     assert(hl.count == 2 && strcmp(hl.items[0].video_id, "vidA") == 0);
+
+    MediaList results;
+    media_list_init(&results);
+    history_build_media_list(&hl, "  CHANNEL ", true, &results);
+    assert(results.count == 2 && strcmp(results.items[0].id, "vidA") == 0);
+    assert(strcmp(results.items[1].id, "vidB") == 0);
+    media_list_clear(&results);
+    history_build_media_list(&hl, "CAFE\xCC\x81", false, &results);
+    assert(results.count == 1 && strcmp(results.items[0].id, "vidB") == 0);
+    assert(results.items[0].watched && !results.items[0].original_title);
+    media_list_clear(&results);
+    history_build_media_list(&hl, "fIRsT", true, &results);
+    assert(results.count == 1 && strcmp(results.items[0].id, "vidA") == 0);
+    media_list_clear(&results);
+    history_build_media_list(&hl, "missing", true, &results);
+    assert(results.count == 0);
+    history_build_media_list(&hl, "", true, &results);
+    assert(results.count == 2);
+    media_list_free(&results);
+
     history_free(&hl);
     test_unlink_file(hist_path);
 }

@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -436,6 +437,45 @@ void history_free(HistoryList *hl) {
     }
     free(hl->items);
     memset(hl, 0, sizeof(*hl));
+}
+
+static char *history_search_key(const char *text) {
+    char *folded = g_utf8_casefold(text ? text : "", -1);
+    char *key = g_utf8_normalize(folded, -1, G_NORMALIZE_DEFAULT_COMPOSE);
+    g_free(folded);
+    return key;
+}
+
+static bool history_field_matches(const char *field, const char *needle) {
+    if (!field || !field[0]) return false;
+    char *key = history_search_key(field);
+    bool matches = key && strstr(key, needle);
+    g_free(key);
+    return matches;
+}
+
+void history_build_media_list(const HistoryList *history, const char *query,
+                              bool original_titles, MediaList *out) {
+    char *needle = history_search_key(query);
+    if (!needle) return;
+    g_strstrip(needle);
+    for (size_t i = 0; i < history->count; i++) {
+        const HistoryEntry *entry = &history->items[i];
+        if (needle[0] && !history_field_matches(entry->title, needle) &&
+            !history_field_matches(entry->original_title, needle) &&
+            !history_field_matches(entry->author, needle)) continue;
+
+        MediaItem item = {
+            .kind = ITEM_VIDEO, .title = entry->title,
+            .original_title = original_titles ? entry->original_title : NULL,
+            .author = entry->author, .author_id = entry->author_id,
+            .duration_text = entry->duration_text, .thumbnail_url = entry->thumbnail_url,
+            .watched = true
+        };
+        snprintf(item.id, sizeof(item.id), "%s", entry->video_id);
+        if (!media_list_append_copy(out, &item)) break;
+    }
+    g_free(needle);
 }
 
 bool history_load(HistoryList *hl, const char *path) {

@@ -30,6 +30,7 @@ typedef struct {
     void (*on_show_favorites)(void *ctx);
     void (*on_show_feed)(void *ctx);
     void (*on_show_history)(void *ctx);
+    void (*on_filter_history)(void *ctx, const char *query);
     void (*on_select_item)(void *ctx, size_t index);
     void (*on_activate_item)(void *ctx, size_t index);
     void (*on_play_separate)(void *ctx, const MediaItem *item);

@@ -680,21 +680,25 @@ static void compute_layout(const UiState *ui, Layout *L) {
     double btn_h = tb_h - SP_SM - 2.0;
     double by = y + (tb_h - btn_h) * 0.5;
 
+    bool history = ui->view_kind == UI_VIEW_HISTORY;
     bool compact = (W < 760.0);
     double w_back = btn_h;
     double w_help = btn_h;
-    double w_go   = compact ? btn_h : measure_btn_width(ui, false, "Search", 60.0);
-    double w_flt  = compact ? btn_h : measure_btn_width(ui, true, "Filters", 64.0);
+    double w_go = history ? measure_btn_width(ui, false, "Search YouTube", 60.0)
+                          : compact ? btn_h : measure_btn_width(ui, false, "Search", 60.0);
+    double w_flt = history ? 0.0 : compact ? btn_h : measure_btn_width(ui, true, "Filters", 64.0);
     double w_feed = compact ? btn_h : measure_btn_width(ui, true, "Feed", 58.0);
     double w_fav  = compact ? btn_h : measure_btn_width(ui, true, "Favorites", 78.0);
     double w_hist = compact ? btn_h : measure_btn_width(ui, true, "History", 68.0);
 
     double sep_gap = SP_SM + 1.0;
-    double right_block = w_go + SP_XS + w_flt + sep_gap + w_feed + SP_XS + w_fav + SP_XS + w_hist + SP_XS + w_help;
+    double right_block = w_go + (history ? 0.0 : SP_XS) + w_flt + sep_gap + w_feed + SP_XS + w_fav + SP_XS + w_hist + SP_XS + w_help;
     if (!compact && (W - pad * 2.0 - w_back - SP_XS - right_block) < 150.0) {
         compact = true;
-        w_go   = btn_h;
-        w_flt  = btn_h;
+        if (!history) {
+            w_go = btn_h;
+            w_flt = btn_h;
+        }
         w_feed = btn_h;
         w_fav  = btn_h;
         w_hist = btn_h;
@@ -709,7 +713,10 @@ static void compute_layout(const UiState *ui, Layout *L) {
     L->btn_favs    = (Rect){rx - w_fav,  by, w_fav,  btn_h}; rx -= w_fav + SP_XS;
     L->btn_feed    = (Rect){rx - w_feed, by, w_feed, btn_h}; rx -= w_feed + SP_SM;
     L->toolbar_sep = (Rect){rx, by + 4.0, 1.0, btn_h - 8.0}; rx -= SP_SM;
-    L->btn_filters = (Rect){rx - w_flt,  by, w_flt,  btn_h}; rx -= w_flt + SP_XS;
+    if (!history) {
+        L->btn_filters = (Rect){rx - w_flt, by, w_flt, btn_h};
+        rx -= w_flt + SP_XS;
+    }
     L->btn_go      = (Rect){rx - w_go,   by, w_go,   btn_h}; rx -= w_go + SP_XS;
 
     double sb_x = L->btn_back.x + L->btn_back.w + SP_XS;
@@ -723,7 +730,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
                                  clr_sz, clr_sz};
     y += tb_h;
 
-    if (ui->show_filters) {
+    if (ui->show_filters && ui->view_kind != UI_VIEW_HISTORY) {
         double fb_h = fmax(34.0, align4(ui->cfg->font_size * 2.2));
         L->filter_bar = (Rect){0, y, W, fb_h};
         double fy = y + SP_XS, fh = fb_h - SP_SM;
@@ -2000,7 +2007,8 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
 
     StrBuf composed;
     sb_init(&composed);
-    const char *disp = "Search YouTube or paste URL...";
+    const char *disp = ui->view_kind == UI_VIEW_HISTORY ? "Search watch history..."
+                                                      : "Search YouTube or paste URL...";
     bool is_placeholder = !has_text;
     size_t preedit_start = ui->search_cursor;
     size_t preedit_end = ui->search_cursor;
@@ -2191,8 +2199,9 @@ static void render_empty_or_error_list(UiState *ui, cairo_t *cr, const Layout *L
         title = "No Favorites Yet";
         sub = "Select a channel or video and click Fav to bookmark it here.";
     } else if (ui->view_kind == UI_VIEW_HISTORY) {
-        title = "Watch History is Empty";
-        sub = "Videos you play will be recorded here automatically.";
+        title = ui->search_len ? "No Matching History" : "Watch History is Empty";
+        sub = ui->search_len ? "Try a different title or channel."
+                             : "Videos you play will be recorded here automatically.";
     } else if (ui->view_kind == UI_VIEW_SEARCH) {
         title = "No Results Found";
         sub = "Try different keywords or adjust your Search Filters.";
@@ -2666,16 +2675,21 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     draw_button_ex(cr, ui, L.btn_back, ICON_BACK, NULL, HIT_BTN_BACK,
                    false, ui->can_go_back, false);
     render_search_box(ui, cr, &L);
-    draw_button_ex(cr, ui, L.btn_go, L.compact_toolbar ? ICON_SEARCH : ICON_NONE,
-                   L.compact_toolbar ? NULL : "Search", HIT_BTN_GO, false, true, true);
-    draw_button_ex(cr, ui, L.btn_filters, ICON_SLIDERS,
-                   L.compact_toolbar ? NULL : "Filters", HIT_BTN_FILTERS,
-                   ui->show_filters, true, false);
+    bool history = ui->view_kind == UI_VIEW_HISTORY;
+    bool compact_search = L.compact_toolbar && !history;
+    draw_button_ex(cr, ui, L.btn_go, compact_search ? ICON_SEARCH : ICON_NONE,
+                   history ? "Search YouTube" : compact_search ? NULL : "Search",
+                   HIT_BTN_GO, false, true, true);
+    if (!history) {
+        draw_button_ex(cr, ui, L.btn_filters, ICON_SLIDERS,
+                       L.compact_toolbar ? NULL : "Filters", HIT_BTN_FILTERS,
+                       ui->show_filters, true, false);
+    }
 
     bool filters_active = (ui->filter.sort != SORT_RELEVANCE ||
                            ui->filter.type != TYPE_ALL ||
                            ui->filter.live_only);
-    if (!ui->show_filters && filters_active) {
+    if (!history && !ui->show_filters && filters_active) {
         cairo_new_sub_path(cr);
         cairo_arc(cr, L.btn_filters.x + L.btn_filters.w - 6.0, L.btn_filters.y + 6.0,
                   2.5, 0.0, 2.0 * M_PI);
@@ -2700,7 +2714,7 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
                    ui->show_help, true, false);
 
     /* Filter bar */
-    if (ui->show_filters) {
+    if (ui->show_filters && ui->view_kind != UI_VIEW_HISTORY) {
         draw_button_ex(cr, ui, L.btn_sort, ICON_NONE, sort_label(ui->filter.sort),
                        HIT_BTN_SORT, ui->filter.sort != SORT_RELEVANCE, true, false);
         draw_button_ex(cr, ui, L.btn_type, ICON_NONE, type_label(ui->filter.type),
@@ -2922,12 +2936,12 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     }
     if (pt_in_rect(x, y, L->search_box)) return HIT_SEARCH_BOX;
     if (pt_in_rect(x, y, L->btn_go)) return HIT_BTN_GO;
-    if (pt_in_rect(x, y, L->btn_filters)) return HIT_BTN_FILTERS;
+    if (ui->view_kind != UI_VIEW_HISTORY && pt_in_rect(x, y, L->btn_filters)) return HIT_BTN_FILTERS;
     if (pt_in_rect(x, y, L->btn_feed)) return HIT_BTN_FEED;
     if (pt_in_rect(x, y, L->btn_favs)) return HIT_BTN_FAVS;
     if (pt_in_rect(x, y, L->btn_history)) return HIT_BTN_HISTORY;
     if (pt_in_rect(x, y, L->btn_help)) return HIT_BTN_HELP;
-    if (ui->show_filters) {
+    if (ui->show_filters && ui->view_kind != UI_VIEW_HISTORY) {
         if (pt_in_rect(x, y, L->btn_sort)) return HIT_BTN_SORT;
         if (pt_in_rect(x, y, L->btn_type)) return HIT_BTN_TYPE;
         if (pt_in_rect(x, y, L->btn_live)) return HIT_BTN_LIVE;
@@ -3256,8 +3270,14 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
     }
 }
 
+static void notify_history_search(UiState *ui) {
+    if (ui->view_kind == UI_VIEW_HISTORY && ui->cbs.on_filter_history) {
+        ui->cbs.on_filter_history(ui->user_ctx, ui->search_buf);
+    }
+}
+
 static void trigger_filter_search_if_active(UiState *ui) {
-    if (ui->search_len == 0 || !ui->cbs.on_search) return;
+    if (ui->view_kind == UI_VIEW_HISTORY || ui->search_len == 0 || !ui->cbs.on_search) return;
     ParsedUrl pu;
     if (innertube_parse_input_url(ui->search_buf, &pu)) return;
     ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
@@ -3428,6 +3448,7 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             ui->search_buf[0] = '\0';
             ui->search_sel_all = false;
             set_focus_zone(ui, FOCUS_SEARCH);
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             break;
         case HIT_SEARCH_BOX:
@@ -3619,6 +3640,7 @@ static void search_insert_utf8(UiState *ui, const char *utf8) {
     memcpy(ui->search_buf + ui->search_cursor, utf8, add);
     ui->search_len += add;
     ui->search_cursor += add;
+    notify_history_search(ui);
 }
 
 static size_t search_prev_word_pos(const UiState *ui) {
@@ -3869,6 +3891,7 @@ void ui_on_ime(void *ctx, const WaylandImeEvent *ev) {
 
     /* 4. Sync updated surrounding text back to IME */
     if (text_modified) {
+        notify_history_search(ui);
         ime_sync_surrounding(ui, false);
     }
 
@@ -3961,7 +3984,11 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
             ime_commit_preedit_locally(ui);
             ui->search_sel_all = false;
             set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_search) ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+            if (ui->view_kind == UI_VIEW_HISTORY && !(mods & TT_MOD_CTRL)) {
+                notify_history_search(ui);
+            } else if (ui->cbs.on_search) {
+                ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+            }
             wayland_request_redraw(ui->wl);
             return;
         }
@@ -3992,6 +4019,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                 ui->search_cursor = 0;
                 ui->search_buf[0] = '\0';
                 ui->search_sel_all = false;
+                notify_history_search(ui);
                 ime_sync_surrounding(ui, true);
                 wayland_request_redraw(ui->wl);
             }
@@ -4024,6 +4052,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                 ui->search_len -= ui->search_cursor;
                 ui->search_cursor = 0;
             }
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
@@ -4039,6 +4068,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                 ui->search_len = ui->search_cursor;
                 ui->search_buf[ui->search_len] = '\0';
             }
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
@@ -4047,6 +4077,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
             ((mods & TT_MOD_CTRL) && (sym == XKB_KEY_w || sym == XKB_KEY_W))) {
             ime_clear_preedit(ui);
             search_delete_prev_word(ui);
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
@@ -4054,6 +4085,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         if ((mods & TT_MOD_CTRL) && sym == XKB_KEY_Delete) {
             ime_clear_preedit(ui);
             search_delete_next_word(ui);
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
@@ -4095,6 +4127,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                 ui->search_len -= (ui->search_cursor - prev);
                 ui->search_cursor = prev;
             }
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
@@ -4111,6 +4144,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                         ui->search_len - next + 1);
                 ui->search_len -= (next - ui->search_cursor);
             }
+            notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             wayland_request_redraw(ui->wl);
             return;
