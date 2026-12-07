@@ -137,4 +137,12 @@ jobs:
 
       - name: Installer tests (PowerShell, hermetic)
         shell: powershell
-        run: ./tests/install/test_install.ps1
+        run: |
+          # Simulate tools on a developer's PATH outside the test fixtures.
+          $hostBin = Join-Path $env:RUNNER_TEMP 'installer-host-bin'
+          New-Item -ItemType Directory -Path $hostBin -Force | Out-Null
+          foreach ($name in @('tuitube', 'ffmpeg')) {
+              Set-Content -LiteralPath (Join-Path $hostBin "$name.cmd") -Value '@exit /b 99' -Encoding ASCII
+          }
+          $env:PATH = "$hostBin;$env:PATH"
+          ./tests/install/test_install.ps1

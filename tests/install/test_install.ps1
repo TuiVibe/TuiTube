@@ -12,7 +12,6 @@ $script:Fail = 0
 $script:Case = $null
 $script:LastOut = $null
 $script:LastErr = $null
-$script:OriginalPath = $env:PATH
 
 function Write-Ok([string]$Label) {
     $script:Pass++
@@ -207,7 +206,8 @@ function Setup-Case([string]$Name) {
     $fakeBin = Join-Path $case 'fakebin'
     New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $fakeBin 'ffmpeg.cmd'), "@exit /b 0`r`n")
-    $env:PATH = $fakeBin + ';' + $script:OriginalPath
+    # Host tools can trigger conflict checks or change the installer prompts.
+    $env:PATH = Get-ScrubbedPath $case ''
     New-Release 'v0.1.0-test' (Join-Path $case 'release')
     New-AppProbe $case 'match' | Out-Null
     $releases = @(
@@ -1347,6 +1347,7 @@ if (-not $onWindows) {
     exit 0
 }
 
+$originalPath = $env:PATH
 try {
     [Console]::Out.WriteLine('TAP version 13')
     Test-Help
@@ -1412,6 +1413,7 @@ try {
     if ($script:Fail -ne 0) { exit 1 }
     exit 0
 } finally {
+    $env:PATH = $originalPath
     if (Test-Path -LiteralPath $script:Root) {
         Remove-Item -LiteralPath $script:Root -Recurse -Force -ErrorAction SilentlyContinue
     }
