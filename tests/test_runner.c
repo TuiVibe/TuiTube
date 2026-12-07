@@ -1984,9 +1984,9 @@ static void test_sponsorblock_chapters(void) {
         segments, 60, creator, sizeof(creator) / sizeof(*creator), &count);
     assert(merged && count == 7);
     const SponsorChapter expected[] = {
-        {0, "Introduction"}, {10, "Sponsor start"}, {21, "Review"},
+        {0, "Introduction"}, {10, "Ad break start"}, {21, "Review"},
         {29, "A word from our SPONSOR"}, {39, "Main topic"},
-        {50, "Sponsor start"}, {55, "Credits"}
+        {50, "Ad break start"}, {55, "Credits"}
     };
     for (size_t i = 0; i < count; i++) {
         assert(merged[i].time == expected[i].time);
@@ -1995,8 +1995,15 @@ static void test_sponsorblock_chapters(void) {
     free(merged);
 
     merged = sponsorblock_merge_chapters(segments, 60, NULL, 0, &count);
-    assert(merged && count == 5 && merged[1].time == 20);
-    assert(strcmp(merged[1].title, "Sponsor end") == 0);
+    const SponsorChapter unchaptered[] = {
+        {10, "Ad break start"}, {20, "Ad break end"},
+        {30, "Ad break start"}, {40, "Ad break end"}, {50, "Ad break start"}
+    };
+    assert(merged && count == sizeof(unchaptered) / sizeof(*unchaptered));
+    for (size_t i = 0; i < count; i++) {
+        assert(merged[i].time == unchaptered[i].time);
+        assert(strcmp(merged[i].title, unchaptered[i].title) == 0);
+    }
     free(merged);
     assert(!sponsorblock_merge_chapters(segments, 0, NULL, 0, &count));
     free(segments);

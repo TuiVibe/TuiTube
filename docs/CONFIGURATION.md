@@ -275,7 +275,7 @@ The prompt shows an active mpv skip binding when available and prefers an
 explicit mpv remap over the TuiTube shortcut. If the shortcut is occupied by
 another action and no skip binding is active, the prompt shows “Sponsor segment”.
 
-Manual and auto modes add **Sponsor start** and **Sponsor end** chapter markers
+Manual and auto modes add **Ad break start** and **Ad break end** chapter markers
 to mpv's timeline. Creator chapters keep their labels and timestamps. If a creator
 chapter already marks the sponsor, or a boundary lies within a second of an existing
 chapter, TuiTube skips the overlapping marker. mpv includes these markers in chapter

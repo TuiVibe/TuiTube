@@ -10,6 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool valid_update_tag(const char *tag) {
+    return tag[0] && tag[0] != '-' && strcmp(tag, "v") != 0 &&
+           !strstr(tag, "..") &&
+           tag[strspn(tag, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-")] == '\0';
+}
+
 #ifdef _WIN32
 #include <windows.h>
 
@@ -69,7 +75,7 @@ static wchar_t *win32_quote_arg(const wchar_t *arg) {
     return out;
 }
 
-static int run_installer_passthrough(InstallerMode mode) {
+static int run_installer_passthrough(InstallerMode mode, const char *tag) {
     attach_parent_console();
 
     char exe_dir[PATH_MAX];
@@ -108,22 +114,35 @@ static int run_installer_passthrough(InstallerMode mode) {
         return 1;
     }
 
+    wchar_t *wtag = tag ? tt_utf8_to_wide(tag) : NULL;
+    if (tag && !wtag) {
+        free(wscript);
+        free(wps);
+        fprintf(stderr, "Error: out of memory\n");
+        return 1;
+    }
+
+    const wchar_t *action = mode == INSTALLER_MODE_UNINSTALL ? L" -Uninstall"
+                          : mode == INSTALLER_MODE_UPDATE ? L" -Update" : L"";
+    const wchar_t *pin = wtag ? L" -Version " : L"";
+    size_t args_len = wcslen(action) + wcslen(pin) + (wtag ? wcslen(wtag) : 0);
     wchar_t *cmdline = NULL;
     if (wscript) {
         wchar_t *qscript = win32_quote_arg(wscript);
         wchar_t *qps = win32_quote_arg(wps);
         if (qscript && qps) {
-            const wchar_t *extra = mode == INSTALLER_MODE_UNINSTALL ? L" -Uninstall"
-                                  : mode == INSTALLER_MODE_UPDATE ? L" -Update"
-                                                                  : L"";
             size_t clen = wcslen(qps) + wcslen(L" -NoProfile -ExecutionPolicy Bypass -File ") +
-                          wcslen(qscript) + wcslen(extra) + 1;
+                          wcslen(qscript) + args_len + 1;
             cmdline = malloc(clen * sizeof(wchar_t));
             if (cmdline) {
                 wcscpy(cmdline, qps);
                 wcscat(cmdline, L" -NoProfile -ExecutionPolicy Bypass -File ");
                 wcscat(cmdline, qscript);
-                wcscat(cmdline, extra);
+                wcscat(cmdline, action);
+                if (wtag) {
+                    wcscat(cmdline, pin);
+                    wcscat(cmdline, wtag);
+                }
             }
         }
         free(qscript);
@@ -131,32 +150,36 @@ static int run_installer_passthrough(InstallerMode mode) {
     } else {
         wchar_t *qps = win32_quote_arg(wps);
         if (qps) {
-            const wchar_t *mode_expr = mode == INSTALLER_MODE_UNINSTALL ? L"'Uninstall'"
-                                      : mode == INSTALLER_MODE_UPDATE ? L"'Update'"
-                                                                      : L"'Install'";
             const wchar_t *boot =
                 L" -NoProfile -ExecutionPolicy Bypass -Command \""
                 L"$ErrorActionPreference='Stop';"
                 L"$tmp=Join-Path $env:TEMP ('tuitube-install-'+[Guid]::NewGuid().ToString('N')+'.ps1');"
                 L"try {"
                 L"Invoke-WebRequest -Uri '" TT_INSTALLER_PS1_URL_W L"' -UseBasicParsing -OutFile $tmp;"
-                L"$__tt_mode="
-                ;
-            const wchar_t *boot_mid =
-                L"; if ($__tt_mode -eq 'Uninstall') { & $tmp -Uninstall } elseif ($__tt_mode -eq 'Update') { & $tmp -Update } else { & $tmp }"
+                L"& $tmp";
+            const wchar_t *boot_end =
+                L"; exit $LASTEXITCODE"
                 L"} finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }\"";
-            size_t clen = wcslen(qps) + wcslen(boot) + wcslen(mode_expr) + wcslen(boot_mid) + 1;
+            size_t clen = wcslen(qps) + wcslen(boot) + args_len +
+                          (wtag ? 2 : 0) + wcslen(boot_end) + 1;
             cmdline = malloc(clen * sizeof(wchar_t));
             if (cmdline) {
                 wcscpy(cmdline, qps);
                 wcscat(cmdline, boot);
-                wcscat(cmdline, mode_expr);
-                wcscat(cmdline, boot_mid);
+                wcscat(cmdline, action);
+                if (wtag) {
+                    wcscat(cmdline, pin);
+                    wcscat(cmdline, L"'");
+                    wcscat(cmdline, wtag);
+                    wcscat(cmdline, L"'");
+                }
+                wcscat(cmdline, boot_end);
             }
         }
         free(qps);
     }
     free(wscript);
+    free(wtag);
 
     if (!cmdline) {
         free(wps);
@@ -207,7 +230,7 @@ static const char *installer_flag_for_mode(InstallerMode mode) {
 
 #define TT_INSTALLER_SH_URL "https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh"
 
-static int run_installer_passthrough(InstallerMode mode) {
+static int run_installer_passthrough(InstallerMode mode, const char *tag) {
     char exe_dir[PATH_MAX];
     char *local = NULL;
     if (tt_get_exe_dir(exe_dir, sizeof(exe_dir))) {
@@ -227,7 +250,9 @@ static int run_installer_passthrough(InstallerMode mode) {
     if (pid == 0) {
         if (local) {
             const char *flag = installer_flag_for_mode(mode);
-            if (flag[0]) {
+            if (tag) {
+                execl("/bin/sh", "sh", local, flag, "--version", tag, (char *)NULL);
+            } else if (flag[0]) {
                 execl("/bin/sh", "sh", local, flag, (char *)NULL);
             } else {
                 execl("/bin/sh", "sh", local, (char *)NULL);
@@ -241,14 +266,18 @@ static int run_installer_passthrough(InstallerMode mode) {
                 "if [ \"$TTMODE\" = uninstall ]; then\n"
                 "  sh \"$tmp\" --uninstall\n"
                 "elif [ \"$TTMODE\" = update ]; then\n"
-                "  sh \"$tmp\" --update\n"
+                "  if [ \"$#\" -gt 0 ]; then\n"
+                "    sh \"$tmp\" --update --version \"$1\"\n"
+                "  else\n"
+                "    sh \"$tmp\" --update\n"
+                "  fi\n"
                 "else\n"
                 "  sh \"$tmp\"\n"
                 "fi\n";
             setenv("TTURL", TT_INSTALLER_SH_URL, 1);
             setenv("TTMODE", mode == INSTALLER_MODE_UNINSTALL ? "uninstall"
                            : mode == INSTALLER_MODE_UPDATE ? "update" : "install", 1);
-            execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+            execl("/bin/sh", "sh", "-c", script, "sh", tag, (char *)NULL);
         }
         _exit(127);
     }
@@ -290,7 +319,7 @@ static void print_help(const char *prog) {
            "%s\n\n"
            "Options:\n"
            "  --config-dir <dir>   Override configuration directory\n"
-           "  --update             Re-run the platform installer to update TuiTube\n"
+           "  --update [<tag>]     Update to the latest stable release or an exact tag\n"
            "  --uninstall          Re-run the platform installer to remove TuiTube\n"
            "  --version            Print the TuiTube version and exit\n"
            "  -h, --help           Show this help message and exit\n",
@@ -356,9 +385,17 @@ int main(int argc, char **argv) {
             }
             cli_config_dir = argv[++i];
         } else if (strcmp(argv[i], "--update") == 0) {
-            return run_installer_passthrough(INSTALLER_MODE_UPDATE);
+            if (i + 1 == argc) return run_installer_passthrough(INSTALLER_MODE_UPDATE, NULL);
+            if (i + 2 == argc && valid_update_tag(argv[i + 1])) {
+                return run_installer_passthrough(INSTALLER_MODE_UPDATE, argv[i + 1]);
+            }
+#ifdef _WIN32
+            attach_parent_console();
+#endif
+            fprintf(stderr, "Usage: tuitube --update [<tag>]\n");
+            return 1;
         } else if (strcmp(argv[i], "--uninstall") == 0) {
-            return run_installer_passthrough(INSTALLER_MODE_UNINSTALL);
+            return run_installer_passthrough(INSTALLER_MODE_UNINSTALL, NULL);
         } else if (strcmp(argv[i], "--version") == 0) {
 #ifdef _WIN32
             attach_parent_console();

@@ -151,8 +151,9 @@ SponsorChapter *sponsorblock_merge_chapters(const SponsorSegments *segments, dou
                 author_marked = true;
         }
         if (author_marked) continue;
-        if (start_free) merged[used++] = (SponsorChapter){start, "Sponsor start"};
-        if (end_free) merged[used++] = (SponsorChapter){end, "Sponsor end"};
+        /* uosc treats any chapter starting with "Sponsor" as an ad range. */
+        if (start_free) merged[used++] = (SponsorChapter){start, "Ad break start"};
+        if (end_free) merged[used++] = (SponsorChapter){end, "Ad break end"};
     }
 
     if (used == count) {
