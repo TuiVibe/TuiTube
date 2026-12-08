@@ -10,6 +10,14 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.1.7
+
+- **Settings in the app.** Adjust appearance, playback quality and codec, SponsorBlock, and watch history from the Settings panel.
+- **Shared watch history.** The standalone app and mpv plugin can record plays in the same profile without overwriting each other's entries. TuiTube imports your existing `history.json` on first launch and keeps it as a backup. Use the search box in History to find saved videos by title or channel.
+- **Stable updates and pasted links.** Automatic updates select stable releases, and pasting a video link selects the video you meant to open.
+
+> **Linux:** If install, update, or launch reports that `libsqlite3.so.0` is missing, install `sqlite` on Arch or `libsqlite3-0` on Debian/Ubuntu, then retry.
+
 ### What's New in v0.1.7-1
 
 - **Pasted video links open the right video.** The linked video is selected above its recommendations, and Play opens the video shown in the details pane.
