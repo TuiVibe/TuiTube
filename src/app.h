@@ -2,6 +2,7 @@
 #define TUITUBE_APP_H
 
 #include "config.h"
+#include "history_store.h"
 #include "http.h"
 #include "image.h"
 #include "innertube.h"
@@ -32,7 +33,7 @@ typedef struct AppPlayback AppPlayback;
 typedef struct AppChild AppChild;
 
 typedef struct {
-    bool (*sample)(void *ctx, PlayerPlayback *out);
+    bool (*sample)(void *ctx, PlayerPlayback *out, bool sponsor_fields);
     bool (*keep_open)(void *ctx, const char *value, bool resume);
     AppPlayVideoFn advance;
     bool (*sponsor_prompt)(void *ctx, const char *key);
@@ -47,6 +48,7 @@ typedef struct {
     TuiTubeConfig cfg;
     FavoriteList favs;
     HistoryList history;
+    HistoryStore *history_store;
     ThumbCache *thumbs;
     HttpPool *pool;
     WaylandApp *wl;

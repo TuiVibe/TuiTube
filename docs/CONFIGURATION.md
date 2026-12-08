@@ -12,27 +12,72 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
    - **Standalone:** `tuitube --config-dir /path/to/dir` (or `C:\path\to\dir` on Windows).
    - **`mpv` Plugin:** `mpv --script-opts=tuitube-config_dir=/path/to/dir` (or `script-opts-append=tuitube-config_dir=...` in `mpv.conf`; also accepts `tuitube_config_dir=...`, `~/...` home expansion, and mpv `%<len>%...` length-prefixed values).
 2. **Portable Mode (`tuitube_portable_mode.txt`):**
-   - If an empty file named `tuitube_portable_mode.txt` exists in the same directory as the binary or plugin (`<exe_dir>`), TuiTube stores `tuitube.json`, `favlist.json`, and `history.json` inside `<exe_dir>`.
+   - If an empty file named `tuitube_portable_mode.txt` exists in the same directory as the binary or plugin (`<exe_dir>`), TuiTube stores `tuitube.json`, `favlist.json`, and `history.sqlite3` inside `<exe_dir>`.
    - **Standalone binary:** the thumbnail cache (`<exe_dir>/cache/thumbs`) and default downloads (`<exe_dir>/downloads`) also live inside `<exe_dir>`.
    - **`mpv` plugin:** only config/favorites/history move into the plugin folder — the thumbnail cache and default downloads stay in the standard user locations (see table below), since plugin cache/download relocation is not implemented.
    - Release archives intentionally do **not** include `tuitube_portable_mode.txt` so extracting updates does not overwrite user data or fail in read-only install directories (e.g. `C:\Program Files`, `/opt`).
 3. **`mpv` Plugin `script-opts/tuitube.json` (Plugin only):**
    - When running as `tuitube.so` / `tuitube.dll` (without an explicit `tuitube-config_dir` or portable mode), TuiTube checks `mpv`'s resolved `~~/script-opts/tuitube.json` (`~/.config/mpv/script-opts/tuitube.json` on Linux, `%APPDATA%\mpv\script-opts\tuitube.json` on Windows, or `portable_config\script-opts\tuitube.json` for portable `mpv`).
-   - Relative asset paths (`theme_path`, `font`, `mascot`) check that `script-opts/` directory first, while `favlist.json`, `history.json`, and thumbnail cache stay in the standard TuiTube user directories so they remain shared and don't clutter `mpv/script-opts/`.
+   - Relative asset paths (`theme_path`, `font`) check that `script-opts/` directory first, while `favlist.json`, `history.sqlite3`, and thumbnail cache stay in the standard TuiTube user directories so they remain shared and don't clutter `mpv/script-opts/`.
 4. **Standard User Config Directory:**
    - **Linux:** `$XDG_CONFIG_HOME/tuitube/tuitube.json` (if `XDG_CONFIG_HOME` is set) or `~/.config/tuitube/tuitube.json`.
    - **Windows:** `$XDG_CONFIG_HOME/tuitube/tuitube.json` (if set), `%APPDATA%\tuitube\tuitube.json`, or `%USERPROFILE%\AppData\Roaming\tuitube\tuitube.json`.
 5. **Standalone `<exe_dir>/tuitube.json` Fallback:**
    - When no `--config-dir` override and no `tuitube_portable_mode.txt` are active, and `<config_dir>/tuitube.json` does not exist yet, standalone TuiTube falls back to `<exe_dir>/tuitube.json` (such as the starter `tuitube.json` shipped beside `tuitube` / `tuitube.exe`).
-   - `favlist.json` and `history.json` still save to the standard `<config_dir>` so user data stays safe across upgrades.
-   - Relative asset paths (`theme_path`, `font`, `mascot`) also fall back to `<exe_dir>/<relative_path>` when not found in `<config_dir>`.
+   - `favlist.json` and `history.sqlite3` still save to the standard `<config_dir>` so user data stays safe across upgrades.
+   - Relative asset paths (`theme_path`, `font`) also fall back to `<exe_dir>/<relative_path>` when not found in `<config_dir>`.
 6. **Built-in Defaults:** If no `tuitube.json` exists anywhere, built-in defaults are used cleanly.
+
+### Settings panel
+
+Open **Settings** from the toolbar or press **Ctrl+,** when that shortcut is free.
+Each row shows the preference name and its configuration key. Click a value
+box or use **Tab** and **Enter** to open it. For dropdowns, click an option or use
+**Up** and **Down**, then press **Enter**. Type a number for **Font Size** (8–48)
+or **Thumbnail Size** (36–240), then press **Enter** or **Tab** to preview it.
+Use the wheel or **Page Up** and **Page Down** to scroll the panel.
+A history icon next to a value means it differs from the built-in default.
+Click the icon or press **Delete** while the row is focused to preview the
+default for that row. **Unsaved changes** appears when any value differs from
+the settings you opened.
+
+The panel follows the order in the [Settings option reference](#settings-options).
+Theme, UI scale, font size, thumbnail height, watched-video dimming, and extra
+metadata preview immediately. Infinite Scroll and Single-Click to Open apply on
+the next relevant browsing gesture after you close Settings. Playback Quality,
+Video Codec, SponsorBlock, and Save History apply after a successful save.
+
+UI Scale offers Auto and 0.5–3.0 in quarter steps. A hand-entered scale stays as
+written until you adjust the row. Theme offers **Dark**, **Light**, and **Yuuka**.
+A configuration with `"theme": "custom"` shows **Custom** as read-only. Set the
+custom theme and its `theme_path` in `tuitube.json`. If the theme file cannot be
+loaded at startup, TuiTube uses Dark colors and keeps the Custom setting.
+
+**Cancel** restores the values from when you opened Settings. **Escape** first
+closes an open dropdown or discards a number you are typing. Press it again
+to cancel the preview.
+
+**Save** shows the changed values and the full destination path. Review the
+summary, then select **Save changes** to write the file. **Back** or **Escape**
+returns to the live preview. If saving fails, the preview stays active and you
+can retry. If an edited field changed on disk, restart TuiTube to load the latest
+value before editing it again.
+
+| Configuration loaded at startup | Settings save destination |
+| --- | --- |
+| Explicit config directory, portable mode or standard user directory | The selected directory's `tuitube.json`. |
+| mpv `script-opts/tuitube.json` | That exact file, even when shared state is stored elsewhere. |
+| Standalone executable fallback | A new `tuitube.json` in the standard user directory. The prompt shows both paths and the save carries over the fallback's comments and other keys. |
+| Built-in defaults | A new `tuitube.json` in the resolved config directory containing only the preferences you changed. |
+
+Saves preserve unrelated settings, comments and key bindings. Favorites, history,
+playback state and caches keep their existing locations.
 
 ### State, Cache, and Download Locations
 
 | Artifact | Standard Mode (Linux) | Standard Mode (Windows) | Portable Mode |
 | :--- | :--- | :--- | :--- |
-| Config, Favorites, History | `~/.config/tuitube/{tuitube.json,favlist.json,history.json}` | `%APPDATA%\tuitube\{tuitube.json,favlist.json,history.json}` | `<exe_dir>/{tuitube.json,favlist.json,history.json}` |
+| Config, Favorites, History | `~/.config/tuitube/{tuitube.json,favlist.json,history.sqlite3}` | `%APPDATA%\tuitube\{tuitube.json,favlist.json,history.sqlite3}` | `<exe_dir>/{tuitube.json,favlist.json,history.sqlite3}` |
 | Thumbnail Cache | `$XDG_CACHE_HOME/tuitube/thumbs` or `~/.cache/tuitube/thumbs` | `%LOCALAPPDATA%\tuitube\thumbs` | `<exe_dir>/cache/thumbs` *(standalone only — plugin uses the standard location)* |
 | Default Downloads (`download_dir: ""`) | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | `%USERPROFILE%\Downloads` | `<exe_dir>/downloads` *(standalone only — plugin uses the standard location)* |
 
@@ -40,6 +85,12 @@ TuiTube trims thumbnail files to 64 MiB at startup and checks again after every
 32 thumbnail writes. It evicts the oldest writes first. On Linux,
 the desktop player stores mpv reuse state in `player-state.json` beside the
 `thumbs` directory.
+
+### Upgrading watch history
+
+If you use both the standalone app and the mpv plugin, close both and update both before launching either. On first use, TuiTube imports `history.json` from the active config directory into `history.sqlite3`. It keeps the JSON file unchanged as a backup. The import preserves the order of the most recent 500 unique videos and runs even when Save History is off.
+
+If TuiTube reports an import error, keep a backup of the legacy file. Repair it or move it outside the profile, then reopen History or restart TuiTube to retry. Moving a malformed file starts fresh if there is no database history yet. See the [rollback procedure](INSTALLER.md#rolling-back-watch-history) before downgrading after recording new plays.
 
 ---
 
@@ -131,40 +182,78 @@ See [yt-dlp configuration](https://github.com/yt-dlp/yt-dlp#configuration) and t
 
 ## 4. Complete `tuitube.json` Option Reference
 
-All 29 configuration keys are optional; omitted keys keep their built-in defaults.
+All configuration keys are optional. Omitted keys use built-in defaults.
+
+### Settings options
 
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `theme` (**Theme**) | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
+| `scale` (**UI Scale**) | `number` | `0.0` | `0.0` (auto) or `0.5`–`3.0` (parsed up to `8.0`, clamped by UI scale to `[0.5, 3.0]`) | `0.0` uses compositor/DPI scaling (`1.0` fallback). |
+| `font_size` (**Font Size**) | `integer` | `13` | Clamped `[8, 48]` | Base UI font size in logical pixels. |
+| `thumb_size` (**Thumbnail Size**) | `integer` | `72` | Clamped `[36, 240]` | Thumbnail row height in logical pixels (16:9 width derived automatically). |
+| `video_format` (**Playback Quality and Video Codec**) | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"1080p60_avc"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | Both controls share this key. See the format combinations below. Standalone uses `"1080p60"` for an empty setting. The mpv plugin inherits the host format for an empty setting and applies an explicit format when given. |
+| `sponsorblock` (**SponsorBlock**) | `string` | `"auto"` | `"manual"`, `"auto"`, `"off"` | A saved change applies to the next video. Manual shows a skip prompt in mpv. Auto skips sponsors on first encounter and lets you rewind to watch them. Off disables SponsorBlock lookups. Manual and auto send your IP address and a four-character hash prefix of the video ID to SponsorBlock. |
+| `save_history` (**Save History**) | `boolean` | `true` | `true` / `false` | Record future plays in `history.sqlite3`. Existing history stays available. |
+| `infinite_scroll` (**Infinite Scroll**) | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
+| `dim_watched_videos` (**Dim Watched Videos**) | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |
+| `show_extra_metadata` (**Show Extra Metadata**) | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
+| `single_click_select` (**Single-Click to Open**) | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
+
+**Playback Quality** offers Default, 480p, 720p, 1080p, 1080p60, 1440p60, and
+2160p60. The 480p, 720p, and 1080p presets prefer up to 30 fps. The presets
+ending in 60 prefer up to 60 fps. **Video Codec** offers Auto, Prefer AV1,
+Prefer VP9, and Prefer H.264. For example, `"1080p_avc"` displays as 1080p
+and Prefer H.264. Preferred
+codecs fall back to other codecs when unavailable. Downloads also use the
+format preference, subject to the FFmpeg fallback.
+
+Default + Auto inherits the host format in the mpv overlay. External mpv and
+downloads use the 1080p60 preference. Choosing a codec when quality is Default
+selects 1080p60 explicitly. Selecting Default again returns the codec to Auto.
+The two controls preserve the other choice when editing an explicit preset.
+
+A raw yt-dlp selector or any value outside the offered combinations appears as
+**Custom** in both rows. Saving other settings preserves that value. If you
+choose to replace it, the confirmation shows the previous format. With
+`"all_codecs": true`, recognized formats show Auto and codec selection is
+disabled. Raw selectors retain their own behavior.
+
+### Autoplay
+
+| Key | Type | Default | Valid Values / Clamping | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `autoplay` | `boolean` | `false` | `true` / `false` | Startup choice. The Autoplay button in video details saves the current value in `playback-state.json` in the resolved TuiTube config directory. A saved boolean there takes precedence on startup. |
+
+Use the **Autoplay** button beside **Play** or the video’s right-click menu.
+Turning it off lets current videos finish and cancels pending advances.
+Each window advances independently while its originating TuiTube app or F12
+plugin is running.
+
+### Edit tuitube.json directly
+
+TuiTube reads hand-edited settings at startup.
+
+| Key | Type | Default | Valid Values / Clamping | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
+| `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
+| `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
+| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `language` | `string` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | `"auto"` detects OS locale (`GetUserDefaultLocaleName` on Windows; `LC_ALL` / `LC_MESSAGES` / `LANG` on POSIX, fallback `"en"` / `"US"`). Wired into InnerTube `context.client.hl` and `Accept-Language`. |
 | `region` | `string` | `""` | `""`, `"auto"`, or 2-letter ISO-3166 country code (e.g. `"US"`, `"VN"`, `"JP"`) | Overrides `context.client.gl`. When empty or `"auto"`, `gl` is derived from `language` or the OS locale. |
-| `scale` | `number` | `0.0` | `0.0` (auto) or `0.5`–`3.0` (parsed up to `8.0`, clamped by UI scale to `[0.5, 3.0]`) | `0.0` uses compositor/DPI scaling (`1.0` fallback). |
-| `font` | `string` | `""` | Font family name or `.ttf`/`.otf`/`.ttc` file path | Empty uses the platform sans-serif font. Relative paths check `<config_dir>` then `<exe_dir>`. |
-| `font_size` | `integer` | `13` | Clamped `[8, 48]` | Base UI font size in logical pixels. |
-| `thumb_size` | `integer` | `72` | Clamped `[36, 240]` | Thumbnail row height in logical pixels (16:9 width derived automatically). |
-| `playlist_width` | `integer` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels (`Ctrl+]` / `Ctrl+[` adjusts interactively). |
+| `playlist_width` | `integer` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels. Adjust it for the session with `Ctrl+]`, `Ctrl+[`, or the splitter. |
 | `player_path` | `string` | `"mpv"` | Executable name or path (e.g. `"mpv"`, `"mpv.exe"`, `"vlc"`, `"C:\\mpv\\mpv.exe"`) | Used for ordinary desktop playback and for the overlay’s **Open mpv in new window** action. The overlay uses its host for ordinary Play and resolves mpv for a new window if this setting points to VLC. |
 | `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
-| `sponsorblock` | `string` | `"auto"` | `"manual"`, `"auto"`, `"off"` | Manual shows a skip prompt in mpv. Auto skips sponsors on first encounter and lets you rewind to watch them. Off disables SponsorBlock lookups. Manual and auto send your IP address and a four-character hash prefix of the video ID to SponsorBlock. |
-| `ytdlp_path` | `string` | `""` | `""` (auto-detect), `~`/`~/...`, file path, directory path (auto-appends `yt-dlp` / `yt-dlp.exe`), relative path (`<config_dir>` then `<exe_dir>`), or binary name. On Windows JSON, use forward slashes `"C:/Tools/yt-dlp.exe"` or escaped backslashes `"C:\\Tools\\yt-dlp.exe"`. | Used by dependency checks, standalone `mpv` (`--script-opts-append=ytdl_hook-ytdl_path=...`), `mpv` plugin (`loadfile` file-local `script-opts-append`), `Ctrl+S` downloads, and `yt-dlp` search fallback. Non-empty values are strict (no silent fallback to system `yt-dlp` on error). |
-| `video_format` | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"1080p60_avc"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | Plain shorthand lets yt-dlp rank eligible codecs. Standalone uses `"1080p60"` for an empty setting. The mpv plugin inherits the host format for an empty setting and applies an explicit format when given. |
 | `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
 | `all_codecs` | `boolean` | `false` | `true` / `false` | When `false`, an explicit `_avc`, `_vp9` or `_av1` suffix prefers that codec and falls back to any codec. When `true`, yt-dlp ranks eligible codecs even with a suffix. |
-| `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
-| `theme` | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
-| `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
-| `mascot` | `string` | `""` | Path to PNG/JPEG image | Optional mascot artwork displayed on the empty detail view. Relative paths check `<config_dir>` then `<exe_dir>`. |
-| `single_click_select` | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
-| `show_extra_metadata` | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
-| `infinite_scroll` | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
-| `save_history` | `boolean` | `true` | `true` / `false` | Persist watched videos to `history.json`. |
-| `dim_watched_videos` | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |
 | `feed_use_rss` | `boolean` | `true` | `true` / `false` | `true` uses fast YouTube Atom RSS feeds (max 15 items/channel); `false` uses InnerTube `browse` (enables `hide_members_only` in Feed). |
 | `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
 | `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
-| `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
-| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
-| `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
+| `font` | `string` | `""` | Font family name or `.ttf`/`.otf`/`.ttc` file path | Empty uses the platform sans-serif font. Relative paths check `<config_dir>` then `<exe_dir>`. |
+| `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `key_bindings` | `array` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |
+| `ytdlp_path` | `string` | `""` | `""` (auto-detect), `~`/`~/...`, file path, directory path (auto-appends `yt-dlp` / `yt-dlp.exe`), relative path (`<config_dir>` then `<exe_dir>`), or binary name. On Windows JSON, use forward slashes `"C:/Tools/yt-dlp.exe"` or escaped backslashes `"C:\\Tools\\yt-dlp.exe"`. | Used by dependency checks, standalone `mpv` (`--script-opts-append=ytdl_hook-ytdl_path=...`), `mpv` plugin (`loadfile` file-local `script-opts-append`), `Ctrl+S` downloads, and `yt-dlp` search fallback. Non-empty values are strict (no silent fallback to system `yt-dlp` on error). |
 
 ### Note on Language Localization (`language` / `hl`)
 
@@ -247,19 +336,6 @@ Combine zero or more of `CTRL`, `SHIFT`, `ALT`, `SUPER` (case-insensitive), sepa
 - **Named Keys (case-insensitive):** `"SPACE"`, `"ESCAPE"`, `"ENTER"`, `"RETURN"`, `"TAB"`, `"BACKSPACE"`, `"INSERT"`, `"DELETE"`, `"LEFT"`, `"RIGHT"`, `"UP"`, `"DOWN"`, `"PAGEUP"`, `"PAGEDOWN"`, `"HOME"`, `"END"`
 - **Punctuation:** `"'"`, `","`, `"-"`, `"."`, `"/"`, `"?"`, `";"`, `"="`, `"["`, `"]"`, `"\\"`, ``"`"``
 
-
-### Autoplay
-
-Use the **Autoplay** button beside **Play** or the video’s right-click menu.
-Turning it off lets current videos finish and cancels pending advances.
-Each window advances independently while its originating TuiTube app or F12
-plugin is running.
-
-The toggle is off by default and saves its last setting in `playback-state.json`
-in the TuiTube config directory. The standalone app and F12 plugin read that
-setting at startup when they use the same config directory. An existing
-`autoplay` value in `tuitube.json` supplies the initial setting until a toggle has
-been saved.
 
 ### SponsorBlock shortcut
 

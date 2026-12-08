@@ -457,15 +457,15 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->language = tt_strdup("auto");
     cfg->region = tt_strdup("");
-    cfg->scale = 0.0;
+    cfg->scale = CONFIG_DEFAULT_SCALE;
     cfg->font = tt_strdup("");
-    cfg->font_size = 13;
-    cfg->thumb_size = 72;
+    cfg->font_size = CONFIG_DEFAULT_FONT_SIZE;
+    cfg->thumb_size = CONFIG_DEFAULT_THUMB_SIZE;
     cfg->playlist_width = 380;
     cfg->player_path = tt_strdup("mpv");
     cfg->reuse_player = true;
     cfg->autoplay = false;
-    cfg->sponsorblock = SPONSORBLOCK_AUTO;
+    cfg->sponsorblock = CONFIG_DEFAULT_SPONSORBLOCK;
     snprintf(cfg->sponsorblock_key, sizeof(cfg->sponsorblock_key), "F9");
     cfg->ytdlp_path = tt_strdup("");
     cfg->has_ytdlp_path = false;
@@ -473,14 +473,13 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->has_video_format = false;
     cfg->sub_language = tt_strdup("en");
     cfg->has_sub_language = false;
-    cfg->theme_name = tt_strdup("dark");
+    cfg->theme_name = tt_strdup(CONFIG_DEFAULT_THEME);
     cfg->theme_path = tt_strdup("");
-    cfg->mascot = tt_strdup("");
-    cfg->single_click_select = false;
-    cfg->show_extra_metadata = false;
-    cfg->infinite_scroll = false;
-    cfg->save_history = true;
-    cfg->dim_watched_videos = true;
+    cfg->single_click_select = CONFIG_DEFAULT_SINGLE_CLICK;
+    cfg->show_extra_metadata = CONFIG_DEFAULT_EXTRA_METADATA;
+    cfg->infinite_scroll = CONFIG_DEFAULT_INFINITE_SCROLL;
+    cfg->save_history = CONFIG_DEFAULT_SAVE_HISTORY;
+    cfg->dim_watched_videos = CONFIG_DEFAULT_DIM_WATCHED;
     cfg->feed_use_rss = true;
     cfg->max_feed_videos_per_channel = 15;
     cfg->max_feed_age = tt_strdup("1 month");
@@ -491,7 +490,7 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->original_titles = true;
     cfg->download_dir = tt_strdup("");
     add_default_keybindings(cfg);
-    theme_init_builtin(&cfg->theme, "dark");
+    theme_init_builtin(&cfg->theme, CONFIG_DEFAULT_THEME);
     config_resolve_locale(cfg);
 }
 
@@ -568,15 +567,18 @@ bool config_apply_theme(TuiTubeConfig *cfg, const char *theme_name) {
         bool ok = resolved && theme_load_file(&loaded, resolved);
         free(resolved);
         if (!ok) return false;
+        char *copy = tt_strdup("custom");
+        if (!copy) return false;
         cfg->theme = loaded;
         free(cfg->theme_name);
-        cfg->theme_name = tt_strdup("custom");
+        cfg->theme_name = copy;
         return true;
     }
     if (tt_strcasecmp(theme_name, "light") == 0 ||
         tt_strcasecmp(theme_name, "dark") == 0 ||
         tt_strcasecmp(theme_name, "yuuka") == 0) {
         char *copy = tt_strdup(theme_name);
+        if (!copy) return false;
         theme_init_builtin(&cfg->theme, theme_name);
         free(cfg->theme_name);
         cfg->theme_name = copy;
@@ -689,6 +691,61 @@ bool config_save_autoplay(const TuiTubeConfig *cfg) {
     return saved;
 }
 
+#define CONFIG_JSON_FLAGS (YYJSON_READ_ALLOW_TRAILING_COMMAS | YYJSON_READ_ALLOW_COMMENTS)
+
+static yyjson_doc *read_config_object(const char *raw, size_t len) {
+    yyjson_doc *doc = yyjson_read(raw, len, CONFIG_JSON_FLAGS);
+    if (doc && !yyjson_is_obj(yyjson_doc_get_root(doc))) {
+        yyjson_doc_free(doc);
+        return NULL;
+    }
+    return doc;
+}
+
+static const char *const setting_keys[SETTING_COUNT] = {
+    [SETTING_THEME] = "theme", [SETTING_SCALE] = "scale",
+    [SETTING_FONT] = "font_size", [SETTING_THUMB] = "thumb_size",
+    [SETTING_FORMAT] = "video_format", [SETTING_SPONSOR] = "sponsorblock",
+    [SETTING_HISTORY] = "save_history", [SETTING_INFINITE] = "infinite_scroll",
+    [SETTING_DIM] = "dim_watched_videos", [SETTING_METADATA] = "show_extra_metadata",
+    [SETTING_SINGLE_CLICK] = "single_click_select"
+};
+
+static yyjson_doc *copy_settings_baseline(yyjson_val *root) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *object = doc ? yyjson_mut_obj(doc) : NULL;
+    yyjson_doc *copy = NULL;
+    if (object) {
+        yyjson_mut_doc_set_root(doc, object);
+        yyjson_obj_iter iter = yyjson_obj_iter_with(root);
+        yyjson_val *key;
+        bool ok = true;
+        while (ok && (key = yyjson_obj_iter_next(&iter))) {
+            for (int i = 0; i < SETTING_COUNT; i++) {
+                if (!yyjson_equals_str(key, setting_keys[i])) continue;
+                ok = yyjson_mut_obj_add(object, yyjson_mut_str(doc, setting_keys[i]),
+                                      yyjson_val_mut_copy(doc, yyjson_obj_iter_get_val(key)));
+                break;
+            }
+        }
+        if (ok) copy = yyjson_mut_doc_imut_copy(doc, NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    return copy;
+}
+
+static char *load_config_source(TuiTubeConfig *cfg, const char *path,
+                                ConfigSource kind, size_t *len) {
+    TtFileIdentity id;
+    bool accessible = tt_config_file_identity(path, &id);
+    if (accessible && !id.exists) return NULL;
+    cfg->source_path = tt_strdup(path);
+    cfg->source_kind = kind;
+    char *raw = accessible && cfg->source_path ? tt_read_file(path, len) : NULL;
+    cfg->source_invalid = raw == NULL;
+    return raw;
+}
+
 bool config_load(TuiTubeConfig *cfg, const char *cli_config_dir) {
     return config_load_from(cfg, cli_config_dir, NULL);
 }
@@ -696,49 +753,54 @@ bool config_load(TuiTubeConfig *cfg, const char *cli_config_dir) {
 bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
                       const char *override_config_file) {
     config_init_defaults(cfg);
-    tt_resolve_paths(cli_config_dir,
-                     cfg->config_dir, sizeof(cfg->config_dir),
-                     cfg->cache_dir, sizeof(cfg->cache_dir),
-                     &cfg->portable_mode);
+    if (!tt_resolve_paths(cli_config_dir,
+                          cfg->config_dir, sizeof(cfg->config_dir),
+                          cfg->cache_dir, sizeof(cfg->cache_dir),
+                          &cfg->portable_mode)) return false;
     bool saved_autoplay = load_saved_autoplay(cfg);
+    cfg->standard_source_kind = cli_config_dir && cli_config_dir[0] ? CONFIG_SOURCE_EXPLICIT :
+                                cfg->portable_mode ? CONFIG_SOURCE_PORTABLE : CONFIG_SOURCE_STANDARD;
+
+    char *user_path = tt_path_join(cfg->config_dir, "tuitube.json");
+    cfg->save_path = user_path ? tt_absolute_path(user_path) : NULL;
+    free(user_path);
+    if (!cfg->save_path) return false;
 
     size_t len = 0;
     char *raw = NULL;
     if (override_config_file && override_config_file[0]) {
-        raw = tt_read_file(override_config_file, &len);
-        if (raw) {
-            copy_parent_dir(override_config_file, cfg->config_file_dir, sizeof(cfg->config_file_dir));
+        char *path = tt_absolute_path(override_config_file);
+        if (!path) return false;
+        raw = load_config_source(cfg, path, CONFIG_SOURCE_OVERRIDE, &len);
+        if (cfg->source_kind == CONFIG_SOURCE_OVERRIDE) {
+            free(cfg->save_path);
+            cfg->save_path = path;
+            copy_parent_dir(path, cfg->config_file_dir, sizeof(cfg->config_file_dir));
+        } else {
+            free(path);
         }
     }
-    if (!raw) {
-        char *cfg_path = tt_path_join(cfg->config_dir, "tuitube.json");
-        if (!cfg_path) return false;
-        raw = tt_read_file(cfg_path, &len);
-        free(cfg_path);
+    if (cfg->source_kind == CONFIG_SOURCE_DEFAULTS) {
+        raw = load_config_source(cfg, cfg->save_path, cfg->standard_source_kind, &len);
     }
-    if (!raw && (!cli_config_dir || !cli_config_dir[0]) && !cfg->portable_mode) {
+    if (cfg->source_kind == CONFIG_SOURCE_DEFAULTS &&
+        (!cli_config_dir || !cli_config_dir[0]) && !cfg->portable_mode) {
         char exe_dir[PATH_MAX];
         if (tt_get_exe_dir(exe_dir, sizeof(exe_dir))) {
-            char *fallback_path = tt_path_join(exe_dir, "tuitube.json");
-            if (fallback_path) {
-                raw = tt_read_file(fallback_path, &len);
-                free(fallback_path);
-            }
+            char *path = tt_path_join(exe_dir, "tuitube.json");
+            if (path) raw = load_config_source(cfg, path, CONFIG_SOURCE_FALLBACK, &len);
+            free(path);
         }
     }
-    if (!raw) {
-        return true; /* Missing config file -> use defaults cleanly */
-    }
+    if (!raw) return !cfg->source_invalid;
 
-    yyjson_read_flag flags = YYJSON_READ_ALLOW_TRAILING_COMMAS | YYJSON_READ_ALLOW_COMMENTS;
-    yyjson_doc *doc = yyjson_read_opts(raw, len, flags, NULL, NULL);
+    yyjson_doc *doc = read_config_object(raw, len);
     free(raw);
-    if (!doc) {
-        return false;
-    }
-
+    cfg->source_invalid = doc == NULL;
+    if (!doc) return false;
     yyjson_val *root = yyjson_doc_get_root(doc);
-    if (!root || !yyjson_is_obj(root)) {
+    cfg->settings_baseline = copy_settings_baseline(root);
+    if (!cfg->settings_baseline) {
         yyjson_doc_free(doc);
         return false;
     }
@@ -787,7 +849,6 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
     replace_str_field(root, "sub_language", &cfg->sub_language);
     replace_str_field(root, "theme", &cfg->theme_name);
     replace_str_field(root, "theme_path", &cfg->theme_path);
-    replace_str_field(root, "mascot", &cfg->mascot);
 
     read_bool_field(root, "single_click_select", &cfg->single_click_select);
     read_bool_field(root, "show_extra_metadata", &cfg->show_extra_metadata);
@@ -850,12 +911,339 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
     }
 
     yyjson_doc_free(doc);
-
     if (!config_apply_theme(cfg, cfg->theme_name)) {
         theme_init_builtin(&cfg->theme, "dark");
     }
     config_resolve_locale(cfg);
     return true;
+}
+
+static bool settings_error(char *error, size_t cap, const char *message) {
+    snprintf(error, cap, "%s", message);
+    return false;
+}
+
+/* The document has already been validated. Walk the original bytes alongside
+ * yyjson's ordered object iterator so escaped key names are decoded once. */
+static const char *skip_json_trivia(const char *p, const char *end) {
+    while (p < end) {
+        if (isspace((unsigned char)*p)) p++;
+        else if (end - p >= 2 && p[0] == '/' && p[1] == '/') {
+            p += 2;
+            while (p < end && *p != '\r' && *p != '\n') p++;
+        } else if (end - p >= 2 && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (end - p >= 2 && (p[0] != '*' || p[1] != '/')) p++;
+            p = end - p >= 2 ? p + 2 : end;
+        } else break;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p, const char *end) {
+    while (++p < end) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\' && end - p >= 2) p++;
+    }
+    return end;
+}
+
+static const char *skip_json_value(const char *p, const char *end) {
+    if (p < end && *p == '"') return skip_json_string(p, end);
+    size_t depth = 0;
+    while (p < end) {
+        if (depth == 0 && (isspace((unsigned char)*p) || *p == '/' ||
+                          *p == ',' || *p == '}')) break;
+        if (*p == '[' || *p == '{') {
+            depth++;
+        } else if (*p == ']' || *p == '}') {
+            if (--depth == 0) return p + 1;
+        } else if (*p == '"') {
+            p = skip_json_string(p, end);
+            continue;
+        } else if (*p == '/') {
+            const char *after = skip_json_trivia(p, end);
+            if (after == p) return p;
+            p = after;
+            continue;
+        }
+        p++;
+    }
+    return p;
+}
+
+static yyjson_mut_val *setting_value(yyjson_mut_doc *doc, const TuiTubeConfig *cfg,
+                                    SettingField field) {
+    switch (field) {
+        case SETTING_SCALE: return yyjson_mut_real(doc, cfg->scale);
+        case SETTING_FONT: return yyjson_mut_int(doc, cfg->font_size);
+        case SETTING_THEME: return yyjson_mut_str(doc, cfg->theme_name);
+        case SETTING_THUMB: return yyjson_mut_int(doc, cfg->thumb_size);
+        case SETTING_DIM: return yyjson_mut_bool(doc, cfg->dim_watched_videos);
+        case SETTING_FORMAT: return yyjson_mut_str(doc, cfg->has_video_format ? cfg->video_format : "");
+        case SETTING_SPONSOR:
+            return yyjson_mut_str(doc, cfg->sponsorblock == SPONSORBLOCK_AUTO ? "auto" :
+                                      cfg->sponsorblock == SPONSORBLOCK_MANUAL ? "manual" : "off");
+        case SETTING_HISTORY: return yyjson_mut_bool(doc, cfg->save_history);
+        case SETTING_INFINITE: return yyjson_mut_bool(doc, cfg->infinite_scroll);
+        case SETTING_METADATA: return yyjson_mut_bool(doc, cfg->show_extra_metadata);
+        case SETTING_SINGLE_CLICK: return yyjson_mut_bool(doc, cfg->single_click_select);
+        default: return NULL;
+    }
+}
+
+static unsigned count_setting(yyjson_val *root, const char *name, yyjson_val **value) {
+    yyjson_obj_iter iter = yyjson_obj_iter_with(root);
+    unsigned count = 0;
+    yyjson_val *key;
+    *value = NULL;
+    while ((key = yyjson_obj_iter_next(&iter))) {
+        if (yyjson_equals_str(key, name)) {
+            count++;
+            *value = yyjson_obj_iter_get_val(key);
+        }
+    }
+    return count;
+}
+
+bool config_settings_theme_locked(const TuiTubeConfig *cfg) {
+    if (cfg->theme_name && tt_strcasecmp(cfg->theme_name, "custom") == 0) return true;
+    if (!cfg->settings_baseline) return false;
+    yyjson_val *root = yyjson_doc_get_root(cfg->settings_baseline);
+    const char *name = yyjson_get_str(yyjson_obj_get(root, "theme"));
+    return name && tt_strcasecmp(name, "custom") == 0;
+}
+
+bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
+                          const char *raw, size_t len, StrBuf *out,
+                          char *error, size_t cap) {
+    if ((changed & (1u << SETTING_THEME)) && config_settings_theme_locked(cfg)) {
+        return settings_error(error, cap, "Edit the custom theme in tuitube.json.");
+    }
+    yyjson_doc *doc = read_config_object(raw, len);
+    if (!doc) return settings_error(error, cap, "Expected a readable JSON object.");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *baseline = cfg->settings_baseline ? yyjson_doc_get_root(cfg->settings_baseline) : NULL;
+    yyjson_mut_doc *values = yyjson_mut_doc_new(NULL);
+    char *tokens[SETTING_COUNT] = {0};
+    bool ok = false;
+    settings_error(error, cap, "Could not prepare or verify the settings edit.");
+    if (!values) goto done;
+
+    unsigned missing = 0;
+    for (int i = 0; i < SETTING_COUNT; i++) {
+        if (!(changed & (1u << i))) continue;
+        yyjson_val *old, *current;
+        unsigned old_count = count_setting(baseline, setting_keys[i], &old);
+        unsigned current_count = count_setting(root, setting_keys[i], &current);
+        if (old_count > 1) {
+            snprintf(error, cap, "Remove duplicate '%s' entries and restart TuiTube.", setting_keys[i]);
+            goto done;
+        }
+        if (current_count > 1) {
+            snprintf(error, cap, "Remove duplicate '%s' entries and retry.", setting_keys[i]);
+            goto done;
+        }
+        if (old_count != current_count || (old && !yyjson_equals(old, current))) {
+            snprintf(error, cap, "'%s' changed on disk. Restart TuiTube to reload it.", setting_keys[i]);
+            goto done;
+        }
+        if (!current_count) missing |= 1u << i;
+        tokens[i] = yyjson_mut_val_write(setting_value(values, cfg, i), 0, NULL);
+        if (!tokens[i]) goto done;
+    }
+
+    const char *end = raw + len;
+    const char *copied = raw;
+    const char *p = skip_json_trivia(raw, end) + 1;
+    yyjson_obj_iter iter = yyjson_obj_iter_with(root);
+    yyjson_val *key;
+    while ((key = yyjson_obj_iter_next(&iter))) {
+        p = skip_json_trivia(p, end);
+        if (p >= end || *p != '"') goto done;
+        p = skip_json_trivia(skip_json_string(p, end), end);
+        if (p >= end || *p != ':') goto done;
+        const char *start = skip_json_trivia(p + 1, end);
+        p = skip_json_value(start, end);
+        if (p <= start || p >= end) goto done;
+        for (int i = 0; i < SETTING_COUNT; i++) {
+            if (tokens[i] && yyjson_equals_str(key, setting_keys[i])) {
+                if (!sb_append_n(out, copied, (size_t)(start - copied)) ||
+                    !sb_append(out, tokens[i])) goto done;
+                copied = p;
+                break;
+            }
+        }
+        if (yyjson_obj_iter_has_next(&iter)) {
+            p = skip_json_trivia(p, end);
+            if (p >= end || *p != ',') goto done;
+            p++;
+        }
+    }
+
+    if (!sb_append_n(out, copied, (size_t)(p - copied))) goto done;
+    bool comma = yyjson_obj_size(root) != 0;
+    for (int i = 0; i < SETTING_COUNT; i++) {
+        if (!(missing & (1u << i))) continue;
+        if ((comma && !sb_append(out, ", ")) ||
+            !sb_appendf(out, "\"%s\": %s", setting_keys[i], tokens[i])) goto done;
+        comma = true;
+    }
+    if (!sb_append_n(out, p, (size_t)(end - p))) goto done;
+
+    yyjson_doc *verified = read_config_object(out->data, out->len);
+    if (!verified) goto done;
+    ok = true;
+    for (int i = 0; i < SETTING_COUNT && ok; i++) {
+        if (!tokens[i]) continue;
+        yyjson_doc *value = yyjson_read(tokens[i], strlen(tokens[i]), 0);
+        yyjson_val *actual = yyjson_obj_get(yyjson_doc_get_root(verified), setting_keys[i]);
+        ok = value && yyjson_equals(actual, yyjson_doc_get_root(value));
+        yyjson_doc_free(value);
+    }
+    yyjson_doc_free(verified);
+done:
+    for (int i = 0; i < SETTING_COUNT; i++) free(tokens[i]);
+    yyjson_mut_doc_free(values);
+    yyjson_doc_free(doc);
+    if (ok && cap) error[0] = '\0';
+    return ok;
+}
+
+bool config_settings_plan(const TuiTubeConfig *cfg, ConfigSavePlan *plan,
+                          char *error, size_t cap) {
+    *plan = (ConfigSavePlan){.source = cfg->source_path, .destination = cfg->save_path};
+    if (!plan->destination || !tt_config_file_identity(plan->destination, &plan->destination_id)) {
+        return settings_error(error, cap, "Cannot access the destination. Check permissions and retry.");
+    }
+    if (plan->source && !tt_config_file_identity(plan->source, &plan->source_id)) {
+        return settings_error(error, cap, "Cannot access the source. Check permissions and retry.");
+    }
+    plan->create = !plan->destination_id.exists;
+    return true;
+}
+
+static bool same_save_plan(const ConfigSavePlan *a, const ConfigSavePlan *b) {
+    return a->source == b->source && a->destination == b->destination &&
+           tt_same_file_identity(a->source_id, b->source_id) &&
+           tt_same_file_identity(a->destination_id, b->destination_id);
+}
+
+ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
+                                      const ConfigPendingSettings *pending,
+                                      ConfigSavePlan *plan, char *error, size_t cap) {
+    ConfigSavePlan latest;
+    if (!changed || !config_settings_plan(cfg, &latest, error, cap)) return CONFIG_SAVE_ERROR;
+    if (!same_save_plan(plan, &latest)) {
+        *plan = latest;
+        return CONFIG_SAVE_CONFIRM;
+    }
+
+    char *dir = malloc(strlen(cfg->save_path) + 1);
+    if (!dir) {
+        settings_error(error, cap, "Out of memory.");
+        return CONFIG_SAVE_ERROR;
+    }
+    copy_parent_dir(cfg->save_path, dir, strlen(cfg->save_path) + 1);
+    bool have_dir = tt_dir_exists(dir) || (latest.create && tt_mkdir_p(dir, 0700));
+    free(dir);
+    TtFileLock *lock = have_dir ? tt_config_file_lock(cfg->save_path) : NULL;
+    if (!lock) {
+        settings_error(error, cap, "Could not lock the configuration. Check permissions and retry.");
+        return CONFIG_SAVE_ERROR;
+    }
+
+    ConfigSaveResult result = CONFIG_SAVE_ERROR;
+    StrBuf edited;
+    sb_init(&edited);
+    char *raw = NULL, *source = NULL, *format = NULL;
+    yyjson_doc *baseline = NULL;
+    size_t len = 2;
+    if (!config_settings_plan(cfg, &latest, error, cap)) goto done;
+    if (!same_save_plan(plan, &latest)) {
+        *plan = latest;
+        result = CONFIG_SAVE_CONFIRM;
+        goto done;
+    }
+    bool promote = latest.create && cfg->source_kind == CONFIG_SOURCE_FALLBACK;
+    const char *read_path = promote ? latest.source : latest.destination;
+    if (!latest.create || promote) {
+        raw = tt_read_file(read_path, &len);
+        if (!raw) {
+            snprintf(error, cap, "Could not read %s. Check permissions and retry.", read_path);
+            goto done;
+        }
+    }
+    TuiTubeConfig values = *cfg;
+    if (pending) {
+        if (changed & (1u << SETTING_FORMAT)) {
+            format = tt_strdup(pending->video_format);
+            if (!format) {
+                settings_error(error, cap, "Could not prepare the video format.");
+                goto done;
+            }
+            values.video_format = format;
+            values.has_video_format = format[0] != '\0';
+        }
+        if (changed & (1u << SETTING_HISTORY)) values.save_history = pending->save_history;
+        if (changed & (1u << SETTING_SPONSOR)) values.sponsorblock = pending->sponsorblock;
+    }
+    if (!config_edit_settings(&values, changed, raw ? raw : "{}", len, &edited, error, cap)) goto done;
+    yyjson_doc *saved = read_config_object(edited.data, edited.len);
+    if (saved) baseline = copy_settings_baseline(yyjson_doc_get_root(saved));
+    yyjson_doc_free(saved);
+    source = tt_strdup(cfg->save_path);
+    if (!baseline || !source) {
+        settings_error(error, cap, "Could not prepare the saved baseline.");
+        goto done;
+    }
+    if (promote) {
+        size_t check_len = 0;
+        char *check = tt_read_file(read_path, &check_len);
+        bool unchanged = check && check_len == len && memcmp(check, raw, len) == 0;
+        free(check);
+        if (!unchanged) {
+            settings_error(error, cap, "The fallback was edited during save. Retry.");
+            goto done;
+        }
+    }
+    if (!config_settings_plan(cfg, &latest, error, cap)) goto done;
+    if (!same_save_plan(plan, &latest)) {
+        *plan = latest;
+        result = CONFIG_SAVE_CONFIRM;
+        goto done;
+    }
+    if (!tt_replace_config_file(lock, latest.destination_id, raw, len, edited.data, edited.len)) {
+        settings_error(error, cap, "Could not replace the file safely. Check permissions or recent edits and retry.");
+        goto done;
+    }
+    if (format) {
+        free(cfg->video_format);
+        cfg->video_format = format;
+        cfg->has_video_format = values.has_video_format;
+        format = NULL;
+    }
+    cfg->save_history = values.save_history;
+    cfg->sponsorblock = values.sponsorblock;
+    free(cfg->source_path);
+    yyjson_doc_free(cfg->settings_baseline);
+    cfg->source_path = source;
+    cfg->settings_baseline = baseline;
+    cfg->source_invalid = false;
+    if (cfg->source_kind == CONFIG_SOURCE_DEFAULTS || cfg->source_kind == CONFIG_SOURCE_FALLBACK) {
+        cfg->source_kind = cfg->standard_source_kind;
+    }
+    source = NULL;
+    baseline = NULL;
+    result = CONFIG_SAVE_OK;
+done:
+    free(format);
+    yyjson_doc_free(baseline);
+    free(source);
+    free(raw);
+    sb_free(&edited);
+    tt_config_file_unlock(lock);
+    return result;
 }
 
 void config_free(TuiTubeConfig *cfg) {
@@ -869,10 +1257,12 @@ void config_free(TuiTubeConfig *cfg) {
     free(cfg->sub_language);
     free(cfg->theme_name);
     free(cfg->theme_path);
-    free(cfg->mascot);
     free(cfg->max_feed_age);
     free(cfg->download_dir);
     free(cfg->key_bindings);
+    free(cfg->source_path);
+    free(cfg->save_path);
+    yyjson_doc_free(cfg->settings_baseline);
     memset(cfg, 0, sizeof(*cfg));
 }
 

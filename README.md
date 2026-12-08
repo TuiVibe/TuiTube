@@ -38,7 +38,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/inst
 
 The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Run interactively, it first asks what you want to do — install/reinstall, update, or uninstall — then offers the optional extras (mpv plugin, ffmpeg) and confirms a summary before changing anything; Enter accepts the recommended default at every step. Open a new terminal afterwards and run `tuitube`.
 
-**Requirements:** on Windows, nothing — mpv and yt-dlp are bundled. On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`); yt-dlp is fetched automatically. `ffmpeg` is optional; the installer offers to install it for merged high-resolution downloads.
+**Requirements:** On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`). The installer fetches yt-dlp and offers to install ffmpeg for merged high-resolution downloads. The Windows installer includes mpv and yt-dlp.
 
 **Update or remove:**
 
@@ -60,7 +60,9 @@ Grab an archive directly from [GitHub Releases](https://github.com/TuiVibe/TuiTu
 
 - **`tuitube-windows-x64-bundled.zip`** — everything included; extract and run `tuitube.exe`.
 - **`tuitube-windows-x64.zip`** — slim; bring your own mpv and yt-dlp.
-- **`tuitube-linux-x64.tar.gz`** — standalone `tuitube` + `tuitube.so` plugin; bring your own mpv and yt-dlp.
+- **`tuitube-linux-x64.tar.gz`** — standalone `tuitube` and `tuitube.so` plugin. Install mpv and yt-dlp separately.
+
+Both Windows archives include the SQLite DLL. If Linux reports `libsqlite3.so.0` missing during install, update, or launch, install `sqlite` on Arch or `libsqlite3-0` on Debian/Ubuntu, then retry.
 
 Installer flags:
 
@@ -140,43 +142,43 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 | `download_dir` | Where `Ctrl+S` downloads go | system Downloads |
 | `ytdlp_path` | Point at a custom/nightly yt-dlp if YouTube changes break playback | `""` (auto) |
 
-All 29 keys, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
+Configuration options, custom themes, keybinding remapping, and yt-dlp lookup rules: **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**.
 
 To use your YouTube session for Premium formats or paid channel videos, see [YouTube cookie setup](docs/CONFIGURATION.md#youtube-cookie-setup).
 
 **Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder. (For the mpv plugin, the marker moves config/history into the plugin folder, but cache and downloads stay in the standard user locations.)
 
-**Where things live:** config, favorites (`favlist.json`), and history (`history.json`) in the config directory above; thumbnails cached in `~/.cache/tuitube/thumbs` / `%LOCALAPPDATA%\tuitube\thumbs`. The standalone app and the mpv plugin share all of it.
+**Where things live:** config, favorites (`favlist.json`), and history (`history.sqlite3`) in the config directory above; thumbnails cached in `~/.cache/tuitube/thumbs` / `%LOCALAPPDATA%\tuitube\thumbs`. The standalone app and the mpv plugin share history when they use the same config directory. On upgrade, TuiTube imports the existing `history.json` once and keeps it as a backup.
 
 ---
 
 ## Building from source
 
-For contributors and packagers. Requires a C17 compiler and the usual dev libraries (`cairo`, `pango`, `fontconfig`, `libcurl`, `yyjson`, `libjpeg`, `libpng`, plus Wayland bits on Linux — no `libmpv` needed even for the plugin).
+For contributors and packagers. Requires a C17 compiler and the usual dev libraries (`cairo`, `pango`, `fontconfig`, `libcurl`, `yyjson`, `libjpeg`, `libpng`, and SQLite, plus Wayland bits on Linux — no `libmpv` needed even for the plugin).
 
 <details>
 <summary>Dependency install commands (Arch / Debian / Ubuntu / MSYS2)</summary>
 
 **Arch Linux:**
 ```bash
-sudo pacman -S gcc pkgconf wayland wayland-protocols libxkbcommon cairo pango fontconfig curl yyjson libjpeg-turbo libpng mpv yt-dlp wl-clipboard
+sudo pacman -S gcc pkgconf wayland wayland-protocols libxkbcommon cairo pango fontconfig curl yyjson libjpeg-turbo libpng sqlite mpv yt-dlp wl-clipboard
 ```
 
 **Debian / Ubuntu (24.04+):**
 ```bash
 sudo apt install build-essential pkg-config libwayland-bin wayland-protocols \
   libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev libfontconfig-dev \
-  libcurl4-openssl-dev libjpeg-dev libpng-dev mpv yt-dlp wl-clipboard
+  libcurl4-openssl-dev libjpeg-dev libpng-dev libsqlite3-dev mpv yt-dlp wl-clipboard
 # On Debian 13+ / Ubuntu 25.04+, also install libyyjson-dev;
 # on Ubuntu 24.04 LTS, build yyjson from https://github.com/ibireme/yyjson
 ```
 
 **MSYS2 UCRT64 (Windows 10/11):**
 ```bash
-pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils \
+pacman -S --needed make diffutils mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils \
   mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cairo mingw-w64-ucrt-x86_64-pango \
   mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-yyjson \
-  mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libpng
+  mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libpng mingw-w64-ucrt-x86_64-sqlite3
 ```
 
 </details>
@@ -204,4 +206,4 @@ Deep dives:
 
 - **[ikatube](https://chino-chan.gitlab.io/programs.html#s2)** by **chino-chan** — UX, layout, theme, and config inspiration.
 - **[mpv](https://mpv.io/)** & **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — playback, stream extraction, and downloads.
-- **C libraries:** Wayland, libxkbcommon, Cairo, Pango, Fontconfig, libcurl, yyjson, libjpeg-turbo, libpng.
+- **C libraries:** Wayland, libxkbcommon, Cairo, Pango, Fontconfig, libcurl, yyjson, libjpeg-turbo, libpng, SQLite.

@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include "util.h"
 #include "tt_keysyms.h"
 
@@ -20,6 +24,7 @@
 #include <wctype.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -570,7 +575,12 @@ char *tt_read_file(const char *path, size_t *out_len) {
         return NULL;
     }
     size_t n = fread(buf, 1, (size_t)sz, f);
+    bool read_ok = n == (size_t)sz && !ferror(f);
     fclose(f);
+    if (!read_ok) {
+        free(buf);
+        return NULL;
+    }
     buf[n] = '\0';
     if (out_len) *out_len = n;
     return buf;
@@ -637,6 +647,243 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t len) {
     free(tmp);
     return ok;
 #endif
+}
+
+char *tt_absolute_path(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = tt_utf8_to_wide(path);
+    if (!wide) return NULL;
+    DWORD cap = GetFullPathNameW(wide, 0, NULL, NULL);
+    wchar_t *full = cap ? calloc(cap, sizeof(*full)) : NULL;
+    DWORD size = full ? GetFullPathNameW(wide, cap, full, NULL) : 0;
+    char *out = size && size < cap ? tt_wide_to_utf8(full) : NULL;
+    free(full);
+    free(wide);
+    return out;
+#else
+    if (tt_is_abs_path(path)) return tt_strdup(path);
+    char *cwd = getcwd(NULL, 0);
+    char *out = cwd ? tt_path_join(cwd, path) : NULL;
+    free(cwd);
+    return out;
+#endif
+}
+
+bool tt_same_file_identity(TtFileIdentity a, TtFileIdentity b) {
+    return a.exists == b.exists && (!a.exists || (a.device == b.device && a.file == b.file));
+}
+
+#ifdef _WIN32
+static HANDLE open_config_path(const char *path) {
+    wchar_t *wide = tt_utf8_to_wide(path);
+    HANDLE handle = wide ? CreateFileW(wide, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL) : INVALID_HANDLE_VALUE;
+    DWORD error = handle == INVALID_HANDLE_VALUE && wide ? GetLastError() : ERROR_INVALID_NAME;
+    free(wide);
+    if (handle == INVALID_HANDLE_VALUE) SetLastError(error);
+    return handle;
+}
+#endif
+
+bool tt_config_file_identity(const char *path, TtFileIdentity *id) {
+    *id = (TtFileIdentity){0};
+#ifdef _WIN32
+    HANDLE handle = open_config_path(path);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+        wchar_t *wide = tt_utf8_to_wide(path);
+        DWORD attrs = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
+        free(wide);
+        return attrs == INVALID_FILE_ATTRIBUTES;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(handle, &info) &&
+              !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    CloseHandle(handle);
+    if (ok) {
+        *id = (TtFileIdentity){info.dwVolumeSerialNumber,
+                              ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow, true};
+    }
+    return ok;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (errno != ENOENT) return false;
+        return lstat(path, &st) != 0 && errno == ENOENT;
+    }
+    if (!S_ISREG(st.st_mode)) return false;
+    *id = (TtFileIdentity){(uint64_t)st.st_dev, (uint64_t)st.st_ino, true};
+    return true;
+#endif
+}
+
+struct TtFileLock {
+    char *path;
+    char *target;
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    int fd;
+#endif
+};
+
+static char *config_replacement_target(const char *path) {
+#ifdef _WIN32
+    HANDLE handle = open_config_path(path);
+    if (handle == INVALID_HANDLE_VALUE) return tt_absolute_path(path);
+    DWORD cap = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED);
+    wchar_t *wide = cap ? calloc(cap, sizeof(*wide)) : NULL;
+    DWORD size = wide ? GetFinalPathNameByHandleW(handle, wide, cap, FILE_NAME_NORMALIZED) : 0;
+    char *out = size && size < cap ? tt_wide_to_utf8(wide) : NULL;
+    free(wide);
+    CloseHandle(handle);
+    return out;
+#else
+    char *target = realpath(path, NULL);
+    if (target || errno != ENOENT) return target;
+    const char *name = strrchr(path, '/');
+    if (!name) return NULL;
+    char *parent = name == path ? tt_strdup("/") : tt_asprintf("%.*s", (int)(name - path), path);
+    char *resolved = parent ? realpath(parent, NULL) : NULL;
+    target = resolved ? tt_path_join(resolved, name + 1) : NULL;
+    free(resolved);
+    free(parent);
+    return target;
+#endif
+}
+
+void tt_config_file_unlock(TtFileLock *lock) {
+    if (!lock) return;
+#ifdef _WIN32
+    if (lock->handle != INVALID_HANDLE_VALUE) CloseHandle(lock->handle);
+#else
+    if (lock->fd >= 0) close(lock->fd);
+#endif
+    free(lock->path);
+    free(lock->target);
+    free(lock);
+}
+
+TtFileLock *tt_config_file_lock(const char *path) {
+    TtFileLock *lock = calloc(1, sizeof(*lock));
+    if (!lock) return NULL;
+#ifdef _WIN32
+    lock->handle = INVALID_HANDLE_VALUE;
+#else
+    lock->fd = -1;
+#endif
+    lock->path = tt_strdup(path);
+    lock->target = config_replacement_target(path);
+    char *sidecar = lock->target ? tt_asprintf("%s.lock", lock->target) : NULL;
+    bool ok = false;
+    if (lock->path && sidecar) {
+#ifdef _WIN32
+        wchar_t *wide = tt_utf8_to_wide(sidecar);
+        if (wide) {
+            lock->handle = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            OVERLAPPED range = {0};
+            BY_HANDLE_FILE_INFORMATION info;
+            ok = lock->handle != INVALID_HANDLE_VALUE &&
+                 GetFileInformationByHandle(lock->handle, &info) &&
+                 !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                 LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range);
+        }
+        free(wide);
+#else
+        lock->fd = open(sidecar, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        struct stat st;
+        ok = lock->fd >= 0 && fstat(lock->fd, &st) == 0 && S_ISREG(st.st_mode) &&
+             flock(lock->fd, LOCK_EX) == 0;
+#endif
+    }
+    free(sidecar);
+    if (ok) return lock;
+    tt_config_file_unlock(lock);
+    return NULL;
+}
+
+static bool config_file_unchanged(const TtFileLock *lock, TtFileIdentity expected,
+                                  const char *old, size_t old_len) {
+    TtFileIdentity current, target;
+    if (!tt_config_file_identity(lock->path, &current) ||
+        !tt_config_file_identity(lock->target, &target) ||
+        !tt_same_file_identity(current, expected) ||
+        !tt_same_file_identity(target, expected)) return false;
+    if (!expected.exists) return true;
+    size_t len = 0;
+    char *raw = tt_read_file(lock->target, &len);
+    bool ok = raw && len == old_len && memcmp(raw, old, len) == 0;
+    free(raw);
+    return ok;
+}
+
+bool tt_replace_config_file(TtFileLock *lock, TtFileIdentity expected,
+                            const char *old, size_t old_len, const char *data, size_t len) {
+    if (!config_file_unchanged(lock, expected, old, old_len)) return false;
+#ifdef _WIN32
+    wchar_t *target = tt_utf8_to_wide(lock->target);
+    wchar_t *temp = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    static volatile LONG serial;
+    for (int attempt = 0; target && attempt < 32; attempt++) {
+        char *name = tt_asprintf("%s.tmp.%lu.%lu", lock->target,
+            (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&serial));
+        free(temp);
+        temp = name ? tt_utf8_to_wide(name) : NULL;
+        free(name);
+        if (!temp) break;
+        file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    bool ok = file != INVALID_HANDLE_VALUE;
+    if (ok) {
+        DWORD written = 0;
+        ok = len <= UINT32_MAX && WriteFile(file, data, (DWORD)len, &written, NULL) &&
+             written == len && FlushFileBuffers(file);
+        ok = CloseHandle(file) && ok;
+        if (ok) ok = config_file_unchanged(lock, expected, old, old_len);
+        if (ok) {
+            ok = expected.exists ? ReplaceFileW(target, temp, NULL, 0, NULL, NULL) :
+                                   MoveFileExW(temp, target, MOVEFILE_WRITE_THROUGH);
+        }
+        if (!ok) DeleteFileW(temp);
+    }
+    free(temp);
+    free(target);
+#else
+    char *temp = tt_asprintf("%s.tmp.XXXXXX", lock->target);
+    int fd = temp ? mkstemp(temp) : -1;
+    bool ok = fd >= 0;
+    if (ok) {
+        FILE *file = fdopen(fd, "wb");
+        ok = file && fwrite(data, 1, len, file) == len && fflush(file) == 0;
+        if (ok && expected.exists) {
+            struct stat st;
+            struct stat tmp_st;
+            ok = stat(lock->target, &st) == 0 && fstat(fd, &tmp_st) == 0;
+            if (ok && (st.st_uid != tmp_st.st_uid || st.st_gid != tmp_st.st_gid)) {
+                ok = fchown(fd, st.st_uid, st.st_gid) == 0;
+            }
+            if (ok) ok = fchmod(fd, st.st_mode & 0777) == 0;
+        }
+        if (ok) ok = fsync(fd) == 0;
+        if (file) {
+            if (fclose(file) != 0) ok = false;
+        } else {
+            close(fd);
+        }
+        if (ok) ok = config_file_unchanged(lock, expected, old, old_len);
+        if (ok) ok = expected.exists ? rename(temp, lock->target) == 0 :
+                                       link(temp, lock->target) == 0;
+        if (!ok || !expected.exists) unlink(temp);
+    }
+    free(temp);
+#endif
+    return ok;
 }
 
 char *tt_path_join(const char *base, const char *rel) {

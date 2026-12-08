@@ -1,4 +1,5 @@
 #include "config.h"
+#include "history_store.h"
 #include "http.h"
 #include "image.h"
 #include "innertube.h"
@@ -8,8 +9,10 @@
 #include "util.h"
 
 #include <assert.h>
+#include <glib.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +23,8 @@
 #else
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <stddef.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -738,22 +743,20 @@ static void test_model_favlist_and_history_persistence(void) {
                     .original_title = "Caf\xC3\xA9", .author = "Science Channel"};
     snprintf(v2.id, sizeof(v2.id), "vidB");
 
-    assert(history_record(&hl, &v1, 100));
-    assert(history_record(&hl, &v2, 200));
-    assert(history_record(&hl, &v1, 300)); /* moves vidA to front */
+    char dir[PATH_MAX];
+    test_make_temp_dir("tuitube_history", dir, sizeof(dir));
+    HistoryStore *store = history_store_open(dir);
+    assert(store);
+    assert(history_store_record(store, &v1, 100));
+    assert(history_store_record(store, &v2, 200));
+    assert(history_store_record(store, &v1, 300));
+    history_store_close(store);
+    store = history_store_open(dir);
+    assert(store && history_store_load(store, &hl));
     assert(hl.count == 2);
     assert(strcmp(hl.items[0].video_id, "vidA") == 0);
     assert(hl.items[0].watched_at == 300);
     assert(history_contains(&hl, "vidB"));
-
-    char hist_path[PATH_MAX];
-    test_make_temp_file("tuitube_test_hist.json", hist_path, sizeof(hist_path));
-    assert(history_save(&hl, hist_path));
-    history_free(&hl);
-
-    history_init(&hl);
-    assert(history_load(&hl, hist_path));
-    assert(hl.count == 2 && strcmp(hl.items[0].video_id, "vidA") == 0);
 
     MediaList results;
     media_list_init(&results);
@@ -775,10 +778,15 @@ static void test_model_favlist_and_history_persistence(void) {
     media_list_free(&results);
 
     history_free(&hl);
-    test_unlink_file(hist_path);
+    history_store_close(store);
+    char *db_path = tt_path_join(dir, "history.sqlite3");
+    assert(db_path);
+    test_unlink_file(db_path);
+    free(db_path);
+    test_rmdir(dir);
 }
 
-static void test_image_decoding_and_mascot(void) {
+static void test_image_decoding(void) {
     /* Corrupt bytes must return false without aborting */
     const uint8_t garbage[] = {0xFF, 0xD8, 0x00, 0x01, 0x02, 0x03};
     ImageBuffer buf;
@@ -794,7 +802,11 @@ static void test_image_decoding_and_mascot(void) {
     assert(cairo_surface_write_to_png(gen, png_path) == CAIRO_STATUS_SUCCESS);
     cairo_surface_destroy(gen);
 
-    cairo_surface_t *surf = image_load_cairo_file(png_path);
+    size_t png_len = 0;
+    char *png = tt_read_file(png_path, &png_len);
+    assert(png && image_decode_bytes((const uint8_t *)png, png_len, &buf));
+    free(png);
+    cairo_surface_t *surf = image_buffer_to_cairo(&buf);
     assert(surf != NULL);
     assert(cairo_image_surface_get_width(surf) == 2);
     assert(cairo_image_surface_get_height(surf) == 2);
@@ -3536,71 +3548,105 @@ static void test_url_link_rect_geometry(void) {
     g_object_unref(fm);
 }
 
+static gpointer release_history_lock(gpointer data) {
+    g_usleep(20000);
+    assert(sqlite3_exec(data, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
+    return NULL;
+}
+
 static void test_history_original_title_roundtrip(void) {
-    HistoryList hl;
-    history_init(&hl);
+    char dir[PATH_MAX];
+    test_make_temp_dir("tuitube_history", dir, sizeof(dir));
+    char *profile = tt_path_join(dir, "profile caf\xC3\xA9");
+    assert(profile && tt_mkdir_p(profile, 0700));
+    char *legacy_path = tt_path_join(profile, "history.json");
+    char *db_path = tt_path_join(profile, "history.sqlite3");
+    assert(legacy_path && db_path);
 
-    MediaItem v = {0};
-    v.kind = ITEM_VIDEO;
-    snprintf(v.id, sizeof(v.id), "histOrig01");
-    v.title = tt_strdup("Localized history title");
-    v.original_title = tt_strdup("Original history title");
-    v.author = tt_strdup("History Channel");
-    assert(history_record(&hl, &v, 1234));
+    const char *legacy = "[/* old history */ null, {},"
+        "{\"video_id\":\"legacy01\",\"title\":\"Legacy title\",\"author\":\"Old\"},"
+        "{\"video_id\":\"oldest\",\"watched_at\":9223372036854770000},"
+        "{\"video_id\":\"legacy01\",\"title\":\"duplicate\"},]";
+    assert(tt_write_file_atomic(legacy_path, "[bad", 4));
+    assert(!history_store_open(profile)); /* Schema creation must roll back with the import. */
+    assert(tt_write_file_atomic(legacy_path, legacy, strlen(legacy)));
+    HistoryStore *app = history_store_open(profile);
+    HistoryStore *plugin = history_store_open(profile);
+    assert(app && plugin);
+    char *backup = tt_read_file(legacy_path, NULL);
+    assert(backup && strcmp(backup, legacy) == 0);
+    free(backup);
 
-    char hist_path[PATH_MAX];
-    test_make_temp_file("tuitube_test_hist_orig.json", hist_path, sizeof(hist_path));
-    assert(history_save(&hl, hist_path));
-    history_free(&hl);
+    HistoryList hl = {0}, other = {0};
+    assert(history_store_load(app, &hl));
+    assert(history_store_load(plugin, &other));
+    assert(hl.count == 2 && other.count == 2);
+    assert(strcmp(hl.items[0].video_id, "legacy01") == 0);
+    assert(strcmp(hl.items[0].title, "Legacy title") == 0);
+    assert(!hl.items[0].original_title[0]);
+    assert(hl.items[1].watched_at == INT64_C(9223372036854770000));
 
-    history_init(&hl);
-    assert(history_load(&hl, hist_path));
-    assert(hl.count == 1);
-    assert(strcmp(hl.items[0].title, "Localized history title") == 0);
-    assert(hl.items[0].original_title &&
-           strcmp(hl.items[0].original_title, "Original history title") == 0);
-    history_free(&hl);
-    test_unlink_file(hist_path);
+    MediaItem first = {.id = "app", .title = "App"};
+    MediaItem second = {.id = "plugin", .title = "Plugin"};
+    assert(history_store_record(app, &first, 1000));
+    assert(history_store_record(plugin, &second, 1000));
+    bool changed;
+    assert(history_store_fill_original_title(app, second.id, "Original", &changed) && changed);
+    assert(history_store_fill_original_title(plugin, second.id, "Stale", &changed) && !changed);
+    assert(history_store_fill_original_title(app, "missing", "Original", &changed) && !changed);
+    assert(history_store_load(app, &hl) && hl.count == 4);
+    assert(strcmp(hl.items[0].video_id, second.id) == 0 && hl.items[0].watched_at == 1000);
+    assert(strcmp(hl.items[0].original_title, "Original") == 0);
+    assert(strcmp(hl.items[1].video_id, first.id) == 0);
+    assert(history_store_record(plugin, &second, 500));
+    assert(history_store_load(app, &hl) && hl.count == 4);
+    assert(strcmp(hl.items[0].original_title, "Original") == 0 && hl.items[0].watched_at == 500);
 
-    /* Backward compatibility: files without original_title still load. */
-    const char *legacy =
-        "[\n"
-        "  {\"video_id\":\"legacy01\",\"title\":\"Legacy title\",\"author\":\"Old\"}\n"
-        "]\n";
-    assert(tt_write_file_atomic(hist_path, legacy, strlen(legacy)));
-    history_init(&hl);
-    assert(history_load(&hl, hist_path));
-    assert(hl.count == 1 && strcmp(hl.items[0].title, "Legacy title") == 0);
-    assert(hl.items[0].original_title && hl.items[0].original_title[0] == '\0');
-    history_free(&hl);
+    sqlite3 *locker = NULL;
+    assert(sqlite3_open(db_path, &locker) == SQLITE_OK);
+    assert(sqlite3_exec(locker, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK);
+    MediaItem delayed = {.id = "delayed"};
+    assert(!history_store_record(app, &delayed, 1010));
+    assert(history_store_load(plugin, &hl) && hl.count == 4);
+    assert(sqlite3_exec(locker,
+        "INSERT INTO watch_history SELECT 'contender','','','','','','',1010,MAX(recency)+1"
+        " FROM watch_history", NULL, NULL, NULL) == SQLITE_OK);
+    GThread *release = g_thread_new("history-unlock", release_history_lock, locker);
+    assert(history_store_record(app, &delayed, 1010));
+    g_thread_join(release);
+    history_store_close(plugin);
+    plugin = history_store_open(profile);
+    assert(plugin && history_store_load(plugin, &hl) && hl.count == 6);
+    assert(strcmp(hl.items[0].video_id, delayed.id) == 0);
+    assert(strcmp(hl.items[1].video_id, "contender") == 0);
+    assert(history_contains(&hl, first.id) && history_contains(&hl, second.id));
 
-    /* A later play without a resolved original keeps the persisted one. */
+    for (int i = 0; i < HISTORY_MAX_ENTRIES; i++) {
+        MediaItem video = {0};
+        snprintf(video.id, sizeof(video.id), "entry-%d", i);
+        assert(history_store_record(app, &video, 1000));
+    }
+    assert(history_store_fill_original_title(app, second.id, "Evicted", &changed) && !changed);
+    history_store_close(app);
+    history_store_close(plugin);
+    assert(tt_write_file_atomic(legacy_path, "[bad", 4));
+    app = history_store_open(profile); /* Version 1 skips even a broken legacy file. */
+    assert(app && history_store_load(app, &hl));
+    assert(hl.count == HISTORY_MAX_ENTRIES && !history_contains(&hl, first.id));
+    assert(strcmp(hl.items[0].video_id, "entry-499") == 0);
     history_free(&hl);
-    history_init(&hl);
-    MediaItem with_orig = {0};
-    with_orig.kind = ITEM_VIDEO;
-    snprintf(with_orig.id, sizeof(with_orig.id), "keepOrig01");
-    with_orig.title = tt_strdup("Keep localized");
-    with_orig.original_title = tt_strdup("Keep original");
-    assert(history_record(&hl, &with_orig, 1000));
-    assert(history_save(&hl, hist_path));
-    history_free(&hl);
-
-    history_init(&hl);
-    assert(history_load(&hl, hist_path));
-    MediaItem localized_only = {0};
-    localized_only.kind = ITEM_VIDEO;
-    snprintf(localized_only.id, sizeof(localized_only.id), "keepOrig01");
-    localized_only.title = tt_strdup("Keep localized again");
-    assert(history_record(&hl, &localized_only, 2000));
-    assert(hl.items[0].original_title &&
-           strcmp(hl.items[0].original_title, "Keep original") == 0);
-    assert(strcmp(hl.items[0].title, "Keep localized again") == 0);
-    history_free(&hl);
-    test_unlink_file(hist_path);
-    media_item_free_fields(&v);
-    media_item_free_fields(&with_orig);
-    media_item_free_fields(&localized_only);
+    history_free(&other);
+    history_store_close(app);
+    assert(sqlite3_exec(locker, "PRAGMA user_version=2", NULL, NULL, NULL) == SQLITE_OK);
+    assert(!history_store_open(profile));
+    assert(sqlite3_close(locker) == SQLITE_OK);
+    test_unlink_file(legacy_path);
+    test_unlink_file(db_path);
+    test_rmdir(profile);
+    test_rmdir(dir);
+    free(legacy_path);
+    free(db_path);
+    free(profile);
 }
 
 static void test_player_original_title_selection(void) {
@@ -3811,7 +3857,9 @@ static void test_ytdlp_path_resolution_and_mpv_opts(void) {
     assert(tt_write_file_atomic(override_theme, "{}\n", 3));
     assert(config_load_from(&loaded, tmpdir, override_cfg));
     assert(strcmp(loaded.config_dir, tmpdir) == 0);
-    assert(strcmp(loaded.config_file_dir, subdir) == 0);
+    char *absolute_subdir = tt_absolute_path(subdir);
+    assert(absolute_subdir && strcmp(loaded.config_file_dir, absolute_subdir) == 0);
+    free(absolute_subdir);
     assert(strcmp(loaded.resolved_hl, "ja") == 0);
     char *resolved_asset = config_resolve_asset_path(&loaded, "mpv_theme.json");
     assert(resolved_asset != NULL && test_same_file_path(resolved_asset, override_theme));
@@ -3973,6 +4021,355 @@ static void test_ytdlp_path_resolution_and_mpv_opts(void) {
     test_rmdir(tmpdir);
 }
 
+static void assert_settings_file(const char *path, const char *expected) {
+    size_t len;
+    char *raw = tt_read_file(path, &len);
+    assert(raw && len == strlen(expected) && memcmp(raw, expected, len) == 0);
+    free(raw);
+}
+
+static void test_settings_documents(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_settings", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    const char *original =
+        "{\r\n// \"scale\": 42\r\n \"sc\\u0061le\": /*before*/ 1.37,\r\n"
+        " \"key_bindings\": [{\"key\": \"F8\", \"action\": \"copy_url\"}],\r\n"
+        " \"nested\": {\"font_size\": [\"}\\\"\", /* ] */ 90,],},\r\n}\r\n";
+    const char *expected =
+        "{\r\n// \"scale\": 42\r\n \"sc\\u0061le\": /*before*/ 1.5,\r\n"
+        " \"key_bindings\": [{\"key\": \"F8\", \"action\": \"copy_url\"}],\r\n"
+        " \"nested\": {\"font_size\": [\"}\\\"\", /* ] */ 90,],}, \"font_size\": 20,\r\n}\r\n";
+    assert(path && tt_write_file_atomic(path, original, strlen(original)));
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir) && cfg.scale == 1.37);
+    assert(cfg.source_kind == CONFIG_SOURCE_EXPLICIT);
+    assert(strcmp(cfg.source_path, cfg.save_path) == 0);
+    cfg.scale = 1.5;
+    cfg.font_size = 20;
+    unsigned changed = (1u << SETTING_SCALE) | (1u << SETTING_FONT);
+    ConfigSavePlan plan;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)) && !plan.create);
+    assert_settings_file(path, original);
+    assert(config_save_settings(&cfg, changed, NULL, &plan, error, sizeof(error)) == CONFIG_SAVE_OK);
+    assert_settings_file(path, expected);
+    config_free(&cfg);
+    assert(config_load(&cfg, dir) && cfg.scale == 1.5 && cfg.font_size == 20);
+    cfg.scale = 2;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    const char *duplicate = "{\"scale\":1.5,\"sc\\u0061le\":1.5,\"font_size\":20}";
+    assert(tt_write_file_atomic(path, duplicate, strlen(duplicate)));
+    assert(config_save_settings(&cfg, 1u << SETTING_SCALE, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_CONFIRM);
+    assert(config_save_settings(&cfg, 1u << SETTING_SCALE, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_ERROR);
+    assert(strstr(error, "duplicate"));
+    assert_settings_file(path, duplicate);
+    config_free(&cfg);
+
+    const char *broken = "{ // missing brace";
+    assert(tt_write_file_atomic(path, broken, strlen(broken)));
+    assert(!config_load(&cfg, dir) && cfg.source_invalid);
+    cfg.font_size = 19;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, 1u << SETTING_FONT, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_ERROR);
+    assert_settings_file(path, broken);
+    assert(tt_write_file_atomic(path, "{ /*empty*/ }", 13));
+    assert(config_save_settings(&cfg, 1u << SETTING_FONT, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_CONFIRM);
+    assert(config_save_settings(&cfg, 1u << SETTING_FONT, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert_settings_file(path, "{\"font_size\": 19 /*empty*/ }");
+    config_free(&cfg);
+    char *lock = tt_asprintf("%s.lock", path);
+    test_unlink_file(lock);
+    free(lock);
+    test_unlink_file(path);
+#ifndef _WIN32
+    if (geteuid() != 0) {
+        assert(tt_write_file_atomic(path, "{}", 2) && chmod(path, 0000) == 0);
+        assert(!config_load(&cfg, dir) && cfg.source_invalid);
+        assert(cfg.source_kind == CONFIG_SOURCE_EXPLICIT);
+        assert(config_settings_plan(&cfg, &plan, error, sizeof(error)) && !plan.create);
+        cfg.font_size = 19;
+        assert(config_save_settings(&cfg, 1u << SETTING_FONT, NULL, &plan, error, sizeof(error)) ==
+               CONFIG_SAVE_ERROR);
+        assert(strstr(error, path));
+        assert(chmod(path, 0600) == 0);
+        assert_settings_file(path, "{}");
+        char *unreadable_lock = tt_asprintf("%s.lock", path);
+        test_unlink_file(unreadable_lock);
+        free(unreadable_lock);
+        test_unlink_file(path);
+        config_free(&cfg);
+    }
+#endif
+    free(path);
+    test_rmdir(dir);
+}
+
+static void test_settings_promoted_fields(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_promoted_settings", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    const char *original = "{/*keep*/ \"show_extra_metadata\":false, \"extra\":{\"keep\":true}}";
+    const char *expected = "{/*keep*/ \"show_extra_metadata\":true, \"extra\":{\"keep\":true}, "
+                           "\"video_format\": \"1080p60\", \"sponsorblock\": \"manual\", "
+                           "\"save_history\": false, \"infinite_scroll\": true, \"single_click_select\": true}";
+    assert(path && tt_write_file_atomic(path, original, strlen(original)));
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir));
+    assert(!cfg.has_video_format && cfg.save_history && cfg.sponsorblock == SPONSORBLOCK_AUTO);
+    ConfigPendingSettings pending = {
+        .video_format = "1080p60", .sponsorblock = SPONSORBLOCK_MANUAL, .save_history = false,
+    };
+    cfg.show_extra_metadata = cfg.infinite_scroll = cfg.single_click_select = true;
+    unsigned changed = (1u << SETTING_FORMAT) | (1u << SETTING_SPONSOR) |
+                       (1u << SETTING_HISTORY) | (1u << SETTING_INFINITE) |
+                       (1u << SETTING_METADATA) | (1u << SETTING_SINGLE_CLICK);
+    ConfigSavePlan plan;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, changed, &pending, &plan, error, sizeof(error)) == CONFIG_SAVE_OK);
+    assert(cfg.has_video_format && !cfg.save_history && cfg.sponsorblock == SPONSORBLOCK_MANUAL);
+    assert_settings_file(path, expected);
+    config_free(&cfg);
+
+    const char *formats[] = {"720p_avc", "720p_vp9", "1080p60_av1", ""};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        assert(config_load(&cfg, dir));
+        assert(cfg.show_extra_metadata && cfg.infinite_scroll && cfg.single_click_select);
+        assert(!cfg.save_history && cfg.sponsorblock == SPONSORBLOCK_MANUAL);
+        pending.video_format = formats[i];
+        assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+        assert(config_save_settings(&cfg, 1u << SETTING_FORMAT, &pending, &plan,
+                                    error, sizeof(error)) == CONFIG_SAVE_OK);
+        config_free(&cfg);
+        assert(config_load(&cfg, dir));
+        assert(cfg.has_video_format == (formats[i][0] != '\0') &&
+               strcmp(cfg.video_format, formats[i]) == 0);
+        config_free(&cfg);
+    }
+
+    const char *external = "{\"video_format\":\"bv[vcodec^=avc1]/b\",\"save_history\":true}";
+    assert(config_load(&cfg, dir) && !cfg.save_history);
+    assert(tt_write_file_atomic(path, external, strlen(external)));
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    pending.video_format = "2160p60_av1";
+    pending.sponsorblock = SPONSORBLOCK_OFF;
+    assert(config_save_settings(&cfg, changed, &pending, &plan, error, sizeof(error)) == CONFIG_SAVE_ERROR);
+    assert(!cfg.has_video_format && !cfg.save_history && cfg.sponsorblock == SPONSORBLOCK_MANUAL);
+    assert_settings_file(path, external);
+    config_free(&cfg);
+
+    assert(config_load(&cfg, dir));
+    cfg.infinite_scroll = true;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, 1u << SETTING_INFINITE, NULL, &plan,
+                                error, sizeof(error)) == CONFIG_SAVE_OK);
+    assert_settings_file(path, "{\"video_format\":\"bv[vcodec^=avc1]/b\",\"save_history\":true, "
+                               "\"infinite_scroll\": true}");
+    config_free(&cfg);
+    char *lock = tt_asprintf("%s.lock", path);
+    test_unlink_file(lock);
+    free(lock);
+    test_unlink_file(path);
+    free(path);
+    test_rmdir(dir);
+}
+
+static void test_settings_custom_theme_is_read_only(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_settings_custom", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    char *lock = tt_asprintf("%s.lock", path);
+    const char *original =
+        "{/* manual theme */\"theme\":\"CuStOm\",\"theme_path\":\"missing-theme.json\",\"font_size\":16}";
+    assert(path && lock && tt_write_file_atomic(path, original, strlen(original)));
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir));
+    assert(strcmp(cfg.theme_name, "CuStOm") == 0 && config_settings_theme_locked(&cfg));
+    Theme dark;
+    theme_init_builtin(&dark, "dark");
+    assert(cfg.theme.base.bg.r == dark.base.bg.r && cfg.theme.base.bg.g == dark.base.bg.g &&
+           cfg.theme.base.bg.b == dark.base.bg.b && cfg.theme.base.bg.a == dark.base.bg.a);
+
+    assert(config_apply_theme(&cfg, "light") && config_settings_theme_locked(&cfg));
+    ConfigSavePlan plan;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, 1u << SETTING_THEME, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_ERROR);
+    assert_settings_file(path, original);
+    cfg.font_size = 20;
+    assert(config_save_settings(&cfg, 1u << SETTING_FONT, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert_settings_file(path,
+        "{/* manual theme */\"theme\":\"CuStOm\",\"theme_path\":\"missing-theme.json\",\"font_size\":20}");
+    config_free(&cfg);
+    assert(config_load(&cfg, dir) && config_settings_theme_locked(&cfg) && cfg.font_size == 20);
+    config_free(&cfg);
+    test_unlink_file(lock);
+    test_unlink_file(path);
+    free(lock);
+    free(path);
+    test_rmdir(dir);
+}
+
+static void test_settings_destinations_and_conflicts(void) {
+    char dir[PATH_MAX], elsewhere[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_settings_state", dir, sizeof(dir));
+    test_make_temp_dir("tuitube_settings_override", elsewhere, sizeof(elsewhere));
+    char *user = tt_path_join(dir, "tuitube.json");
+    char *override = tt_path_join(elsewhere, "tuitube.json");
+    assert(user && override);
+    TuiTubeConfig cfg, other;
+    ConfigSavePlan plan, other_plan;
+    assert(config_load(&cfg, dir) && cfg.source_kind == CONFIG_SOURCE_DEFAULTS);
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)) && plan.create);
+    cfg.thumb_size = 90;
+    assert(config_save_settings(&cfg, 1u << SETTING_THUMB, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert_settings_file(user, "{\"thumb_size\": 90}");
+    config_free(&cfg);
+
+    const char *original = "{/* keep */\"scale\":1,\"font_size\":16}";
+    assert(tt_write_file_atomic(override, original, strlen(original)));
+    assert(config_load_from(&cfg, dir, override));
+    assert(config_load_from(&other, dir, override));
+    char *absolute_override = tt_absolute_path(override);
+    assert(absolute_override && cfg.source_kind == CONFIG_SOURCE_OVERRIDE &&
+           strcmp(cfg.save_path, absolute_override) == 0);
+    free(absolute_override);
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_settings_plan(&other, &other_plan, error, sizeof(error)));
+    cfg.scale = 2;
+    other.font_size = 18;
+    assert(config_save_settings(&cfg, 1u << SETTING_SCALE, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert(config_save_settings(&other, 1u << SETTING_FONT, NULL, &other_plan, error, sizeof(error)) ==
+           CONFIG_SAVE_CONFIRM);
+    other.scale = 3;
+    assert(config_save_settings(&other, (1u << SETTING_SCALE) | (1u << SETTING_FONT),
+                                NULL, &other_plan, error, sizeof(error)) == CONFIG_SAVE_ERROR);
+    assert(strstr(error, "changed on disk"));
+    assert(config_save_settings(&other, 1u << SETTING_FONT, NULL, &other_plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert_settings_file(override, "{/* keep */\"scale\":2.0,\"font_size\":18}");
+    assert_settings_file(user, "{\"thumb_size\": 90}");
+    config_free(&cfg);
+    config_free(&other);
+
+    test_unlink_file(user);
+    assert(config_load_from(&cfg, dir, override));
+    cfg.source_kind = CONFIG_SOURCE_FALLBACK;
+    free(cfg.save_path);
+    cfg.save_path = tt_strdup(user);
+    cfg.dim_watched_videos = false;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)) && plan.create);
+    assert(config_save_settings(&cfg, 1u << SETTING_DIM, NULL, &plan, error, sizeof(error)) ==
+           CONFIG_SAVE_OK);
+    assert_settings_file(user, "{/* keep */\"scale\":2.0,\"font_size\":18, \"dim_watched_videos\": false}");
+    assert_settings_file(override, "{/* keep */\"scale\":2.0,\"font_size\":18}");
+    config_free(&cfg);
+    char *lock = tt_asprintf("%s.lock", user);
+    test_unlink_file(lock);
+    free(lock);
+    lock = tt_asprintf("%s.lock", override);
+    test_unlink_file(lock);
+    free(lock);
+    test_unlink_file(user);
+    test_unlink_file(override);
+    free(user);
+    free(override);
+    test_rmdir(dir);
+    test_rmdir(elsewhere);
+}
+
+#ifndef _WIN32
+static void test_settings_coordinated_replacement(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_settings_race", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    char *target = tt_path_join(dir, "private.json");
+    char *lock_path = tt_asprintf("%s.lock", target);
+    const char *original = "{\"scale\":1,\"font_size\":16}";
+    assert(path && target && lock_path && tt_write_file_atomic(target, original, strlen(original)));
+    assert(chmod(target, 0600) == 0 && symlink("private.json", path) == 0);
+
+    TuiTubeConfig cfg;
+    ConfigSavePlan plan;
+    assert(config_load(&cfg, dir) && config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    TtFileLock *lock = tt_config_file_lock(path);
+    assert(lock);
+    pid_t fail = fork();
+    assert(fail >= 0);
+    if (fail == 0) {
+        struct rlimit limit = {1, 1};
+        assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR && setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        assert(!tt_replace_config_file(lock, plan.destination_id, original, strlen(original),
+                                       "longer than one byte", 20));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(fail, &status, 0) == fail && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    tt_config_file_unlock(lock);
+    assert_settings_file(path, original);
+
+    for (int same = 0; same <= 1; same++) {
+        int start[2];
+        assert(pipe(start) == 0);
+        pid_t children[2];
+        for (int i = 0; i < 2; i++) {
+            children[i] = fork();
+            assert(children[i] >= 0);
+            if (!children[i]) {
+                close(start[1]);
+                char token;
+                assert(read(start[0], &token, 1) == 1);
+                close(start[0]);
+                cfg.scale = 1.5 + 0.5 * i;
+                cfg.font_size = 19;
+                unsigned changed = 1u << (same || i == 0 ? SETTING_SCALE : SETTING_FONT);
+                ConfigSaveResult result = config_save_settings(&cfg, changed, NULL, &plan,
+                                                               error, sizeof(error));
+                if (result == CONFIG_SAVE_CONFIRM) {
+                    result = config_save_settings(&cfg, changed, NULL, &plan, error, sizeof(error));
+                }
+                if (result == CONFIG_SAVE_OK) _exit(0);
+                assert(same && result == CONFIG_SAVE_ERROR && strstr(error, "changed on disk"));
+                _exit(1);
+            }
+        }
+        close(start[0]);
+        assert(write(start[1], "xx", 2) == 2);
+        close(start[1]);
+        int failures = 0;
+        for (int i = 0; i < 2; i++) {
+            assert(waitpid(children[i], &status, 0) == children[i] && WIFEXITED(status));
+            failures += WEXITSTATUS(status);
+        }
+        assert(failures == same);
+        struct stat st;
+        assert(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+        assert(stat(target, &st) == 0 && (st.st_mode & 0777) == 0600);
+        TuiTubeConfig saved;
+        assert(config_load(&saved, dir));
+        assert(saved.font_size == (same ? 16 : 19));
+        assert(saved.scale == 1.5 || (same && saved.scale == 2.0));
+        config_free(&saved);
+        assert(tt_write_file_atomic(target, original, strlen(original)) && chmod(target, 0600) == 0);
+        assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    }
+
+    config_free(&cfg);
+    assert(unlink(path) == 0 && unlink(target) == 0 && unlink(lock_path) == 0);
+    assert(rmdir(dir) == 0);
+    free(path);
+    free(target);
+    free(lock_path);
+}
+#endif
+
 int main(void) {
     RUN_TEST(test_util_utf8_and_entities);
     RUN_TEST(test_search_params_encoding);
@@ -3981,10 +4378,17 @@ int main(void) {
     RUN_TEST(test_browse_alerts_and_ytdlp_title);
     RUN_TEST(test_rss_and_feed_filtering);
     RUN_TEST(test_config_theme_and_keybindings);
+    RUN_TEST(test_settings_documents);
+    RUN_TEST(test_settings_promoted_fields);
+    RUN_TEST(test_settings_custom_theme_is_read_only);
+    RUN_TEST(test_settings_destinations_and_conflicts);
+#ifndef _WIN32
+    RUN_TEST(test_settings_coordinated_replacement);
+#endif
     RUN_TEST(test_player_format_mapping);
     RUN_TEST(test_player_utf8_validation);
     RUN_TEST(test_model_favlist_and_history_persistence);
-    RUN_TEST(test_image_decoding_and_mascot);
+    RUN_TEST(test_image_decoding);
     RUN_TEST(test_wcag_themes_and_default_dark);
     RUN_TEST(test_new_keybindings_and_formatting);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);

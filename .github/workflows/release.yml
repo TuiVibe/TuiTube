@@ -33,7 +33,7 @@ jobs:
             libwayland-bin wayland-protocols \
             libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev \
             libfontconfig-dev libcurl4-openssl-dev \
-            libjpeg-dev libpng-dev
+            libjpeg-dev libpng-dev libsqlite3-dev
           git clone --depth 1 https://github.com/ibireme/yyjson.git /tmp/yyjson
           # yyjson is linked statically into release binaries. Building it with
           # per-function/data sections lets the final link's --gc-sections discard
@@ -60,6 +60,9 @@ jobs:
           make release TT_VERSION="$TAG"
           make test
           ./tuitube --help
+          for binary in ./tuitube ./tuitube.so; do
+            ldd "$binary" | grep -E "libsqlite3[.]so[^ ]* => /"
+          done
           test "$(./tuitube --version)" = "TuiTube $TAG"
 
       # The installer suite is the safety contract for everything users run after
@@ -76,7 +79,7 @@ jobs:
           cp tuitube tuitube.so README.md LICENSE dist/tuitube-linux-x64/
           cp assets/tuitube-256.png dist/tuitube-linux-x64/tuitube.png
           cp examples/tuitube.json dist/tuitube-linux-x64/tuitube.json
-          cp docs/CONFIGURATION.md dist/tuitube-linux-x64/docs/CONFIGURATION.md
+          cp docs/CONFIGURATION.md docs/INSTALLER.md dist/tuitube-linux-x64/docs/
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-linux-x64/examples/
           tar -C dist -czf dist/tuitube-linux-x64.tar.gz tuitube-linux-x64
           mkdir -p dist/linux-verify
@@ -104,6 +107,7 @@ jobs:
           update: true
           install: >-
             make
+            diffutils
             zip
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
@@ -114,6 +118,7 @@ jobs:
             mingw-w64-ucrt-x86_64-yyjson
             mingw-w64-ucrt-x86_64-libjpeg-turbo
             mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-sqlite3
 
       - name: Lint, build, and test
         run: |
@@ -143,7 +148,7 @@ jobs:
           cp tuitube.exe tuitube.dll tuitube-plugin.dll README.md LICENSE dist/tuitube-windows-x64/
           cp assets/tuitube.ico dist/tuitube-windows-x64/tuitube.ico
           cp examples/tuitube.json dist/tuitube-windows-x64/tuitube.json
-          cp docs/CONFIGURATION.md dist/tuitube-windows-x64/docs/CONFIGURATION.md
+          cp docs/CONFIGURATION.md docs/INSTALLER.md dist/tuitube-windows-x64/docs/
           cp examples/tuitube.json examples/sample_theme.json dist/tuitube-windows-x64/examples/
           ldd ./tuitube.exe ./tuitube.dll ./tuitube-plugin.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r cp -t dist/tuitube-windows-x64/
           # Include the payload loaded by tuitube.dll and its runtime imports.
@@ -151,6 +156,12 @@ jobs:
             printf '%s\n' tuitube-plugin.dll
             ldd ./tuitube.dll ./tuitube-plugin.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r -n1 basename
           } | sort -u > dist/tuitube-windows-x64/PLUGIN-DEPS.txt
+          test -s dist/tuitube-windows-x64/libsqlite3-0.dll
+          grep -Fxiq libsqlite3-0.dll dist/tuitube-windows-x64/PLUGIN-DEPS.txt
+          objdump -p ./tuitube.exe | grep -i 'DLL Name: libsqlite3-0.dll'
+          objdump -p ./tuitube-plugin.dll | grep -i 'DLL Name: libsqlite3-0.dll'
+          if objdump -p ./tuitube.dll | grep -i 'DLL Name: libsqlite3-0.dll'; then exit 1; fi
+          env PATH="/c/Windows/System32:/c/Windows" ./dist/tuitube-windows-x64/tuitube.exe --help
           (cd dist && zip -r9 tuitube-windows-x64.zip tuitube-windows-x64)
 
           cp -a dist/tuitube-windows-x64 dist/tuitube-windows-x64-bundled
@@ -235,7 +246,7 @@ jobs:
                upstream YouTube changes occur.
 
           3. MSYS2 UCRT64 Runtime Libraries (*.dll)
-             - Cairo, Pango, HarfBuzz, GLib, libcurl, yyjson, libjpeg-turbo, libpng,
+             - Cairo, Pango, HarfBuzz, GLib, libcurl, yyjson, libjpeg-turbo, libpng, SQLite,
                and their transitive dependencies from MSYS2 UCRT64 (https://www.msys2.org/).
           EOF
 
@@ -427,7 +438,7 @@ jobs:
           - **Original Titles & Descriptions (`original_titles`, default `true`):** Restores uploader-original titles and selected video descriptions via neutral `youtubei/v1/player` and `/oembed` lookups with race-free caching, 3-tier `HttpPool` job priority (interactive requests ahead of background original-title jobs and thumbnails), and detail-request cancellation. Set `"original_titles": false` to opt back into localized text everywhere (lists, detail pane, History/Favorites, and player titles).
           - **Clickable Description Links & Copy Description:** Plain HTTP(S), `www.`, and conservative bare-domain URLs in the detail description are underlined with cached layout hit-testing and open in your default browser on click; truncated `...` tokens and oversized (>2048-byte) tokens are ignored. **Copy Description** copies the exact description displayed.
           - **Relative Publish Age & Channel Pill Polish:** Video rows show YouTube's localized relative publish age (e.g. `"20 minutes ago"`, `"3 days ago"`) right-aligned beside the channel name while keeping full absolute publish dates in the detail pane, and long channel names truncate cleanly with ellipsis inside the clickable author pill.
-          - **Search, Feeds, History & Downloads:** InnerTube v1 search/browse with sort/type/live filters, Channel **Videos**/**Live** tabs, direct URL & `@handle` resolution, Atom RSS (or InnerTube) Subscription Feed, Favorites (`favlist.json`), Watch History (`history.json`), `"hide_members_only"` filtering, and non-blocking `yt-dlp` downloads (`Ctrl+S`).
+          - **Search, Feeds, History & Downloads:** InnerTube v1 search/browse with sort/type/live filters, Channel **Videos**/**Live** tabs, direct URL & `@handle` resolution, Atom RSS (or InnerTube) Subscription Feed, Favorites (`favlist.json`), Watch History (`history.sqlite3`, imported automatically from `history.json`), `"hide_members_only"` filtering, and non-blocking `yt-dlp` downloads (`Ctrl+S`).
 
           > [!NOTE]
           > **Which Windows Archive Should You Download?**
@@ -439,8 +450,8 @@ jobs:
           > - **Windows (`scoop`):** `scoop install mpv yt-dlp ffmpeg`
           > - **Windows (direct downloads):** [mpv (shinchiro builds)](https://github.com/shinchiro/mpv-winbuild-cmake/releases) ([mpv.io](https://mpv.io/installation/)), [yt-dlp (`yt-dlp.exe`)](https://github.com/yt-dlp/yt-dlp/releases/latest), and optional [FFmpeg](https://www.gyan.dev/ffmpeg/builds/).
           > - **Windows (local / portable):** Place `mpv.exe` & `yt-dlp.exe` beside `tuitube.exe`, or place `yt-dlp.exe` in `%APPDATA%\tuitube\` (works for both standalone and the `mpv` plugin).
-          > - **Arch Linux:** `sudo pacman -S mpv yt-dlp ffmpeg`
-          > - **Debian / Ubuntu:** `sudo apt install mpv yt-dlp ffmpeg`
+          > - **Arch Linux:** `sudo pacman -S mpv yt-dlp ffmpeg sqlite`
+          > - **Debian / Ubuntu:** `sudo apt install mpv yt-dlp ffmpeg libsqlite3-0`
           > - **Linux (local / no `PATH` edit):** Download [yt-dlp (`yt-dlp_linux`)](https://github.com/yt-dlp/yt-dlp/releases/latest), run `chmod +x`, and place it as `yt-dlp` beside `./tuitube` or in `~/.config/tuitube/yt-dlp` (works for both standalone and `tuitube.so`), or set `"ytdlp_path"` in `tuitube.json`.
 
           ### Included Bundles

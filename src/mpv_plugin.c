@@ -605,7 +605,7 @@ static bool host_string(WaylandApp *wl, const char *name, char *out, size_t cap)
     return true;
 }
 
-static bool host_playback_sample(void *ctx, PlayerPlayback *out) {
+static bool host_playback_sample(void *ctx, PlayerPlayback *out, bool sponsor_fields) {
     WaylandApp *wl = ctx;
     int64_t count = 0, position = -1;
     int eof = 0;
@@ -625,7 +625,7 @@ static bool host_playback_sample(void *ctx, PlayerPlayback *out) {
     out->eof = eof != 0;
     out->loaded = mpv_get_property(wl->mpv, "time-pos", MPV_FORMAT_DOUBLE, &time_pos) >= 0;
     out->position = out->loaded ? time_pos : NAN;
-    if (wl->app->cfg.sponsorblock != SPONSORBLOCK_OFF) {
+    if (sponsor_fields) {
         int flag = 0;
         mpv_get_property(wl->mpv, "duration", MPV_FORMAT_DOUBLE, &out->duration);
         out->paused = mpv_get_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &flag) < 0 || flag;
@@ -741,7 +741,7 @@ static void host_sponsor_markers(void *ctx, const SponsorSegments *segments, dou
                 values[i] = (mpv_node){.format = MPV_FORMAT_NODE_MAP, .u.list = &rows[i].map};
             }
             PlayerPlayback current = {0};
-            if (host_playback_sample(wl, &current) && current.entry == entry) {
+            if (host_playback_sample(wl, &current, false) && current.entry == entry) {
                 mpv_node_list array = {.num = (int)merged_count, .values = values};
                 mpv_node result = {.format = MPV_FORMAT_NODE_ARRAY, .u.list = &array};
                 mpv_set_property(wl->mpv, "chapter-list", MPV_FORMAT_NODE, &result);

@@ -91,6 +91,23 @@ bool tt_file_exists(const char *path);
 bool tt_dir_exists(const char *path);
 char *tt_read_file(const char *path, size_t *out_len);
 bool tt_write_file_atomic(const char *path, const void *data, size_t len);
+
+typedef struct {
+    uint64_t device, file;
+    bool exists;
+} TtFileIdentity;
+
+typedef struct TtFileLock TtFileLock;
+
+char *tt_absolute_path(const char *path);
+bool tt_config_file_identity(const char *path, TtFileIdentity *id);
+bool tt_same_file_identity(TtFileIdentity a, TtFileIdentity b);
+TtFileLock *tt_config_file_lock(const char *path);
+void tt_config_file_unlock(TtFileLock *lock);
+bool tt_replace_config_file(TtFileLock *lock, TtFileIdentity expected,
+                            const char *old, size_t old_len,
+                            const char *data, size_t len);
+
 bool tt_is_abs_path(const char *path);
 char *tt_path_join(const char *base, const char *rel);
 void tt_sanitize_filename(const char *key, char *out, size_t out_cap);

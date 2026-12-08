@@ -23,7 +23,6 @@ typedef struct ThumbCache ThumbCache;
 bool image_decode_bytes(const uint8_t *data, size_t len, ImageBuffer *out);
 void image_buffer_free(ImageBuffer *buf);
 cairo_surface_t *image_buffer_to_cairo(ImageBuffer *buf);
-cairo_surface_t *image_load_cairo_file(const char *path);
 
 void image_resolve_thumb_url(ItemKind kind, const char *id, const char *raw_url,
                              char *out, size_t out_cap);

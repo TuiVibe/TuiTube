@@ -47,6 +47,7 @@ typedef enum {
     ICON_STAR_FILLED,
     ICON_HISTORY,
     ICON_HELP,
+    ICON_SETTINGS,
     ICON_PLAY,
     ICON_DOWNLOAD,
     ICON_CHANNEL,
@@ -71,6 +72,7 @@ typedef enum {
     HIT_BTN_FAVS,
     HIT_BTN_HISTORY,
     HIT_BTN_HELP,
+    HIT_BTN_SETTINGS,
     HIT_BTN_SORT,
     HIT_BTN_TYPE,
     HIT_BTN_LIVE,
@@ -140,7 +142,7 @@ typedef struct {
     Rect csd_bar, csd_min, csd_max, csd_close;
     Rect toolbar, toolbar_sep;
     Rect btn_back, search_box, btn_search_clear;
-    Rect btn_go, btn_filters, btn_feed, btn_favs, btn_history, btn_help;
+    Rect btn_go, btn_filters, btn_feed, btn_favs, btn_history, btn_help, btn_settings;
     Rect filter_bar, btn_sort, btn_type, btn_live;
     Rect left_pane, left_header, btn_chan_videos, btn_chan_live, btn_next_page, list_area, scrollbar;
     Rect btn_retry;
@@ -152,6 +154,46 @@ typedef struct {
     Rect status_bar;
     Rect help_modal_box, help_close_btn;
 } Layout;
+
+typedef enum { SETTINGS_CLOSED, SETTINGS_PREVIEW, SETTINGS_CONFIRM, SETTINGS_SAVED } SettingsMode;
+
+typedef enum {
+    ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_QUALITY, ROW_CODEC,
+    ROW_SPONSOR, ROW_HISTORY, ROW_INFINITE, ROW_DIM, ROW_METADATA,
+    ROW_SINGLE_CLICK, ROW_COUNT
+} SettingsRow;
+
+typedef struct {
+    double scale;
+    int font, thumb;
+    char *theme;
+    int options[ROW_COUNT];
+} SettingsValues;
+
+typedef struct {
+    SettingsMode mode;
+    SettingsValues original;
+    int pending_quality, pending_codec, pending_sponsor, original_codec;
+    bool pending_history, codec_locked;
+    char *original_format;
+    Theme palette;
+    double list_scroll, desc_scroll;
+    double scroll, max_scroll;
+    int focus, pressed;
+    bool dropdown, editing_number, select_number, invalid_number, theme_locked;
+    int option, option_offset;
+    char number[4];
+    bool reveal;
+    ConfigSavePlan plan;
+    StrBuf message;
+    PangoLayout *message_layout;
+    double message_width, message_font;
+} SettingsPanel;
+
+typedef struct {
+    Rect box, body, heading, back, save;
+    double row, row_content, control, pad, text_scale;
+} SettingsLayout;
 
 struct UiState {
     TuiTubeConfig *cfg;
@@ -170,7 +212,6 @@ struct UiState {
     wchar_t *win_loaded_font_path;
 #endif
     PangoLayout *measure_pl;
-    cairo_surface_t *mascot_surf;
 
     char *search_buf;
     size_t search_len;
@@ -227,7 +268,11 @@ struct UiState {
     bool dragging_desc_scrollbar;
     double desc_sb_drag_offset;
 
+    SettingsPanel settings;
     bool show_help;
+    double help_scroll_y;
+    double help_max_scroll;
+    double help_body_height;
     CtxMenu ctx_menu;
 
     Layout last_layout;
@@ -427,6 +472,18 @@ static void draw_icon(cairo_t *cr, UiIcon icon, Rect box, ColorRGBA col, double 
             cairo_move_to(cr, 8.3, 5.0);
             cairo_line_to(cr, 8.3, 8.2);
             cairo_line_to(cr, 10.6, 9.6);
+            cairo_stroke(cr);
+            break;
+        case ICON_SETTINGS:
+            for (int i = 0; i < 8; i++) {
+                double angle = i * M_PI / 4.0;
+                cairo_move_to(cr, 8.0 + 4.5 * cos(angle), 8.0 + 4.5 * sin(angle));
+                cairo_line_to(cr, 8.0 + 6.5 * cos(angle), 8.0 + 6.5 * sin(angle));
+            }
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, 8.0, 8.0, 4.5, 0.0, 2.0 * M_PI);
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, 8.0, 8.0, 1.65, 0.0, 2.0 * M_PI);
             cairo_stroke(cr);
             break;
         case ICON_HELP:
@@ -653,6 +710,13 @@ static const char *type_label(SearchType t) {
     }
 }
 
+static Rect modal_frame(const UiState *ui, double w, double h) {
+    double width = fmin(ui->cfg->font_size * 48.0 + 2.0 * SP_LG,
+                        w - 2.0 * fmin(SP_LG, w * 0.04));
+    double height = h - 2.0 * fmin(SP_LG, h * 0.04);
+    return (Rect){(w - width) * 0.5, (h - height) * 0.5, width, height};
+}
+
 static void compute_layout(const UiState *ui, Layout *L) {
     Layout prev = ui->last_layout;
     bool had_prev = ui->has_last_layout;
@@ -684,6 +748,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
     bool compact = (W < 760.0);
     double w_back = btn_h;
     double w_help = btn_h;
+    double w_settings = compact ? btn_h : measure_btn_width(ui, true, "Settings", 76.0);
     double w_go = history ? measure_btn_width(ui, false, "Search YouTube", 60.0)
                           : compact ? btn_h : measure_btn_width(ui, false, "Search", 60.0);
     double w_flt = history ? 0.0 : compact ? btn_h : measure_btn_width(ui, true, "Filters", 64.0);
@@ -692,7 +757,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
     double w_hist = compact ? btn_h : measure_btn_width(ui, true, "History", 68.0);
 
     double sep_gap = SP_SM + 1.0;
-    double right_block = w_go + (history ? 0.0 : SP_XS) + w_flt + sep_gap + w_feed + SP_XS + w_fav + SP_XS + w_hist + SP_XS + w_help;
+    double right_block = w_go + (history ? 0.0 : SP_XS) + w_flt + sep_gap + w_feed + SP_XS + w_fav + SP_XS + w_hist + SP_XS + w_help + SP_XS + w_settings;
     if (!compact && (W - pad * 2.0 - w_back - SP_XS - right_block) < 150.0) {
         compact = true;
         if (!history) {
@@ -702,12 +767,21 @@ static void compute_layout(const UiState *ui, Layout *L) {
         w_feed = btn_h;
         w_fav  = btn_h;
         w_hist = btn_h;
+        w_settings = btn_h;
+    }
+    if (compact) {
+        double fit = fmax(4.0, (W - 2.0 * pad - 8.0 * SP_XS - 2.0 * SP_SM - 26.0) / 8.0);
+        w_back = w_help = w_settings = w_feed = w_fav = w_hist = fmin(btn_h, fit);
+        w_go = fmin(w_go, fit);
+        w_flt = fmin(w_flt, fit);
     }
     L->compact_toolbar = compact;
 
     L->btn_back = (Rect){pad, by, w_back, btn_h};
 
     double rx = W - pad;
+    L->btn_settings = (Rect){rx - w_settings, by, w_settings, btn_h};
+    rx -= w_settings + SP_XS;
     L->btn_help    = (Rect){rx - w_help, by, w_help, btn_h}; rx -= w_help + SP_XS;
     L->btn_history = (Rect){rx - w_hist, by, w_hist, btn_h}; rx -= w_hist + SP_XS;
     L->btn_favs    = (Rect){rx - w_fav,  by, w_fav,  btn_h}; rx -= w_fav + SP_XS;
@@ -721,10 +795,9 @@ static void compute_layout(const UiState *ui, Layout *L) {
 
     double sb_x = L->btn_back.x + L->btn_back.w + SP_XS;
     double sb_w = rx - sb_x;
-    if (sb_w < 80.0) sb_w = 80.0;
+    sb_w = fmax(1.0, sb_w);
     L->search_box = (Rect){sb_x, by, sb_w, btn_h};
-    double clr_sz = btn_h - 6.0;
-    if (clr_sz < 18.0) clr_sz = 18.0;
+    double clr_sz = fmin(sb_w * 0.45, btn_h - 6.0);
     L->btn_search_clear = (Rect){L->search_box.x + L->search_box.w - clr_sz - 4.0,
                                  L->search_box.y + (L->search_box.h - clr_sz) * 0.5,
                                  clr_sz, clr_sz};
@@ -798,13 +871,13 @@ static void compute_layout(const UiState *ui, Layout *L) {
     if (L->right_pane.w < 0.0) L->right_pane.w = 0.0;
 
     if (ui->show_help) {
-        double mw = fmin(540.0, W - 40.0);
-        double mh = fmin(548.0, H - 40.0);
-        if (mw < 260.0) mw = fmax(200.0, W - 16.0);
-        if (mh < 220.0) mh = fmax(180.0, H - 16.0);
-        L->help_modal_box = (Rect){(W - mw) * 0.5, (H - mh) * 0.5, mw, mh};
-        L->help_close_btn = (Rect){L->help_modal_box.x + mw - 34.0,
-                                   L->help_modal_box.y + 10.0, 24.0, 24.0};
+        L->help_modal_box = modal_frame(ui, W, H);
+        double mw = L->help_modal_box.w;
+        double mh = L->help_modal_box.h;
+        double close_size = fmin(fmax(24.0, ui->cfg->font_size * 1.6), fmin(mw, mh) * 0.25);
+        double pad = fmin(SP_LG, fmin(mw, mh) * 0.10);
+        L->help_close_btn = (Rect){L->help_modal_box.x + mw - pad - close_size,
+                                   L->help_modal_box.y + pad, close_size, close_size};
     }
 
     if (had_prev && fabs(prev.right_pane.x - L->right_pane.x) < 0.5 &&
@@ -891,7 +964,7 @@ static cairo_surface_t *acquire_thumb(UiState *ui, const MediaItem *it) {
     return NULL;
 }
 
-static void draw_surface_fit(cairo_t *cr, cairo_surface_t *surf, Rect box, bool cover, double radius) {
+static void draw_thumbnail_surface(cairo_t *cr, cairo_surface_t *surf, Rect box, double radius) {
     if (!surf || box.w <= 1 || box.h <= 1) return;
     int sw = cairo_image_surface_get_width(surf);
     int sh = cairo_image_surface_get_height(surf);
@@ -899,7 +972,7 @@ static void draw_surface_fit(cairo_t *cr, cairo_surface_t *surf, Rect box, bool 
 
     double sx = box.w / sw;
     double sy = box.h / sh;
-    double sc = cover ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+    double sc = fmax(sx, sy);
     double dw = sw * sc;
     double dh = sh * sc;
     double dx = box.x + (box.w - dw) * 0.5;
@@ -955,7 +1028,7 @@ static void set_focus_zone(UiState *ui, FocusZone zone) {
         wayland_ime_set_enabled(ui->wl, false);
     }
     ui->focus_zone = zone;
-    if (zone == FOCUS_SEARCH && !ui->show_help) {
+    if (zone == FOCUS_SEARCH && !ui->show_help && ui->settings.mode == SETTINGS_CLOSED) {
         wayland_ime_set_enabled(ui->wl, true);
         ime_sync_surrounding(ui, true);
     }
@@ -991,7 +1064,6 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
     g_object_unref(pctx);
 
     ui_reload_font(ui);
-    ui_reload_mascot(ui);
     wayland_ime_set_enabled(ui->wl, true);
     ime_sync_surrounding(ui, false);
     if (ui->cfg) {
@@ -1022,7 +1094,10 @@ void ui_destroy(UiState *ui) {
     }
 #endif
     free(ui->font_family);
-    if (ui->mascot_surf) cairo_surface_destroy(ui->mascot_surf);
+    free(ui->settings.original.theme);
+    free(ui->settings.original_format);
+    sb_free(&ui->settings.message);
+    g_clear_object(&ui->settings.message_layout);
     desc_links_reset(ui);
     free(ui->search_buf);
     ime_clear_preedit(ui);
@@ -1085,21 +1160,6 @@ void ui_reload_font(UiState *ui) {
     if (!ui->font_family) ui->font_family = tt_strdup("Sans");
 #endif
     if (ui->measure_pl) pango_layout_context_changed(ui->measure_pl);
-}
-
-void ui_reload_mascot(UiState *ui) {
-    if (!ui) return;
-    if (ui->mascot_surf) {
-        cairo_surface_destroy(ui->mascot_surf);
-        ui->mascot_surf = NULL;
-    }
-    if (ui->cfg->mascot && ui->cfg->mascot[0]) {
-        char *resolved = config_resolve_asset_path(ui->cfg, ui->cfg->mascot);
-        if (resolved) {
-            ui->mascot_surf = image_load_cairo_file(resolved);
-            free(resolved);
-        }
-    }
 }
 
 void ui_set_status(UiState *ui, const char *fmt, ...) {
@@ -1723,45 +1783,15 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
 
     const MediaItem *item = ui_get_detail_item(ui);
     if (!item) {
-        if (ui->mascot_surf) {
-            double mw = rp.w * 0.55;
-            double mh = rp.h * 0.55;
-            if (mw > 240) mw = 240;
-            if (mh > 240) mh = 240;
-            draw_surface_fit(cr, ui->mascot_surf,
-                             (Rect){rp.x + (rp.w - mw) * 0.5, rp.y + (rp.h - mh) * 0.5, mw, mh},
-                             false, 8.0);
-        } else {
-            double isz = 36.0;
-            draw_icon(cr, ICON_PLAY,
-                      (Rect){rp.x + (rp.w - isz) * 0.5, rp.y + rp.h * 0.5 - isz - SP_SM, isz, isz},
-                      t->base.fg, 0.25);
-            draw_text_line(cr, ui, "Select a video or search YouTube",
-                           rp.x + SP_LG, rp.y + rp.h * 0.5, rp.w - SP_LG * 2.0, ui->cfg->font_size * 2.0,
-                           t->text_normal.fg, 0.60, 1.05, false, PANGO_ALIGN_CENTER, false);
-        }
+        double isz = 36.0;
+        draw_icon(cr, ICON_PLAY,
+                  (Rect){rp.x + (rp.w - isz) * 0.5, rp.y + rp.h * 0.5 - isz - SP_SM, isz, isz},
+                  t->base.fg, 0.25);
+        draw_text_line(cr, ui, "Select a video or search YouTube",
+                       rp.x + SP_LG, rp.y + rp.h * 0.5, rp.w - SP_LG * 2.0, ui->cfg->font_size * 2.0,
+                       t->text_normal.fg, 0.60, 1.05, false, PANGO_ALIGN_CENTER, false);
         cairo_restore(cr);
         return;
-    }
-
-    /* Mascot subtly at bottom-right behind description */
-    if (ui->mascot_surf) {
-        double msz = 140.0;
-        if (rp.w < 320 || rp.h < 320) msz = 90.0;
-        cairo_save(cr);
-        cairo_rectangle(cr, rp.x + rp.w - msz - SP_MD, rp.y + rp.h - msz - SP_MD, msz, msz);
-        cairo_clip(cr);
-        int sw = cairo_image_surface_get_width(ui->mascot_surf);
-        int sh = cairo_image_surface_get_height(ui->mascot_surf);
-        if (sw > 0 && sh > 0) {
-            double sc = fmin(msz / sw, msz / sh);
-            double dw = sw * sc, dh = sh * sc;
-            cairo_translate(cr, rp.x + rp.w - dw - SP_MD, rp.y + rp.h - dh - SP_MD);
-            cairo_scale(cr, sc, sc);
-            cairo_set_source_surface(cr, ui->mascot_surf, 0, 0);
-            cairo_paint_with_alpha(cr, 0.85);
-        }
-        cairo_restore(cr);
     }
 
     double pad = SP_LG;
@@ -1785,7 +1815,7 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
 
     cairo_surface_t *thumb = acquire_thumb(ui, item);
     if (thumb) {
-        draw_surface_fit(cr, thumb, thumb_box, true, 8.0);
+        draw_thumbnail_surface(cr, thumb, thumb_box, 8.0);
     } else {
         draw_thumb_placeholder(cr, t, thumb_box, item->kind);
     }
@@ -2387,7 +2417,487 @@ static void render_ctx_menu(const UiState *ui, cairo_t *cr) {
     }
 }
 
-static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
+static PangoLayout *help_text_layout(cairo_t *cr, const UiState *ui,
+                                    const char *text, double width, double scale, bool bold) {
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = make_font_desc(ui, scale, bold);
+    pango_layout_set_font_description(layout, font);
+    pango_font_description_free(font);
+    pango_layout_set_text(layout, text, -1);
+    pango_layout_set_width(layout, (int)(fmax(1.0, width) * PANGO_SCALE));
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    return layout;
+}
+
+static const struct {
+    const char *label, *key;
+    SettingField field;
+} settings_rows[ROW_COUNT] = {
+    [ROW_THEME] = {"Theme", "theme", SETTING_THEME},
+    [ROW_SCALE] = {"UI Scale", "scale", SETTING_SCALE},
+    [ROW_FONT] = {"Font Size", "font_size", SETTING_FONT},
+    [ROW_THUMB] = {"Thumbnail Size", "thumb_size", SETTING_THUMB},
+    [ROW_QUALITY] = {"Playback Quality", "video_format", SETTING_FORMAT},
+    [ROW_CODEC] = {"Video Codec", "video_format suffix", SETTING_FORMAT},
+    [ROW_SPONSOR] = {"SponsorBlock", "sponsorblock", SETTING_SPONSOR},
+    [ROW_HISTORY] = {"Save History", "save_history", SETTING_HISTORY},
+    [ROW_INFINITE] = {"Infinite Scroll", "infinite_scroll", SETTING_INFINITE},
+    [ROW_DIM] = {"Dim Watched Videos", "dim_watched_videos", SETTING_DIM},
+    [ROW_METADATA] = {"Show Extra Metadata", "show_extra_metadata", SETTING_METADATA},
+    [ROW_SINGLE_CLICK] = {"Single-Click to Open", "single_click_select", SETTING_SINGLE_CLICK},
+};
+
+enum { SETTINGS_QUALITY_1080P60 = 4 };
+static const char *const settings_quality[] = {
+    "Default", "480p", "720p", "1080p",
+    [SETTINGS_QUALITY_1080P60] = "1080p60", "1440p60", "2160p60"
+};
+enum { SETTINGS_QUALITY_COUNT = sizeof(settings_quality) / sizeof(settings_quality[0]) };
+static const char *const settings_codec[] = {"Auto", "Prefer AV1", "Prefer VP9", "Prefer H.264"};
+static const char *const settings_suffix[] = {"", "_av1", "_vp9", "_avc"};
+static const char *const settings_sponsor[] = {
+    [SPONSORBLOCK_OFF] = "Off", [SPONSORBLOCK_MANUAL] = "Manual", [SPONSORBLOCK_AUTO] = "Auto"
+};
+
+static bool settings_numeric(int row) {
+    return row == ROW_FONT || row == ROW_THUMB;
+}
+
+static bool settings_row_locked(const SettingsPanel *s, int row) {
+    return (row == ROW_THEME && s->theme_locked) || (row == ROW_CODEC && s->codec_locked);
+}
+
+static int settings_option_count(const SettingsPanel *s, int row) {
+    if (settings_row_locked(s, row)) return 0;
+    switch (row) {
+        case ROW_SCALE: return 12;
+        case ROW_THEME: return 3;
+        case ROW_QUALITY: return SETTINGS_QUALITY_COUNT;
+        case ROW_CODEC: return 4;
+        case ROW_SPONSOR: return 3;
+        case ROW_HISTORY: case ROW_INFINITE: case ROW_DIM: case ROW_METADATA:
+        case ROW_SINGLE_CLICK: return 2;
+        default: return 0;
+    }
+}
+
+static double settings_scale_option(int option) {
+    return option ? (option + 1) * 0.25 : 0.0;
+}
+
+static const char *const settings_themes[] = {"dark", "light", "yuuka", "custom"};
+static const char *const settings_theme_labels[] = {"Dark", "Light", "Yuuka", "Custom"};
+
+static int settings_theme_index(const char *name) {
+    for (int i = 0; name && i < 4; i++) {
+        if (tt_strcasecmp(name, settings_themes[i]) == 0) return i;
+    }
+    return -1;
+}
+
+static void settings_format_text(int quality, int codec, char *out, size_t cap) {
+    snprintf(out, cap, "%s%s", quality ? settings_quality[quality] : "", settings_suffix[codec]);
+}
+
+static void settings_read_format(SettingsPanel *s, const char *format) {
+    if (!format || !format[0]) return;
+    for (int quality = 1; quality < SETTINGS_QUALITY_COUNT; quality++) {
+        for (int codec = 0; codec < 4; codec++) {
+            char candidate[32];
+            settings_format_text(quality, codec, candidate, sizeof(candidate));
+            if (strcmp(format, candidate) != 0) continue;
+            s->pending_quality = quality;
+            s->pending_codec = codec;
+            return;
+        }
+    }
+    s->pending_quality = s->pending_codec = -1;
+}
+
+static SettingsValues settings_values(const UiState *ui) {
+    const TuiTubeConfig *cfg = ui->cfg;
+    const SettingsPanel *s = &ui->settings;
+    return (SettingsValues){
+        .scale = cfg->scale, .font = cfg->font_size, .thumb = cfg->thumb_size,
+        .theme = cfg->theme_name,
+        .options = {
+            [ROW_QUALITY] = s->pending_quality,
+            [ROW_CODEC] = s->codec_locked && s->pending_codec >= 0 ? 0 : s->pending_codec,
+            [ROW_SPONSOR] = s->pending_sponsor, [ROW_HISTORY] = s->pending_history,
+            [ROW_INFINITE] = cfg->infinite_scroll, [ROW_DIM] = cfg->dim_watched_videos,
+            [ROW_METADATA] = cfg->show_extra_metadata, [ROW_SINGLE_CLICK] = cfg->single_click_select,
+        },
+    };
+}
+
+static const SettingsValues settings_defaults = {
+    .scale = CONFIG_DEFAULT_SCALE, .font = CONFIG_DEFAULT_FONT_SIZE,
+    .thumb = CONFIG_DEFAULT_THUMB_SIZE, .theme = CONFIG_DEFAULT_THEME,
+    .options = {
+        [ROW_SPONSOR] = CONFIG_DEFAULT_SPONSORBLOCK, [ROW_HISTORY] = CONFIG_DEFAULT_SAVE_HISTORY,
+        [ROW_INFINITE] = CONFIG_DEFAULT_INFINITE_SCROLL, [ROW_DIM] = CONFIG_DEFAULT_DIM_WATCHED,
+        [ROW_METADATA] = CONFIG_DEFAULT_EXTRA_METADATA, [ROW_SINGLE_CLICK] = CONFIG_DEFAULT_SINGLE_CLICK,
+    },
+};
+
+static unsigned settings_diff(const UiState *ui, SettingsValues reference) {
+    SettingsValues current = settings_values(ui);
+    unsigned changed = 0;
+    if (reference.scale != current.scale) changed |= 1u << ROW_SCALE;
+    if (reference.font != current.font) changed |= 1u << ROW_FONT;
+    if (!ui->settings.theme_locked &&
+        tt_strcasecmp(reference.theme ? reference.theme : "", current.theme ? current.theme : "") != 0) {
+        changed |= 1u << ROW_THEME;
+    }
+    if (reference.thumb != current.thumb) changed |= 1u << ROW_THUMB;
+    for (int row = ROW_QUALITY; row < ROW_COUNT; row++) {
+        if (!settings_row_locked(&ui->settings, row) &&
+            reference.options[row] != current.options[row]) changed |= 1u << row;
+    }
+    return changed;
+}
+
+static unsigned settings_changed(const UiState *ui) {
+    return settings_diff(ui, ui->settings.original);
+}
+
+static void settings_value_text(SettingsValues v, int row, char *out, size_t cap) {
+    int option = v.options[row];
+    switch (row) {
+        case ROW_SCALE:
+            if (v.scale == 0.0) snprintf(out, cap, "Auto");
+            else {
+                snprintf(out, cap, "%.15g", v.scale);
+                if (strtod(out, NULL) != v.scale) snprintf(out, cap, "%.17g", v.scale);
+            }
+            break;
+        case ROW_FONT: snprintf(out, cap, "%d", v.font); break;
+        case ROW_THEME: {
+            int i = settings_theme_index(v.theme);
+            snprintf(out, cap, "%s", i >= 0 ? settings_theme_labels[i] : v.theme ? v.theme : "");
+            break;
+        }
+        case ROW_THUMB: snprintf(out, cap, "%d", v.thumb); break;
+        case ROW_QUALITY:
+            snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_quality[option]);
+            break;
+        case ROW_CODEC:
+            snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_codec[option]);
+            break;
+        case ROW_SPONSOR: snprintf(out, cap, "%s", settings_sponsor[option]); break;
+        default: snprintf(out, cap, "%s", option ? "On" : "Off"); break;
+    }
+}
+
+static PangoLayout *settings_message_layout(UiState *ui, double width, double scale);
+
+static void settings_layout(UiState *ui, SettingsLayout *layout) {
+    double w, h;
+    logical_viewport(ui, &w, &h);
+    Rect box = modal_frame(ui, w, h);
+    box.h = fmin(box.h, h * 0.85);
+    box.y = (h - box.h) * 0.5;
+    double text_width_limit = fmax(box.w / 19.0, 11.0 / config_effective_ui_scale(ui->cfg));
+    double text = fmin(ui->cfg->font_size * 1.20, fmin(text_width_limit, box.h / 8.5));
+    double control = fmax(1.0, text * 1.75);
+    double pad = fmin(SP_LG, fmin(box.w, box.h) * 0.05);
+    double row_content = 1.60 * control + pad * 0.5;
+    double row = row_content + fmin(SP_SM, text * 0.45);
+    bool preview = ui->settings.mode == SETTINGS_PREVIEW;
+    double width = box.w - 2.0 * pad;
+    double text_scale = text / ui->cfg->font_size;
+    PangoLayout *message = settings_message_layout(ui, width - pad, text_scale);
+    int message_h = 0;
+    if (message) pango_layout_get_pixel_size(message, NULL, &message_h);
+    double content_h = (preview ? ROW_COUNT * row : 0.0) + message_h;
+    double height = fmin(box.h, content_h + 2.0 * control + 4.0 * pad);
+    box.y += (box.h - height) * 0.5;
+    box.h = height;
+    Rect body = {box.x + pad, box.y + control + 2.0 * pad, box.w - 2.0 * pad,
+                 fmax(1.0, box.h - 2.0 * control - 4.0 * pad)};
+    double button_w = (body.w - pad) / 2.0;
+    *layout = (SettingsLayout){
+        .box = box, .body = body, .heading = {body.x, box.y + pad, body.w, control},
+        .back = {body.x, box.y + box.h - pad - control, button_w, control},
+        .save = {body.x + button_w + pad, box.y + box.h - pad - control, button_w, control},
+        .row = row, .row_content = row_content, .control = control, .pad = pad,
+        .text_scale = text_scale
+    };
+}
+
+static Rect settings_row_control(const SettingsLayout *l, double y) {
+    double w = l->body.w * 0.38;
+    return (Rect){l->body.x + l->body.w - w - 4.0, y + (l->row_content - l->control) * 0.5,
+                  w, l->control};
+}
+
+static Rect settings_reset_rect(const SettingsLayout *l, Rect value) {
+    double gap = fmin(SP_SM, l->pad * 0.5);
+    return (Rect){value.x - gap - l->control, value.y, l->control, l->control};
+}
+
+typedef struct {
+    Rect box;
+    int visible;
+    double item_h;
+} SettingsDropdown;
+
+static SettingsDropdown settings_dropdown_layout(const SettingsPanel *s, const SettingsLayout *l) {
+    double y = l->body.y + s->focus * l->row - s->scroll;
+    Rect anchor = settings_row_control(l, y);
+    double item_h = fmin(l->control, l->body.h);
+    int count = settings_option_count(s, s->focus);
+    int visible = (int)fmin(count, floor(l->body.h / item_h));
+    double height = visible * item_h;
+    double bottom = l->body.y + l->body.h;
+    double top = anchor.y + anchor.h;
+    if (top + height > bottom && anchor.y - height >= l->body.y) top = anchor.y - height;
+    top = fmax(l->body.y, fmin(top, bottom - height));
+    return (SettingsDropdown){{anchor.x, top, anchor.w, height}, visible, item_h};
+}
+
+static Rect settings_option_rect(const SettingsDropdown *menu, int index) {
+    return (Rect){menu->box.x, menu->box.y + index * menu->item_h,
+                  menu->box.w, menu->item_h};
+}
+
+static void settings_style_text(PangoLayout *layout, const UiState *ui, const char *text,
+                                double width, double scale, bool bold) {
+    PangoFontDescription *font = make_font_desc(ui, scale, bold);
+    // Cairo scales these logical font sizes, including on very small windows at 3×.
+    pango_font_description_set_absolute_size(font, fmax(1.0, ui->cfg->font_size * scale) * PANGO_SCALE);
+    pango_layout_set_font_description(layout, font);
+    pango_font_description_free(font);
+    pango_layout_set_text(layout, text, -1);
+    pango_layout_set_width(layout, (int)(fmax(1.0, width) * PANGO_SCALE));
+}
+
+static PangoLayout *settings_message_layout(UiState *ui, double width, double scale) {
+    SettingsPanel *s = &ui->settings;
+    if (!s->message.len) return NULL;
+    if (!s->message_layout) {
+        s->message_layout = pango_layout_new(pango_layout_get_context(ui->measure_pl));
+        pango_layout_set_wrap(s->message_layout, PANGO_WRAP_WORD_CHAR);
+    } else if (s->message_width == width && s->message_font == scale * ui->cfg->font_size) {
+        return s->message_layout;
+    }
+    s->message_width = width;
+    s->message_font = scale * ui->cfg->font_size;
+    settings_style_text(s->message_layout, ui, s->message.data, width, scale, false);
+    return s->message_layout;
+}
+
+static void settings_clear_message(SettingsPanel *s) {
+    sb_clear(&s->message);
+    g_clear_object(&s->message_layout);
+}
+
+static void settings_text_line(cairo_t *cr, const UiState *ui, Rect r, const char *text,
+                               ColorRGBA fg, double opacity, double scale, bool bold,
+                               PangoAlignment align) {
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    settings_style_text(layout, ui, text, r.w, scale, bold);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_alignment(layout, align);
+    int height;
+    pango_layout_get_pixel_size(layout, NULL, &height);
+    set_cairo_color(cr, fg, opacity);
+    cairo_move_to(cr, r.x, r.y + (r.h - height) * 0.5);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
+static void settings_button(cairo_t *cr, const UiState *ui, const SettingsLayout *l,
+                            Rect r, const char *text, bool focused, bool enabled, bool primary) {
+    const Theme *t = &ui->cfg->theme;
+    ThemePair colors = primary || (focused && enabled) ? t->elem_selected : t->elem_normal;
+    draw_rounded_rect(cr, r, 5.0);
+    set_cairo_color(cr, colors.bg, enabled ? 1.0 : 0.4);
+    cairo_fill(cr);
+    if (focused && enabled) {
+        draw_rounded_rect(cr, r, 5.0);
+        set_cairo_color(cr, colors.fg, 1.0);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+    }
+    settings_text_line(cr, ui, r, text, colors.fg, enabled ? 1.0 : 0.58,
+                       l->text_scale, enabled && (focused || primary), PANGO_ALIGN_CENTER);
+}
+
+static void render_settings_dropdown(UiState *ui, cairo_t *cr, const SettingsLayout *l) {
+    SettingsPanel *s = &ui->settings;
+    SettingsDropdown menu = settings_dropdown_layout(s, l);
+    int count = settings_option_count(s, s->focus);
+    if (s->reveal && s->option >= 0) {
+        if (s->option < s->option_offset) s->option_offset = s->option;
+        if (s->option >= s->option_offset + menu.visible) {
+            s->option_offset = s->option - menu.visible + 1;
+        }
+    }
+    s->option_offset = (int)fmin(s->option_offset, count - menu.visible);
+    ColorRGBA bg = ui->cfg->theme.text_normal.bg;
+    bg.a = 255;
+    draw_rounded_rect(cr, menu.box, 5.0);
+    set_cairo_color(cr, bg, 1.0);
+    cairo_fill_preserve(cr);
+    set_cairo_color(cr, ui->cfg->theme.base.fg, 0.6);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    for (int i = 0; i < menu.visible; i++) {
+        int choice = s->option_offset + i;
+        SettingsValues value = {0};
+        if (s->focus == ROW_SCALE) value.scale = settings_scale_option(choice);
+        value.options[s->focus] = s->focus == ROW_SPONSOR ? SPONSORBLOCK_AUTO - choice : choice;
+        char label[64];
+        if (s->focus == ROW_THEME) {
+            snprintf(label, sizeof(label), "%s", settings_theme_labels[choice]);
+        } else {
+            settings_value_text(value, s->focus, label, sizeof(label));
+        }
+        settings_button(cr, ui, l, settings_option_rect(&menu, i), label, s->option == choice, true, false);
+    }
+    if (menu.visible < count) {
+        double thumb = menu.box.h * menu.visible / count;
+        double y = menu.box.y + (menu.box.h - thumb) * s->option_offset / (count - menu.visible);
+        cairo_rectangle(cr, menu.box.x + menu.box.w - 3.0, y, 2.0, thumb);
+        set_cairo_color(cr, ui->cfg->theme.base.fg, 0.65);
+        cairo_fill(cr);
+    }
+}
+
+static void render_settings(UiState *ui, cairo_t *cr) {
+    SettingsPanel *s = &ui->settings;
+    if (s->mode == SETTINGS_CLOSED) return;
+    SettingsLayout l;
+    settings_layout(ui, &l);
+    const Theme *t = &ui->cfg->theme;
+    cairo_save(cr);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+    cairo_paint(cr);
+    draw_rounded_rect(cr, l.box, 10.0);
+    set_cairo_color(cr, t->text_normal.bg, 1.0);
+    cairo_fill_preserve(cr);
+    set_cairo_color(cr, t->base.fg, 0.45);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    bool preview = s->mode == SETTINGS_PREVIEW;
+    bool saved = s->mode == SETTINGS_SAVED;
+    bool unsaved = preview && settings_changed(ui);
+    Rect heading = l.heading;
+    if (unsaved) {
+        double width = heading.w * 0.58;
+        Rect badge = {heading.x + heading.w - width, heading.y, width, heading.h};
+        heading.w -= width + l.pad;
+        draw_rounded_rect(cr, badge, 5.0);
+        set_cairo_color(cr, t->elem_normal.bg, 1.0);
+        cairo_fill(cr);
+        settings_text_line(cr, ui, badge, "Unsaved changes", t->elem_normal.fg,
+                           1.0, l.text_scale, true, PANGO_ALIGN_CENTER);
+    }
+    settings_text_line(cr, ui, heading,
+        preview ? "Settings" : saved ? "Settings saved" : "Save settings changes?",
+        t->base.fg, 1.0, l.text_scale, true, PANGO_ALIGN_LEFT);
+
+    cairo_save(cr);
+    cairo_rectangle(cr, l.body.x, l.body.y, l.body.w, l.body.h);
+    cairo_clip(cr);
+    PangoLayout *message = s->message.len ? s->message_layout : NULL;
+    int message_h = 0;
+    if (message) pango_layout_get_pixel_size(message, NULL, &message_h);
+    double rows_h = preview ? ROW_COUNT * l.row : 0.0;
+    s->max_scroll = fmax(0.0, rows_h + message_h - l.body.h);
+    s->scroll = fmin(s->scroll, s->max_scroll);
+    if (preview && s->reveal && !s->dropdown && s->focus >= 0 && s->focus < ROW_COUNT) {
+        double top = s->focus * l.row;
+        double height = l.row;
+        if (top + height > s->scroll + l.body.h) s->scroll = top + height - l.body.h;
+        s->scroll = fmax(0.0, fmin(top, fmin(s->scroll, s->max_scroll)));
+    }
+    if (preview) {
+        SettingsValues current = settings_values(ui);
+        unsigned modified = settings_diff(ui, settings_defaults);
+        for (int i = 0; i < ROW_COUNT; i++) {
+            double y = l.body.y + i * l.row - s->scroll;
+            bool locked = settings_row_locked(s, i);
+            bool focus = s->focus == i && !locked;
+            bool dropdown_open = focus && s->dropdown;
+            Rect box = settings_row_control(&l, y);
+            if (y + l.row > l.body.y && y < l.body.y + l.body.h) {
+                Rect reset = settings_reset_rect(&l, box);
+                double label_right = (modified & (1u << i)) ? reset.x : box.x;
+                bool show_codec_help = i == ROW_CODEC && locked;
+                Rect label = {l.body.x + 2.0, y, label_right - l.body.x - l.pad,
+                              l.row_content * (show_codec_help ? 0.37 : 0.53)};
+                settings_text_line(cr, ui, label, settings_rows[i].label, t->base.fg,
+                                   1.0, l.text_scale, true, PANGO_ALIGN_LEFT);
+                label.y += label.h;
+                label.h *= 0.75;
+                settings_text_line(cr, ui, label, settings_rows[i].key, t->base.fg,
+                                   0.82, l.text_scale * 0.82, false, PANGO_ALIGN_LEFT);
+                if (show_codec_help) {
+                    label.y += label.h;
+                    settings_text_line(cr, ui, label, "Set all_codecs to false in tuitube.json",
+                                       t->base.fg, 0.82, l.text_scale * 0.72, false, PANGO_ALIGN_LEFT);
+                }
+                char value[64], caption[80];
+                settings_value_text(current, i, value, sizeof(value));
+                if (locked) {
+                    snprintf(caption, sizeof(caption), "%s", i == ROW_THEME ? "Custom (read-only)" : value);
+                } else if (focus && s->editing_number) {
+                    if (s->invalid_number) {
+                        snprintf(caption, sizeof(caption), "%s  ·  %s", s->number,
+                                 i == ROW_FONT ? "8–48" : "36–240");
+                    } else {
+                        snprintf(caption, sizeof(caption), "%s%s", s->number,
+                                 s->select_number ? "" : "│");
+                    }
+                } else if (settings_numeric(i)) {
+                    snprintf(caption, sizeof(caption), "%s", value);
+                } else {
+                    snprintf(caption, sizeof(caption), "%s  %s", value,
+                             dropdown_open ? "▴" : "▾");
+                }
+                settings_button(cr, ui, &l, box, caption, focus && !dropdown_open, !locked, false);
+                if (modified & (1u << i)) {
+                    draw_rounded_rect(cr, reset, 5.0);
+                    set_cairo_color(cr, t->elem_normal.bg, 1.0);
+                    cairo_fill(cr);
+                    double inset = reset.w * 0.20;
+                    Rect icon = {reset.x + inset, reset.y + inset, reset.w - 2.0 * inset,
+                                 reset.h - 2.0 * inset};
+                    draw_icon(cr, ICON_HISTORY, icon, t->elem_normal.fg, 1.0);
+                }
+            }
+        }
+    }
+    if (message) {
+        set_cairo_color(cr, t->base.fg, 1.0);
+        cairo_move_to(cr, l.body.x, l.body.y + rows_h - s->scroll);
+        pango_cairo_show_layout(cr, message);
+    }
+    if (s->max_scroll > 0.0) {
+        double thumb = l.body.h * l.body.h / (s->max_scroll + l.body.h);
+        double y = l.body.y + (l.body.h - thumb) * s->scroll / s->max_scroll;
+        cairo_rectangle(cr, l.body.x + l.body.w - 2.0, y, 2.0, thumb);
+        set_cairo_color(cr, t->base.fg, 0.65);
+        cairo_fill(cr);
+    }
+    if (preview && s->dropdown) render_settings_dropdown(ui, cr, &l);
+    s->reveal = false;
+    cairo_restore(cr);
+    if (saved) {
+        settings_button(cr, ui, &l, l.save, "Close", s->focus == ROW_COUNT, true, true);
+    } else {
+        settings_button(cr, ui, &l, l.back, preview ? "Cancel" : "Back",
+                        s->focus == ROW_COUNT, true, false);
+        settings_button(cr, ui, &l, l.save, preview ? "Save" : "Save changes",
+                        s->focus == ROW_COUNT + 1, !preview || unsaved || s->editing_number, true);
+    }
+    cairo_restore(cr);
+}
+
+static void render_help_modal(UiState *ui, cairo_t *cr, Layout *L) {
     if (!ui->show_help) return;
     const Theme *t = &ui->cfg->theme;
     double W = 1024.0, H = 640.0;
@@ -2398,30 +2908,15 @@ static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
     cairo_fill(cr);
 
     Rect box = L->help_modal_box;
-    draw_rounded_rect(cr, box, 10.0);
-    set_cairo_color(cr, t->text_normal.bg, 1.0);
-    cairo_fill_preserve(cr);
-    set_cairo_color(cr, t->base.fg, 0.35);
-    cairo_set_line_width(cr, 1.0);
-    cairo_stroke(cr);
-
-    draw_text_line(cr, ui, "Keyboard & Mouse Shortcuts",
-                   box.x + SP_LG, box.y + SP_MD, box.w - 60.0, 26.0,
-                   t->text_normal.fg, 1.0, 1.12, true, PANGO_ALIGN_LEFT, true);
-
     Rect cb = L->help_close_btn;
-    bool chot = (ui->hover_id == HIT_HELP_CLOSE || ui->pressed_id == HIT_HELP_CLOSE);
-    if (chot) {
-        draw_rounded_rect(cr, cb, 5.0);
-        set_cairo_color(cr, t->elem_hover.bg, 1.0);
-        cairo_fill(cr);
-    }
-    draw_icon(cr, ICON_CLEAR, (Rect){cb.x + 5.0, cb.y + 5.0, cb.w - 10.0, cb.h - 10.0},
-              chot ? t->elem_hover.fg : t->base.fg, 1.0);
-
-    cairo_save(cr);
-    cairo_rectangle(cr, box.x + SP_LG, box.y + 46.0, box.w - SP_LG * 2.0, box.h - 58.0);
-    cairo_clip(cr);
+    double pad = cb.y - box.y;
+    Rect title = {box.x + pad, cb.y, cb.x - box.x - 2.0 * pad, 0.0};
+    PangoLayout *heading = help_text_layout(cr, ui, "Keyboard & Mouse Shortcuts",
+                                           title.w, 1.45, true);
+    int heading_h;
+    pango_layout_get_pixel_size(heading, NULL, &heading_h);
+    bool compact_title = heading_h > box.h * 0.5;
+    title.h = compact_title ? cb.h : fmax(cb.h, heading_h);
 
     struct HelpRow {
         KeyAction act;
@@ -2451,11 +2946,21 @@ static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
         {ACT_NONE, "Escape", "Close overlay or leave search box"},
     };
 
-    double ry = box.y + 48.0;
-    double row_h = fmax(22.0, ui->cfg->font_size * 1.65);
-    double key_col_w = fmin(165.0, (box.w - SP_LG * 2.0) * 0.40);
-    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        if (ry + row_h > box.y + box.h - SP_SM) break;
+    Rect body = {box.x + pad, title.y + title.h + pad * 0.5, box.w - 2.0 * pad, 0.0};
+    body.h = box.y + box.h - pad - body.y;
+    double gap = fmin(SP_MD, body.w * 0.06);
+    double inset = gap * 0.5;
+    double key_w = body.w * 0.40 - gap;
+    double desc_x = body.x + key_w + gap;
+    double desc_w = body.x + body.w - desc_x;
+    enum { ROW_COUNT = sizeof(rows) / sizeof(rows[0]) };
+    struct {
+        PangoLayout *key, *desc;
+        int key_h, desc_h;
+        double height;
+    } text[ROW_COUNT];
+    double total_h = 0.0;
+    for (size_t i = 0; i < ROW_COUNT; i++) {
         char kbuf[48] = {0};
         if (rows[i].act != ACT_NONE) {
             if (!config_format_action_shortcut(ui->cfg, rows[i].act, kbuf, sizeof(kbuf))) {
@@ -2466,17 +2971,86 @@ static void render_help_modal(const UiState *ui, cairo_t *cr, const Layout *L) {
             snprintf(kbuf, sizeof(kbuf), "%s", rows[i].fallback_key);
         }
 
-        draw_rounded_rect(cr, (Rect){box.x + SP_LG, ry + 2.0, key_col_w - SP_SM, row_h - 4.0}, 4.0);
-        set_cairo_color(cr, t->elem_normal.bg, 1.0);
+        text[i].key = help_text_layout(cr, ui, kbuf, key_w - 2.0 * inset, 1.20, true);
+        text[i].desc = help_text_layout(cr, ui, rows[i].desc, desc_w, 1.20, false);
+        pango_layout_get_pixel_size(text[i].key, NULL, &text[i].key_h);
+        pango_layout_get_pixel_size(text[i].desc, NULL, &text[i].desc_h);
+        text[i].height = fmax(text[i].key_h, text[i].desc_h) + SP_SM;
+        total_h += text[i].height;
+    }
+
+    double unused_h = fmax(0.0, body.h - total_h);
+    box.y += unused_h * 0.5;
+    box.h -= unused_h;
+    cb.y += unused_h * 0.5;
+    title.y += unused_h * 0.5;
+    body.y += unused_h * 0.5;
+    body.h -= unused_h;
+    L->help_modal_box = box;
+    L->help_close_btn = cb;
+
+    draw_rounded_rect(cr, box, 10.0);
+    set_cairo_color(cr, t->text_normal.bg, 1.0);
+    cairo_fill_preserve(cr);
+    set_cairo_color(cr, t->base.fg, 0.35);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    if (compact_title) {
+        double title_scale = fmin(1.45, cb.h * 0.75 / ui->cfg->font_size);
+        draw_text_line(cr, ui, "Shortcuts", title.x, title.y, title.w, title.h,
+                       t->text_normal.fg, 1.0, title_scale, true, PANGO_ALIGN_LEFT, true);
+    } else {
+        set_cairo_color(cr, t->text_normal.fg, 1.0);
+        cairo_move_to(cr, title.x, title.y + (title.h - heading_h) * 0.5);
+        pango_cairo_show_layout(cr, heading);
+    }
+    g_object_unref(heading);
+
+    bool chot = (ui->hover_id == HIT_HELP_CLOSE || ui->pressed_id == HIT_HELP_CLOSE);
+    if (chot) {
+        draw_rounded_rect(cr, cb, 5.0);
+        set_cairo_color(cr, t->elem_hover.bg, 1.0);
         cairo_fill(cr);
-        draw_text_line(cr, ui, kbuf, box.x + SP_LG + 6.0, ry, key_col_w - SP_SM - 12.0, row_h,
-                       t->elem_normal.fg, 1.0, 0.85, true, PANGO_ALIGN_LEFT, true);
-        draw_text_line(cr, ui, rows[i].desc, box.x + SP_LG + key_col_w, ry,
-                       box.w - SP_LG * 2.0 - key_col_w, row_h,
-                       t->text_normal.fg, 0.92, 0.90, false, PANGO_ALIGN_LEFT, true);
+    }
+    draw_icon(cr, ICON_CLEAR, (Rect){cb.x + cb.w * 0.2, cb.y + cb.h * 0.2, cb.w * 0.6, cb.h * 0.6},
+              chot ? t->elem_hover.fg : t->base.fg, 1.0);
+
+    ui->help_body_height = body.h;
+    ui->help_max_scroll = fmax(0.0, total_h - body.h);
+    ui->help_scroll_y = fmin(ui->help_scroll_y, ui->help_max_scroll);
+    cairo_save(cr);
+    cairo_rectangle(cr, body.x, body.y, body.w, body.h);
+    cairo_clip(cr);
+    double ry = body.y - ui->help_scroll_y;
+    for (size_t i = 0; i < ROW_COUNT; i++) {
+        double row_h = text[i].height;
+        if (ry + row_h > body.y && ry < body.y + body.h) {
+            draw_rounded_rect(cr, (Rect){body.x, ry + 2.0, key_w, row_h - 4.0}, 4.0);
+            set_cairo_color(cr, t->elem_normal.bg, 1.0);
+            cairo_fill(cr);
+            set_cairo_color(cr, t->elem_normal.fg, 1.0);
+            cairo_move_to(cr, body.x + inset, ry + (row_h - text[i].key_h) * 0.5);
+            pango_cairo_show_layout(cr, text[i].key);
+            set_cairo_color(cr, t->text_normal.fg, 1.0);
+            cairo_move_to(cr, desc_x, ry + (row_h - text[i].desc_h) * 0.5);
+            pango_cairo_show_layout(cr, text[i].desc);
+        }
+        g_object_unref(text[i].key);
+        g_object_unref(text[i].desc);
         ry += row_h;
     }
     cairo_restore(cr);
+
+    if (ui->help_max_scroll > 0.0) {
+        double thumb_h = fmin(body.h, fmax(16.0, body.h * body.h / total_h));
+        double thumb_y = body.y + (body.h - thumb_h) * ui->help_scroll_y / ui->help_max_scroll;
+        double thumb_w = fmin(4.0, pad * 0.5);
+        draw_rounded_rect(cr, (Rect){body.x + body.w + (pad - thumb_w) * 0.5,
+                                     thumb_y, thumb_w, thumb_h}, thumb_w * 0.5);
+        set_cairo_color(cr, t->scrollbar_normal.fg, 1.0);
+        cairo_fill(cr);
+    }
 }
 
 static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
@@ -2511,7 +3085,7 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
 
     cairo_surface_t *surf = acquire_thumb(ui, it);
     if (surf) {
-        draw_surface_fit(cr, surf, tb, true, 6.0);
+        draw_thumbnail_surface(cr, surf, tb, 6.0);
         if (dim < 1.0) {
             draw_rounded_rect(cr, tb, 6.0);
             set_cairo_color(cr, t->text_normal.bg, 1.0 - dim);
@@ -2713,6 +3287,10 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     draw_button_ex(cr, ui, L.btn_help, ICON_HELP, NULL, HIT_BTN_HELP,
                    ui->show_help, true, false);
 
+    draw_button_ex(cr, ui, L.btn_settings, ICON_SETTINGS,
+                   L.compact_toolbar ? NULL : "Settings", HIT_BTN_SETTINGS,
+                   ui->settings.mode != SETTINGS_CLOSED, true, false);
+
     /* Filter bar */
     if (ui->show_filters && ui->view_kind != UI_VIEW_HISTORY) {
         draw_button_ex(cr, ui, L.btn_sort, ICON_NONE, sort_label(ui->filter.sort),
@@ -2890,6 +3468,7 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     /* Floating overlays */
     render_ctx_menu(ui, cr);
     render_help_modal(ui, cr, &L);
+    render_settings(ui, cr);
 
     ui->last_layout = L;
     ui->has_last_layout = true;
@@ -2908,8 +3487,9 @@ void ui_on_resize(void *ctx, int width, int height) {
 static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     ui->hover_desc_link = -1;
     if (ui->show_help) {
-        if (pt_in_rect(x, y, L->help_close_btn)) return HIT_HELP_CLOSE;
-        if (pt_in_rect(x, y, L->help_modal_box)) return HIT_HELP_MODAL;
+        const Layout *help = ui->help_body_height > 0.0 ? &ui->last_layout : L;
+        if (pt_in_rect(x, y, help->help_close_btn)) return HIT_HELP_CLOSE;
+        if (pt_in_rect(x, y, help->help_modal_box)) return HIT_HELP_MODAL;
         return HIT_HELP_BACKDROP;
     }
 
@@ -2940,6 +3520,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     if (pt_in_rect(x, y, L->btn_feed)) return HIT_BTN_FEED;
     if (pt_in_rect(x, y, L->btn_favs)) return HIT_BTN_FAVS;
     if (pt_in_rect(x, y, L->btn_history)) return HIT_BTN_HISTORY;
+    if (pt_in_rect(x, y, L->btn_settings)) return HIT_BTN_SETTINGS;
     if (pt_in_rect(x, y, L->btn_help)) return HIT_BTN_HELP;
     if (ui->show_filters && ui->view_kind != UI_VIEW_HISTORY) {
         if (pt_in_rect(x, y, L->btn_sort)) return HIT_BTN_SORT;
@@ -3043,6 +3624,7 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
         case HIT_BTN_FAVS:
         case HIT_BTN_HISTORY:
         case HIT_BTN_HELP:
+        case HIT_BTN_SETTINGS:
         case HIT_BTN_SORT:
         case HIT_BTN_TYPE:
         case HIT_BTN_LIVE:
@@ -3074,6 +3656,8 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
     }
 }
 
+static int settings_hit(UiState *ui, double x, double y);
+
 void ui_on_pointer_motion(void *ctx, double x, double y) {
     UiState *ui = ctx;
     double sc = config_effective_ui_scale(ui->cfg);
@@ -3081,6 +3665,14 @@ void ui_on_pointer_motion(void *ctx, double x, double y) {
     double ly = y / sc;
     ui->ptr_x = lx;
     ui->ptr_y = ly;
+
+    if (ui->settings.mode != SETTINGS_CLOSED) {
+        int hit = settings_hit(ui, lx, ly);
+        TtCursorShape cursor = settings_numeric(hit) ? TT_CURSOR_TEXT :
+                               hit >= 0 ? TT_CURSOR_POINTER : TT_CURSOR_DEFAULT;
+        wayland_set_cursor(ui->wl, cursor);
+        return;
+    }
 
     Layout L;
     compute_layout(ui, &L);
@@ -3319,12 +3911,471 @@ static void ime_commit_preedit_locally(UiState *ui) {
 static void toggle_help_modal(UiState *ui, bool open) {
     ui->show_help = open;
     if (open) {
+        ui->help_scroll_y = 0.0;
+        ui->help_max_scroll = 0.0;
+        ui->help_body_height = 0.0;
         ui->ctx_menu.open = false;
         ime_clear_preedit(ui);
         wayland_ime_set_enabled(ui->wl, false);
     } else if (ui->focus_zone == FOCUS_SEARCH) {
         wayland_ime_set_enabled(ui->wl, true);
         ime_sync_surrounding(ui, true);
+    }
+}
+
+static void scroll_help(UiState *ui, double delta) {
+    double next = fmax(0.0, fmin(ui->help_max_scroll, ui->help_scroll_y + delta));
+    if (next == ui->help_scroll_y) return;
+    ui->help_scroll_y = next;
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_refresh_geometry(UiState *ui) {
+    Layout layout;
+    desc_links_reset(ui);
+    compute_layout(ui, &layout);
+    clamp_list_scroll(ui, &layout);
+    ui->has_last_layout = false;
+    ui->settings.reveal = true;
+}
+
+static void settings_open(UiState *ui) {
+    TuiTubeConfig *cfg = ui->cfg;
+    char *theme = tt_strdup(cfg->theme_name ? cfg->theme_name : "");
+    char *format = tt_strdup(cfg->has_video_format && cfg->video_format ? cfg->video_format : "");
+    if (!theme || !format) {
+        free(theme);
+        free(format);
+        return;
+    }
+    bool theme_locked = config_settings_theme_locked(cfg);
+    ui->settings = (SettingsPanel){
+        .mode = SETTINGS_PREVIEW, .palette = cfg->theme,
+        .list_scroll = ui->list_scroll_y, .desc_scroll = ui->desc_scroll_y,
+        .theme_locked = theme_locked, .focus = theme_locked ? ROW_SCALE : ROW_THEME,
+        .pressed = -1, .pending_sponsor = cfg->sponsorblock, .pending_history = cfg->save_history,
+        .codec_locked = cfg->all_codecs, .original_format = format,
+    };
+    settings_read_format(&ui->settings, format);
+    ui->settings.original_codec = ui->settings.pending_codec;
+    ui->settings.original = settings_values(ui);
+    ui->settings.original.theme = theme;
+    ui->ctx_menu.open = false;
+    ui->hover_id = ui->pressed_id = HIT_NONE;
+    ui->dragging_splitter = ui->dragging_scrollbar = ui->dragging_desc_scrollbar = false;
+    ime_clear_preedit(ui);
+    wayland_ime_set_enabled(ui->wl, false);
+}
+
+static void settings_close(UiState *ui, bool restore) {
+    SettingsPanel *s = &ui->settings;
+    TuiTubeConfig *cfg = ui->cfg;
+    if (restore) {
+        unsigned changed = settings_changed(ui);
+        cfg->scale = s->original.scale;
+        cfg->font_size = s->original.font;
+        cfg->thumb_size = s->original.thumb;
+        cfg->dim_watched_videos = s->original.options[ROW_DIM];
+        cfg->infinite_scroll = s->original.options[ROW_INFINITE];
+        cfg->show_extra_metadata = s->original.options[ROW_METADATA];
+        cfg->single_click_select = s->original.options[ROW_SINGLE_CLICK];
+        cfg->theme = s->palette;
+        free(cfg->theme_name);
+        cfg->theme_name = s->original.theme;
+        s->original.theme = NULL;
+        ui->list_scroll_y = s->list_scroll;
+        ui->desc_scroll_y = s->desc_scroll;
+        if (changed & ((1u << ROW_SCALE) | (1u << ROW_FONT) | (1u << ROW_THUMB) | (1u << ROW_METADATA))) {
+            settings_refresh_geometry(ui);
+        }
+        wayland_set_opaque(ui->wl, cfg->theme.base.bg.a == 255);
+    }
+    free(s->original.theme);
+    free(s->original_format);
+    sb_free(&s->message);
+    g_clear_object(&s->message_layout);
+    *s = (SettingsPanel){0};
+    set_focus_zone(ui, ui->focus_zone);
+}
+
+static void settings_scroll(UiState *ui, double delta) {
+    SettingsPanel *s = &ui->settings;
+    double next = fmax(0.0, fmin(s->max_scroll, s->scroll + delta));
+    if (next == s->scroll) return;
+    s->scroll = next;
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_show_summary(UiState *ui, const char *notice) {
+    SettingsPanel *s = &ui->settings;
+    unsigned changed = settings_changed(ui);
+    settings_clear_message(s);
+    if (notice) sb_appendf(&s->message, "%s\n\n", notice);
+    sb_appendf(&s->message, "%s\n%s",
+               s->plan.create ? "Create this configuration file" : "Write these changes to",
+               s->plan.destination);
+    if (s->plan.create && ui->cfg->source_kind == CONFIG_SOURCE_FALLBACK && s->plan.source) {
+        sb_appendf(&s->message, "\n\nCopy configuration from\n%s", s->plan.source);
+    }
+    sb_append_char(&s->message, '\n');
+    for (int i = 0; i < ROW_COUNT; i++) {
+        if (!(changed & (1u << i))) continue;
+        char old[80], new_value[80];
+        settings_value_text(s->original, i, old, sizeof(old));
+        settings_value_text(settings_values(ui), i, new_value, sizeof(new_value));
+        sb_appendf(&s->message, "\n%s  %s → %s", settings_rows[i].label, old, new_value);
+    }
+    if ((changed & ((1u << ROW_QUALITY) | (1u << ROW_CODEC))) &&
+        s->original.options[ROW_QUALITY] < 0) {
+        sb_appendf(&s->message, "\n\nPrevious video_format\n%s", s->original_format);
+    }
+    s->scroll = 0;
+    s->focus = -1;
+}
+
+static void settings_apply(UiState *ui, int field, SettingsValues value) {
+    SettingsPanel *s = &ui->settings;
+    TuiTubeConfig *cfg = ui->cfg;
+    unsigned changed = settings_diff(ui, value) & (1u << field);
+    if (changed) {
+        switch (field) {
+            case ROW_SCALE: cfg->scale = value.scale; break;
+            case ROW_FONT: cfg->font_size = value.font; break;
+            case ROW_THUMB: cfg->thumb_size = value.thumb; break;
+            case ROW_DIM: cfg->dim_watched_videos = value.options[field]; break;
+            case ROW_INFINITE: cfg->infinite_scroll = value.options[field]; break;
+            case ROW_METADATA: cfg->show_extra_metadata = value.options[field]; break;
+            case ROW_SINGLE_CLICK: cfg->single_click_select = value.options[field]; break;
+            case ROW_HISTORY: s->pending_history = value.options[field]; break;
+            case ROW_SPONSOR: s->pending_sponsor = value.options[field]; break;
+            case ROW_QUALITY:
+                s->pending_quality = value.options[field];
+                if (!s->pending_quality || s->pending_codec < 0) s->pending_codec = 0;
+                else if (s->codec_locked && s->original_codec > 0) s->pending_codec = s->original_codec;
+                break;
+            case ROW_CODEC:
+                s->pending_codec = value.options[field];
+                if (s->pending_quality <= 0) s->pending_quality = SETTINGS_QUALITY_1080P60;
+                break;
+            case ROW_THEME:
+                if (config_apply_theme(cfg, value.theme)) {
+                    wayland_set_opaque(ui->wl, cfg->theme.base.bg.a == 255);
+                }
+                break;
+        }
+        if (field == ROW_SCALE || field == ROW_METADATA || settings_numeric(field)) settings_refresh_geometry(ui);
+    }
+    settings_clear_message(s);
+    s->reveal = true;
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_choose(UiState *ui, int option) {
+    SettingsPanel *s = &ui->settings;
+    s->dropdown = false;
+    if (option < 0 || option >= settings_option_count(s, s->focus)) return;
+    SettingsValues value = settings_values(ui);
+    if (s->focus == ROW_SCALE) value.scale = settings_scale_option(option);
+    value.options[s->focus] = s->focus == ROW_SPONSOR ? SPONSORBLOCK_AUTO - option : option;
+    if (s->focus == ROW_THEME) value.theme = (char *)settings_themes[option];
+    settings_apply(ui, s->focus, value);
+}
+
+static void settings_reset(UiState *ui, int field) {
+    if (!(settings_diff(ui, settings_defaults) & (1u << field))) return;
+    SettingsPanel *s = &ui->settings;
+    s->focus = field;
+    s->editing_number = false;
+    settings_apply(ui, field, settings_defaults);
+}
+
+static void settings_open_dropdown(UiState *ui) {
+    SettingsPanel *s = &ui->settings;
+    int selected = -1;
+    if (s->focus == ROW_THEME) selected = settings_theme_index(ui->cfg->theme_name);
+    if (s->focus >= ROW_QUALITY) selected = settings_values(ui).options[s->focus];
+    if (s->focus == ROW_SPONSOR) selected = SPONSORBLOCK_AUTO - selected;
+    if (s->focus == ROW_SCALE) {
+        for (int i = 0; i < settings_option_count(s, ROW_SCALE); i++) {
+            if (settings_scale_option(i) == ui->cfg->scale) selected = i;
+        }
+    }
+    if (!settings_option_count(s, s->focus)) return;
+    s->dropdown = true;
+    s->option = selected;
+    s->option_offset = 0;
+    s->reveal = true;
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_begin_number(UiState *ui) {
+    SettingsPanel *s = &ui->settings;
+    settings_value_text(settings_values(ui), s->focus, s->number, sizeof(s->number));
+    s->editing_number = s->select_number = true;
+    s->invalid_number = false;
+}
+
+static bool settings_finish_number(UiState *ui) {
+    SettingsPanel *s = &ui->settings;
+    if (!s->editing_number) return true;
+    bool font = s->focus == ROW_FONT;
+    int min = font ? 8 : 36;
+    int max = font ? 48 : 240;
+    int value = atoi(s->number);
+    s->invalid_number = value < min || value > max;
+    if (s->invalid_number) {
+        s->select_number = true;
+        s->reveal = true;
+        wayland_request_redraw(ui->wl);
+        return false;
+    }
+    s->editing_number = false;
+    SettingsValues next = settings_values(ui);
+    if (font) next.font = value;
+    else next.thumb = value;
+    settings_apply(ui, s->focus, next);
+    return true;
+}
+
+static void settings_back(UiState *ui) {
+    SettingsPanel *s = &ui->settings;
+    if (s->mode == SETTINGS_CONFIRM) {
+        s->mode = SETTINGS_PREVIEW;
+        s->scroll = 0;
+        s->focus = -1;
+        settings_clear_message(s);
+    } else {
+        settings_close(ui, s->mode == SETTINGS_PREVIEW);
+    }
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_activate(UiState *ui, int control) {
+    SettingsPanel *s = &ui->settings;
+    if (control == ROW_COUNT) {
+        settings_back(ui);
+        return;
+    }
+    if (control != ROW_COUNT + 1 || s->mode == SETTINGS_SAVED) return;
+
+    char error[PATH_MAX + 128];
+    if (s->mode == SETTINGS_PREVIEW) {
+        if (!settings_changed(ui)) return;
+        if (!config_settings_plan(ui->cfg, &s->plan, error, sizeof(error))) {
+            settings_clear_message(s);
+            sb_appendf(&s->message, "%s\n%s", error,
+                       ui->cfg->save_path ? ui->cfg->save_path : "Configuration path unavailable");
+            if (ui->cfg->source_path) sb_appendf(&s->message, "\n%s", ui->cfg->source_path);
+            s->scroll = HUGE_VAL;
+            s->focus = -1;
+        } else {
+            s->mode = SETTINGS_CONFIRM;
+            settings_show_summary(ui, NULL);
+        }
+    } else {
+        unsigned rows = settings_changed(ui);
+        unsigned fields = 0;
+        for (int row = 0; row < ROW_COUNT; row++) {
+            if (rows & (1u << row)) fields |= 1u << settings_rows[row].field;
+        }
+        char format[32];
+        if (fields & (1u << SETTING_FORMAT)) {
+            settings_format_text(s->pending_quality, s->pending_codec, format, sizeof(format));
+        }
+        ConfigPendingSettings pending = {
+            .video_format = format, .sponsorblock = s->pending_sponsor, .save_history = s->pending_history
+        };
+        ConfigSaveResult result = config_save_settings(ui->cfg, fields, &pending,
+                                                       &s->plan, error, sizeof(error));
+        if (result == CONFIG_SAVE_OK) {
+            s->mode = SETTINGS_SAVED;
+            s->scroll = 0;
+            s->focus = ROW_COUNT;
+            settings_clear_message(s);
+            sb_appendf(&s->message, "Saved to\n%s", ui->cfg->save_path);
+        } else {
+            settings_show_summary(ui, result == CONFIG_SAVE_CONFIRM
+                ? "The source or destination changed. Review and confirm again." : error);
+        }
+    }
+    wayland_request_redraw(ui->wl);
+}
+
+enum { SETTINGS_RESET = ROW_COUNT + 2, SETTINGS_OPTION = SETTINGS_RESET + ROW_COUNT };
+
+static int settings_hit(UiState *ui, double x, double y) {
+    const SettingsPanel *s = &ui->settings;
+    SettingsLayout l;
+    settings_layout(ui, &l);
+    if (s->mode == SETTINGS_SAVED) return pt_in_rect(x, y, l.save) ? ROW_COUNT : -1;
+    if (pt_in_rect(x, y, l.back)) return ROW_COUNT;
+    if (pt_in_rect(x, y, l.save) &&
+        (s->mode != SETTINGS_PREVIEW || settings_changed(ui) || s->editing_number)) {
+        return ROW_COUNT + 1;
+    }
+    if (s->mode != SETTINGS_PREVIEW || !pt_in_rect(x, y, l.body)) return -1;
+    if (s->dropdown) {
+        SettingsDropdown menu = settings_dropdown_layout(s, &l);
+        int offset = (int)fmin(s->option_offset, settings_option_count(s, s->focus) - menu.visible);
+        for (int i = 0; i < menu.visible; i++) {
+            if (pt_in_rect(x, y, settings_option_rect(&menu, i))) return SETTINGS_OPTION + offset + i;
+        }
+        return -1;
+    }
+    unsigned modified = settings_diff(ui, settings_defaults);
+    for (int i = 0; i < ROW_COUNT; i++) {
+        if (settings_row_locked(s, i)) continue;
+        double top = l.body.y + i * l.row - s->scroll;
+        Rect value = settings_row_control(&l, top);
+        if (pt_in_rect(x, y, value)) return i;
+        if ((modified & (1u << i)) && pt_in_rect(x, y, settings_reset_rect(&l, value))) {
+            return SETTINGS_RESET + i;
+        }
+    }
+    return -1;
+}
+
+static void settings_pointer(UiState *ui, bool pressed, bool double_click, double x, double y) {
+    SettingsPanel *s = &ui->settings;
+    int hit = settings_hit(ui, x, y);
+    if (pressed) {
+        s->pressed = double_click && hit == ROW_COUNT + 1 ? -1 : hit;
+        return;
+    }
+    int start = s->pressed;
+    s->pressed = -1;
+    if (hit != start) return;
+    if (hit >= SETTINGS_OPTION) {
+        settings_choose(ui, hit - SETTINGS_OPTION);
+        return;
+    }
+    if (hit >= SETTINGS_RESET) {
+        settings_reset(ui, hit - SETTINGS_RESET);
+        return;
+    }
+    if (hit == ROW_COUNT) {
+        settings_back(ui);
+        return;
+    }
+    if (hit != s->focus && !settings_finish_number(ui)) return;
+    s->dropdown = false;
+    if (hit >= 0 && hit < ROW_COUNT) {
+        s->focus = hit;
+        s->reveal = true;
+        if (settings_numeric(hit)) {
+            if (!s->editing_number) settings_begin_number(ui);
+            s->select_number = true;
+        } else {
+            settings_open_dropdown(ui);
+        }
+    } else if (hit == ROW_COUNT + 1) {
+        settings_activate(ui, hit);
+    }
+    wayland_request_redraw(ui->wl);
+}
+
+static void settings_key(UiState *ui, uint32_t mods, xkb_keysym_t sym, const char *utf8,
+                         bool pressed) {
+    if (!pressed) return;
+    SettingsPanel *s = &ui->settings;
+    if (sym == XKB_KEY_Escape) {
+        if (s->dropdown || s->editing_number) {
+            s->dropdown = s->editing_number = false;
+            s->reveal = true;
+            settings_clear_message(s);
+            wayland_request_redraw(ui->wl);
+        } else {
+            settings_back(ui);
+        }
+        return;
+    }
+    bool enter = !mods && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter);
+    bool activate = enter || (!mods && sym == XKB_KEY_space);
+    if (s->dropdown && !mods && (sym == XKB_KEY_Up || sym == XKB_KEY_Down ||
+                                 sym == XKB_KEY_Home || sym == XKB_KEY_End || activate)) {
+        int count = settings_option_count(s, s->focus);
+        if (activate) {
+            if (s->option >= 0) settings_choose(ui, s->option);
+        } else {
+            if (sym == XKB_KEY_Home) s->option = 0;
+            else if (sym == XKB_KEY_End || (s->option < 0 && sym == XKB_KEY_Up)) s->option = count - 1;
+            else s->option = (s->option + count + (sym == XKB_KEY_Down ? 1 : -1)) % count;
+            s->reveal = true;
+            wayland_request_redraw(ui->wl);
+        }
+        return;
+    }
+    bool preview = s->mode == SETTINGS_PREVIEW;
+    if (preview && !mods && sym == XKB_KEY_Delete && !s->dropdown && !s->editing_number &&
+        s->focus >= 0 && s->focus < ROW_COUNT) {
+        settings_reset(ui, s->focus);
+        return;
+    }
+    int direction = 0;
+    if ((sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) && !(mods & ~TT_MOD_SHIFT)) {
+        direction = sym == XKB_KEY_ISO_Left_Tab || mods & TT_MOD_SHIFT ? -1 : 1;
+    } else if (!mods && preview && (sym == XKB_KEY_Up || sym == XKB_KEY_Down)) {
+        direction = sym == XKB_KEY_Down ? 1 : -1;
+    }
+    if (direction) {
+        if (!settings_finish_number(ui)) return;
+        s->dropdown = false;
+        int first = preview ? 0 : ROW_COUNT;
+        int last = s->mode == SETTINGS_SAVED || (preview && !settings_changed(ui))
+                 ? ROW_COUNT : ROW_COUNT + 1;
+        do {
+            s->focus += direction;
+            if (s->focus < first) s->focus = direction > 0 ? first : last;
+            if (s->focus > last) s->focus = first;
+        } while (preview && settings_row_locked(s, s->focus));
+        s->reveal = true;
+        wayland_request_redraw(ui->wl);
+        return;
+    }
+    if (preview && settings_numeric(s->focus)) {
+        if (enter) {
+            if (s->editing_number) settings_finish_number(ui);
+            else {
+                settings_begin_number(ui);
+                wayland_request_redraw(ui->wl);
+            }
+            return;
+        }
+        if (s->editing_number && mods == TT_MOD_CTRL && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+            s->select_number = true;
+            wayland_request_redraw(ui->wl);
+            return;
+        }
+        char digit = sym >= XKB_KEY_0 && sym <= XKB_KEY_9 ? (char)sym :
+                     utf8 && utf8[0] >= '0' && utf8[0] <= '9' && !utf8[1] ? utf8[0] : '\0';
+        if (!mods && (digit || (s->editing_number && sym == XKB_KEY_BackSpace))) {
+            if (!s->editing_number) settings_begin_number(ui);
+            size_t len = s->select_number ? 0 : strlen(s->number);
+            if (digit && len + 1 < sizeof(s->number)) s->number[len++] = digit;
+            if (!digit && len) len--;
+            s->number[len] = '\0';
+            s->select_number = false;
+            s->invalid_number = false;
+            settings_clear_message(s);
+            s->reveal = true;
+            wayland_request_redraw(ui->wl);
+            return;
+        }
+    }
+    if (mods) return;
+    SettingsLayout l;
+    settings_layout(ui, &l);
+    switch (sym) {
+        case XKB_KEY_Page_Up: settings_scroll(ui, -l.body.h); return;
+        case XKB_KEY_Page_Down: settings_scroll(ui, l.body.h); return;
+        case XKB_KEY_Home: settings_scroll(ui, -s->max_scroll); return;
+        case XKB_KEY_End: settings_scroll(ui, s->max_scroll); return;
+        case XKB_KEY_Up: settings_scroll(ui, -l.control); return;
+        case XKB_KEY_Down: settings_scroll(ui, l.control); return;
+    }
+    if (activate) {
+        if (preview && settings_option_count(s, s->focus)) settings_open_dropdown(ui);
+        else settings_activate(ui, s->focus);
     }
 }
 
@@ -3336,6 +4387,11 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
     double ly = y / sc;
     ui->ptr_x = lx;
     ui->ptr_y = ly;
+
+    if (ui->settings.mode != SETTINGS_CLOSED) {
+        if (btn == TT_BTN_LEFT) settings_pointer(ui, pressed, double_click, lx, ly);
+        return;
+    }
 
     if (btn == TT_BTN_BACK) {
         if (pressed && ui->cbs.on_navigate_back) {
@@ -3486,6 +4542,9 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             set_focus_zone(ui, FOCUS_LIST);
             if (ui->cbs.on_show_history) ui->cbs.on_show_history(ui->user_ctx);
             break;
+        case HIT_BTN_SETTINGS:
+            settings_open(ui);
+            break;
         case HIT_BTN_HELP:
             toggle_help_modal(ui, !ui->show_help);
             break;
@@ -3595,7 +4654,30 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
 void ui_on_pointer_axis(void *ctx, double dx, double dy) {
     (void)dx;
     UiState *ui = ctx;
-    if (ui->show_help) return;
+    double step = dy * 4.5;
+    if (ui->settings.mode != SETTINGS_CLOSED) {
+        SettingsPanel *s = &ui->settings;
+        if (s->dropdown && dy != 0.0) {
+            SettingsLayout l;
+            settings_layout(ui, &l);
+            SettingsDropdown menu = settings_dropdown_layout(s, &l);
+            int max_offset = settings_option_count(s, s->focus) - menu.visible;
+            int next = (int)fmax(0, fmin(max_offset, s->option_offset + (dy > 0.0 ? 1 : -1)));
+            if (next != s->option_offset) {
+                s->option_offset = next;
+                s->reveal = false;
+                wayland_request_redraw(ui->wl);
+            }
+        } else if (!s->dropdown) {
+            settings_scroll(ui, step);
+        }
+        return;
+    }
+    if (ui->show_help) {
+        double page = ui->help_body_height;
+        scroll_help(ui, fmax(-page, fmin(page, step)));
+        return;
+    }
     if (ui->ctx_menu.open) {
         ui->ctx_menu.open = false;
         wayland_request_redraw(ui->wl);
@@ -3604,7 +4686,6 @@ void ui_on_pointer_axis(void *ctx, double dx, double dy) {
     Layout L;
     compute_layout(ui, &L);
 
-    double step = dy * 4.5;
     if (pt_in_rect(ui->ptr_x, ui->ptr_y, L.right_pane)) {
         ui->desc_scroll_y += step;
         if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
@@ -3838,7 +4919,8 @@ void ui_on_ime(void *ctx, const WaylandImeEvent *ev) {
         return;
     }
 
-    if (ui->focus_zone != FOCUS_SEARCH || ui->show_help) {
+    if (ui->focus_zone != FOCUS_SEARCH || ui->show_help ||
+        ui->settings.mode != SETTINGS_CLOSED) {
         ime_clear_preedit(ui);
         return;
     }
@@ -3938,14 +5020,36 @@ static bool is_modifier_keysym(xkb_keysym_t sym) {
 
 void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                const char *utf8, bool pressed) {
-    if (!pressed) return;
     UiState *ui = ctx;
+    if (ui->settings.mode != SETTINGS_CLOSED) {
+        settings_key(ui, mods, sym, utf8, pressed);
+        return;
+    }
+    if (!pressed) return;
+    if (!ui->show_help && mods == TT_MOD_CTRL && sym == XKB_KEY_comma &&
+        config_match_keybinding(ui->cfg, mods, sym) == ACT_NONE) {
+        settings_open(ui);
+        wayland_request_redraw(ui->wl);
+        return;
+    }
 
     if (ui->show_help) {
         if (sym == XKB_KEY_Escape ||
             config_match_keybinding(ui->cfg, mods, sym) == ACT_TOGGLE_HELP) {
             toggle_help_modal(ui, false);
             wayland_request_redraw(ui->wl);
+        } else if (mods == 0) {
+            double line = fmin(ui->cfg->font_size * 1.6 + SP_SM, ui->help_body_height * 0.5);
+            double page = ui->help_body_height - line;
+            switch (sym) {
+                case XKB_KEY_Up:        scroll_help(ui, -line); break;
+                case XKB_KEY_Down:      scroll_help(ui, line); break;
+                case XKB_KEY_Page_Up:   scroll_help(ui, -page); break;
+                case XKB_KEY_Page_Down: scroll_help(ui, page); break;
+                case XKB_KEY_Home:      scroll_help(ui, -ui->help_max_scroll); break;
+                case XKB_KEY_End:       scroll_help(ui, ui->help_max_scroll); break;
+                default: break;
+            }
         }
         return;
     }
@@ -4228,7 +5332,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
 
 bool ui_can_escape_internally(const UiState *ui) {
     if (!ui) return false;
-    if (ui->show_help || ui->ctx_menu.open) return true;
+    if (ui->show_help || ui->ctx_menu.open || ui->settings.mode != SETTINGS_CLOSED) return true;
     if (ui->focus_zone == FOCUS_SEARCH &&
         (ui->search_len > 0 || ui->ime_preedit_len > 0 || ui->list.count > 0)) {
         return true;

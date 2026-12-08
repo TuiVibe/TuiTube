@@ -22,7 +22,7 @@ jobs:
             libwayland-bin wayland-protocols \
             libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev \
             libfontconfig-dev libcurl4-openssl-dev \
-            libjpeg-dev libpng-dev
+            libjpeg-dev libpng-dev libsqlite3-dev
           git clone --depth 1 https://github.com/ibireme/yyjson.git /tmp/yyjson
           cmake -S /tmp/yyjson -B /tmp/yyjson/build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -45,6 +45,9 @@ jobs:
       - name: Smoke test CLI & reproducibility
         run: |
           ./tuitube --help
+          for binary in ./tuitube ./tuitube.so; do
+            ldd "$binary" | grep -E "libsqlite3[.]so[^ ]* => /"
+          done
           ./tuitube --version | grep -Eq '^TuiTube v?[0-9]'
           h1=$(sha256sum ./tuitube | awk '{print $1}')
           make clean && make release
@@ -86,6 +89,7 @@ jobs:
           update: true
           install: >-
             make
+            diffutils
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
             mingw-w64-ucrt-x86_64-pkgconf
@@ -95,6 +99,7 @@ jobs:
             mingw-w64-ucrt-x86_64-yyjson
             mingw-w64-ucrt-x86_64-libjpeg-turbo
             mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-sqlite3
 
       - name: Lint
         run: make lint
@@ -122,6 +127,12 @@ jobs:
             printf '%s\n' tuitube-plugin.dll
             ldd ./tuitube.dll ./tuitube-plugin.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r -n1 basename
           } | sort -u > dist/tuitube-windows-x64/PLUGIN-DEPS.txt
+          test -s dist/tuitube-windows-x64/libsqlite3-0.dll
+          grep -Fxiq libsqlite3-0.dll dist/tuitube-windows-x64/PLUGIN-DEPS.txt
+          objdump -p ./tuitube.exe | grep -i 'DLL Name: libsqlite3-0.dll'
+          objdump -p ./tuitube-plugin.dll | grep -i 'DLL Name: libsqlite3-0.dll'
+          if objdump -p ./tuitube.dll | grep -i 'DLL Name: libsqlite3-0.dll'; then exit 1; fi
+          env PATH="/c/Windows/System32:/c/Windows" ./dist/tuitube-windows-x64/tuitube.exe --help
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

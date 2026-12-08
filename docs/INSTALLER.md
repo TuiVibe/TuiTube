@@ -221,6 +221,21 @@ The installer never deletes user config/state:
 - favorites, history, downloads, thumbnail cache
 - unmanaged files inside the app directory (moved to `*.preserved.<timestamp>` on uninstall)
 
+## Rolling back watch history
+
+Prebuilt Linux releases use the system SQLite runtime library (`sqlite` on Arch and `libsqlite3-0` on Ubuntu). Windows releases bundle it, including for the mpv plugin.
+
+If you need to downgrade to a version that writes `history.json`, close both clients and back up `history.sqlite3` and the retained `history.json` first. The retained JSON only contains plays from before the upgrade. Export the current database as a UTF-8 JSON array using the following query in a SQLite client.
+
+```sql
+SELECT video_id, title, original_title, author, author_id,
+       duration_text, thumbnail_url, watched_at
+FROM watch_history
+ORDER BY recency DESC;
+```
+
+Use `[]` for an empty result. Save the export as `history.json` in a temporary test profile and open that profile with the older version. Confirm that plays recorded after the upgrade are present and in order. Once verified, copy the export to the active profile as `history.json` and start the downgraded app and plugin.
+
 ## Plugin Installation
 
 Initial plugin installation is opt-in.

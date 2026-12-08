@@ -89,6 +89,44 @@ typedef enum {
     SPONSORBLOCK_AUTO
 } SponsorBlockMode;
 
+typedef enum {
+    CONFIG_SOURCE_DEFAULTS, CONFIG_SOURCE_STANDARD, CONFIG_SOURCE_EXPLICIT,
+    CONFIG_SOURCE_PORTABLE, CONFIG_SOURCE_OVERRIDE,
+    CONFIG_SOURCE_FALLBACK
+} ConfigSource;
+
+#define CONFIG_DEFAULT_SCALE 0.0
+#define CONFIG_DEFAULT_FONT_SIZE 13
+#define CONFIG_DEFAULT_THEME "dark"
+#define CONFIG_DEFAULT_THUMB_SIZE 72
+#define CONFIG_DEFAULT_DIM_WATCHED true
+#define CONFIG_DEFAULT_INFINITE_SCROLL false
+#define CONFIG_DEFAULT_EXTRA_METADATA false
+#define CONFIG_DEFAULT_SINGLE_CLICK false
+#define CONFIG_DEFAULT_SAVE_HISTORY true
+#define CONFIG_DEFAULT_SPONSORBLOCK SPONSORBLOCK_AUTO
+
+typedef enum {
+    SETTING_THEME, SETTING_SCALE, SETTING_FONT, SETTING_THUMB, SETTING_FORMAT,
+    SETTING_SPONSOR, SETTING_HISTORY, SETTING_INFINITE, SETTING_DIM,
+    SETTING_METADATA, SETTING_SINGLE_CLICK,
+    SETTING_COUNT
+} SettingField;
+
+typedef struct {
+    const char *source, *destination;
+    TtFileIdentity source_id, destination_id;
+    bool create;
+} ConfigSavePlan;
+
+typedef struct {
+    const char *video_format;
+    SponsorBlockMode sponsorblock;
+    bool save_history;
+} ConfigPendingSettings;
+
+typedef enum { CONFIG_SAVE_ERROR, CONFIG_SAVE_CONFIRM, CONFIG_SAVE_OK } ConfigSaveResult;
+
 typedef struct {
     char *language;
     char *region;
@@ -112,7 +150,6 @@ typedef struct {
     bool has_sub_language;
     char *theme_name;
     char *theme_path;
-    char *mascot;
     bool single_click_select;
     bool show_extra_metadata;
     bool infinite_scroll;
@@ -136,6 +173,11 @@ typedef struct {
     char cache_dir[PATH_MAX];
     bool portable_mode;
     Theme theme;
+    ConfigSource source_kind, standard_source_kind;
+    char *source_path;
+    char *save_path;
+    struct yyjson_doc *settings_baseline;
+    bool source_invalid;
 } TuiTubeConfig;
 
 void theme_init_builtin(Theme *t, const char *name);
@@ -159,10 +201,19 @@ bool config_load(TuiTubeConfig *cfg, const char *cli_config_dir);
 bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
                       const char *override_config_file);
 bool config_apply_theme(TuiTubeConfig *cfg, const char *theme_name);
+bool config_settings_theme_locked(const TuiTubeConfig *cfg);
 double config_effective_ui_scale(const TuiTubeConfig *cfg);
 char *config_resolve_asset_path(const TuiTubeConfig *cfg, const char *rel_or_abs);
 char *config_resolve_download_dir(const TuiTubeConfig *cfg);
 bool config_save_autoplay(const TuiTubeConfig *cfg);
+bool config_settings_plan(const TuiTubeConfig *cfg, ConfigSavePlan *plan,
+                          char *error, size_t error_cap);
+ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
+                                      const ConfigPendingSettings *pending,
+                                      ConfigSavePlan *plan, char *error, size_t error_cap);
+bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
+                          const char *raw, size_t len, StrBuf *out,
+                          char *error, size_t error_cap);
 void config_free(TuiTubeConfig *cfg);
 
 #endif

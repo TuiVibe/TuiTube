@@ -59,8 +59,15 @@ static char *favlist_path(const AppState *app) {
     return tt_path_join(app->cfg.config_dir, "favlist.json");
 }
 
-static char *history_path(const AppState *app) {
-    return tt_path_join(app->cfg.config_dir, "history.json");
+static bool open_history(AppState *app) {
+    if (!app->history_store) {
+        app->history_store = history_store_open(app->cfg.config_dir);
+    }
+    return app->history_store != NULL;
+}
+
+static bool refresh_history(AppState *app) {
+    return open_history(app) && history_store_load(app->history_store, &app->history);
 }
 
 /* Async job payloads & results */
@@ -755,7 +762,9 @@ static void cb_show_history(void *ctx) {
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, false);
     ui_set_search_text(app->ui, "");
+    bool history_loaded = refresh_history(app);
     show_history_results(app, "");
+    if (!history_loaded) ui_set_status(app->ui, "Could not load watch history");
     sync_ui_nav(app);
     sync_selected_item_details(app);
     enqueue_original_title_jobs_from(app, 0);
@@ -792,6 +801,7 @@ struct AppPlayback {
     bool eof;
     bool dormant;
     bool sponsor_done;
+    SponsorBlockMode sponsor_mode;
     bool sponsor_normalized;
     bool sponsor_markers_added;
     bool sponsor_prompt;
@@ -810,12 +820,12 @@ struct AppChild {
 
 static void record_play(AppState *app, const MediaItem *item) {
     if (!app->cfg.save_history) return;
-    history_record(&app->history, item, (int64_t)time(NULL));
-    char *path = history_path(app);
-    if (path) {
-        history_save(&app->history, path);
-        free(path);
+    if (!open_history(app) ||
+        !history_store_record(app->history_store, item, (int64_t)time(NULL))) {
+        ui_set_status(app->ui, "Could not save watch history");
+        return;
     }
+    if (!refresh_history(app)) ui_set_status(app->ui, "Could not refresh watch history");
     ui_mark_video_watched(app->ui, item->id);
 }
 
@@ -824,8 +834,8 @@ static bool playback_keep_open(AppState *app, AppPlayback *play, const char *val
     return app->host.keep_open(app->play_ctx, value, resume);
 }
 
-static bool sponsor_tracking(const AppState *app, const AppPlayback *play) {
-    return app->cfg.sponsorblock != SPONSORBLOCK_OFF && !play->sponsor_done;
+static bool sponsor_tracking(const AppPlayback *play) {
+    return play->sponsor_mode != SPONSORBLOCK_OFF && !play->sponsor_done;
 }
 
 static void sponsor_clear_prompt(AppState *app, AppPlayback *play) {
@@ -847,8 +857,8 @@ static void sponsor_reset(AppState *app, AppPlayback *play) {
     play->sponsor_markers_added = false;
 }
 
-static void release_idle_observer(AppState *app, AppPlayback *play) {
-    if (play->dormant && !sponsor_tracking(app, play)) {
+static void release_idle_observer(AppPlayback *play) {
+    if (play->dormant && !sponsor_tracking(play)) {
         player_observer_destroy(play->observer);
         play->observer = NULL;
     }
@@ -871,9 +881,10 @@ static void handle_sponsorblock_result(AppState *app, HttpResult *result) {
 }
 
 void app_skip_sponsor(AppState *app) {
-    if (!app || app->cfg.sponsorblock != SPONSORBLOCK_MANUAL) return;
+    if (!app) return;
     for (AppPlayback *play = app->playback; play; play = play->next) {
-        if (!play->target.endpoint[0] && play->entry && play->sponsor_prompt) {
+        if (play->sponsor_mode == SPONSORBLOCK_MANUAL &&
+            !play->target.endpoint[0] && play->entry && play->sponsor_prompt) {
             play->sponsor_key_pending = true;
             return;
         }
@@ -881,7 +892,7 @@ void app_skip_sponsor(AppState *app) {
 }
 
 static void sponsor_tick(AppState *app, AppPlayback *play, const PlayerPlayback *state) {
-    if (!sponsor_tracking(app, play)) return;
+    if (!sponsor_tracking(play)) return;
     if (!play->sponsor_generation) {
         char *id = tt_strdup(play->current.id);
         play->sponsor_generation = ++app->play_gen;
@@ -924,7 +935,7 @@ static void sponsor_tick(AppState *app, AppPlayback *play, const PlayerPlayback 
     }
     if (!segment || !state->seekable) return;
 
-    bool manual = app->cfg.sponsorblock == SPONSORBLOCK_MANUAL;
+    bool manual = play->sponsor_mode == SPONSORBLOCK_MANUAL;
     if (manual && !play->sponsor_prompt) {
         play->sponsor_prompt = play->observer ?
             player_observer_sponsor_prompt(play->observer, app->cfg.sponsorblock_key) :
@@ -943,7 +954,7 @@ static void sponsor_tick(AppState *app, AppPlayback *play, const PlayerPlayback 
 static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
     if (restore && play->keep_open[0]) {
         PlayerPlayback snapshot = {0};
-        if (!play->observer && app->host.sample(app->play_ctx, &snapshot)) {
+        if (!play->observer && app->host.sample(app->play_ctx, &snapshot, false)) {
             restore = snapshot.entry == play->entry;
             play->eof = snapshot.eof;
         }
@@ -954,7 +965,7 @@ static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
     play->pending = false;
     play->visited_count = 0;
     play->dormant = true;
-    release_idle_observer(app, play);
+    release_idle_observer(play);
     media_item_free_fields(&play->successor);
 }
 
@@ -1018,7 +1029,7 @@ static void handle_autoplay_result(AppState *app, const HttpResult *res) {
 static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     PlayerPlayback state = {0};
     int ready = play->observer ? player_observer_poll(play->observer, &state) :
-                (int)app->host.sample(app->play_ctx, &state);
+                (int)app->host.sample(app->play_ctx, &state, sponsor_tracking(play));
     uint64_t now = player_clock_ms();
     *restore = play->entry != 0 && ready >= 0;
     if (ready < 0) return false;
@@ -1043,7 +1054,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     *restore = true;
     sponsor_tick(app, play, &state);
     if (play->dormant) {
-        release_idle_observer(app, play);
+        release_idle_observer(play);
         return true;
     }
     if (!app->cfg.autoplay || !state.single || !state.keep_open[0] ||
@@ -1077,6 +1088,8 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
                   app->host.advance(app->play_ctx, &app->cfg, &play->successor, NULL, 0);
     if (!loaded) return false;
     sponsor_reset(app, play);
+    play->sponsor_mode = app->cfg.sponsorblock;
+    if (sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
     media_item_free_fields(&play->current);
     play->current = play->successor;
     memset(&play->successor, 0, sizeof(play->successor));
@@ -1096,9 +1109,9 @@ bool app_poll_playback(AppState *app) {
     for (AppPlayback **link = &app->playback; *link;) {
         AppPlayback *play = *link;
         bool restore = false;
-        if ((play->dormant && !sponsor_tracking(app, play)) || playback_tick(app, play, &restore)) {
-            release_idle_observer(app, play);
-            tracking |= !play->dormant || sponsor_tracking(app, play);
+        if ((play->dormant && !sponsor_tracking(play)) || playback_tick(app, play, &restore)) {
+            release_idle_observer(play);
+            tracking |= !play->dormant || sponsor_tracking(play);
             link = &play->next;
         } else {
             if (app->cfg.autoplay && !play->entry && !play->automatic)
@@ -1132,7 +1145,8 @@ static void track_playback(AppState *app, const MediaItem *item, const PlayerTar
         if (app->cfg.autoplay) ui_set_status(app->ui, "Autoplay is unavailable");
         return;
     }
-    if (target && sponsor_tracking(app, play)) player_observer_sponsor_enable(play->observer);
+    play->sponsor_mode = app->cfg.sponsorblock;
+    if (target && sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
     play->deadline = player_clock_ms() + 15000;
     play->previous_entry = previous_entry;
     play->next = app->playback;
@@ -1181,7 +1195,7 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
     PlayerPlayback previous = {0};
     bool played;
     if (host || (!separate && player_is_vlc(app->cfg.player_path) && app->play_fn)) {
-        if (host && app->host.sample) app->host.sample(app->play_ctx, &previous);
+        if (host && app->host.sample) app->host.sample(app->play_ctx, &previous, false);
         played = app->play_fn && app->play_fn(app->play_ctx, &app->cfg, it, err, sizeof(err));
     } else {
         TuiTubeConfig cfg = app->cfg;
@@ -1513,11 +1527,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
     }
 
     history_init(&app->history);
-    char *hp = history_path(app);
-    if (hp) {
-        history_load(&app->history, hp);
-        free(hp);
-    }
+    refresh_history(app);
 
     app->thumbs = thumb_cache_create(app->cfg.cache_dir);
     app->pool = http_pool_create(4);
@@ -1616,6 +1626,8 @@ void app_destroy(AppState *app) {
         thumb_cache_destroy(app->thumbs);
         app->thumbs = NULL;
     }
+    history_store_close(app->history_store);
+    app->history_store = NULL;
     history_free(&app->history);
     favlist_free(&app->favs);
     nav_stack_free(&app->nav_stack);
@@ -1669,8 +1681,7 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
     }
 }
 
-static void handle_original_title_result(AppState *app, const HttpResult *res,
-                                         bool *history_dirty) {
+static void handle_original_title_result(AppState *app, const HttpResult *res) {
     OriginalTitleJobRes *ot = res->data;
     if (!ot || !ot->ok || res->request_gen != app->list_gen ||
         !ot->video_id[0] || !ot->title[0]) {
@@ -1692,15 +1703,11 @@ static void handle_original_title_result(AppState *app, const HttpResult *res,
     if (ui_set_detail_original_title(app->ui, ot->video_id, ot->title)) {
         applied = true;
     }
-    for (size_t i = 0; i < app->history.count; i++) {
-        HistoryEntry *h = &app->history.items[i];
-        if (strcmp(h->video_id, ot->video_id) == 0 &&
-            (!h->original_title || !h->original_title[0])) {
-            free(h->original_title);
-            h->original_title = tt_strdup(ot->title);
-            *history_dirty = true;
-            break;
-        }
+    bool changed;
+    if (app->history_store &&
+        history_store_fill_original_title(app->history_store, ot->video_id, ot->title, &changed) &&
+        changed) {
+        refresh_history(app);
     }
     if (applied) wayland_request_redraw(app->wl);
 }
@@ -1791,7 +1798,6 @@ void app_process_async_results(AppState *app) {
     if (!app || !app->pool || !app->ui) return;
     http_pool_drain_notify(app->pool);
     HttpResult res;
-    bool history_dirty = false;
     while (http_pool_pop_result(app->pool, &res)) {
         if (res.kind == RES_PROGRESS) {
             if (res.request_gen == app->list_gen && res.progress_text) {
@@ -1827,20 +1833,13 @@ void app_process_async_results(AppState *app) {
                 handle_autoplay_result(app, &res);
                 break;
             case JOB_ORIGINAL_TITLE:
-                handle_original_title_result(app, &res, &history_dirty);
+                handle_original_title_result(app, &res);
                 break;
             case JOB_RESOLVE_URL:
                 handle_resolve_job_result(app, &res);
                 break;
         }
         http_result_free(&res);
-    }
-    if (history_dirty) {
-        char *hp = history_path(app);
-        if (hp) {
-            history_save(&app->history, hp);
-            free(hp);
-        }
     }
 }
 

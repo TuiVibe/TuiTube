@@ -53,7 +53,6 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
 void ui_destroy(UiState *ui);
 
 void ui_reload_font(UiState *ui);
-void ui_reload_mascot(UiState *ui);
 
 void ui_set_status(UiState *ui, const char *fmt, ...);
 void ui_set_list(UiState *ui, MediaList *new_list, bool append);

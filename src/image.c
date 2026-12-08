@@ -260,18 +260,6 @@ cairo_surface_t *image_buffer_to_cairo(ImageBuffer *buf) {
     return surf;
 }
 
-cairo_surface_t *image_load_cairo_file(const char *path) {
-    if (!path || !path[0]) return NULL;
-    size_t len = 0;
-    char *raw = tt_read_file(path, &len);
-    if (!raw) return NULL;
-    ImageBuffer buf;
-    bool ok = image_decode_bytes((const uint8_t *)raw, len, &buf);
-    free(raw);
-    if (!ok) return NULL;
-    return image_buffer_to_cairo(&buf);
-}
-
 void image_resolve_thumb_url(ItemKind kind, const char *id, const char *raw_url,
                              char *out, size_t out_cap) {
     if (!out || out_cap == 0) return;

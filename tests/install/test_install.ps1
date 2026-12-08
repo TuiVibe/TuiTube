@@ -674,6 +674,11 @@ function Test-UninstallPreservesData {
     [IO.File]::WriteAllText((Join-Path $config 'tuitube.json'), '{"user":true}')
     [IO.File]::WriteAllText((Join-Path $config 'favlist.json'), 'fav')
     [IO.File]::WriteAllText((Join-Path $config 'history.json'), 'hist')
+    [IO.File]::WriteAllText((Join-Path $config 'history.sqlite3'), 'database')
+    New-Release 'v0.2.0-test' (Join-Path $case 'release')
+    Assert-Exit 'upgrade exits zero' 0 { Invoke-Installer @('-Version','v0.2.0-test') }
+    Assert-Equal 'upgrade preserves legacy history' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
+    Assert-Equal 'upgrade preserves SQLite history' 'database' ([IO.File]::ReadAllText((Join-Path $config 'history.sqlite3')))
     Assert-Exit 'uninstall exits zero' 0 { Invoke-Installer @('-Uninstall') }
     Assert-True 'app directory removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube')))
     Assert-True 'shim removed' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')))
@@ -683,6 +688,7 @@ function Test-UninstallPreservesData {
     Assert-Equal 'config preserved' '{"user":true}' ([IO.File]::ReadAllText((Join-Path $config 'tuitube.json')))
     Assert-Equal 'favorites preserved' 'fav' ([IO.File]::ReadAllText((Join-Path $config 'favlist.json')))
     Assert-Equal 'history preserved' 'hist' ([IO.File]::ReadAllText((Join-Path $config 'history.json')))
+    Assert-Equal 'SQLite history preserved' 'database' ([IO.File]::ReadAllText((Join-Path $config 'history.sqlite3')))
     $pathRaw = ''
     if (Test-Path -LiteralPath (Join-Path $case 'root\user-path.txt')) {
         $pathRaw = [IO.File]::ReadAllText((Join-Path $case 'root\user-path.txt'))

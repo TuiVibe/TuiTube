@@ -581,11 +581,13 @@ test_upgrade_preserves_user_files() {
     printf '{"user":true}\n' > "$CASE/root/data/tuitube/tuitube.json"
     printf 'fav\n' > "$CASE/root/config/tuitube/favlist.json"
     printf 'hist\n' > "$CASE/root/config/tuitube/history.json"
+    printf 'database\n' > "$CASE/root/config/tuitube/history.sqlite3"
     make_release v0.2.0-test "$CASE/release"
     check_ok "upgrade exits zero" run_installer --version v0.2.0-test
     check_eq "upgrade preserves install-dir tuitube.json" '{"user":true}' "$(cat "$CASE/root/data/tuitube/tuitube.json")"
     check_eq "upgrade preserves favlist.json" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
     check_eq "upgrade preserves history.json" hist "$(cat "$CASE/root/config/tuitube/history.json")"
+    check_eq "upgrade preserves history.sqlite3" database "$(cat "$CASE/root/config/tuitube/history.sqlite3")"
     grep -q '0.2.0-test' "$CASE/root/data/tuitube/.tuitube-install.json" || { not_ok "upgrade manifest version"; return 1; }
     ok "upgrade manifest version"
 }
@@ -898,6 +900,7 @@ test_uninstall_preserves_user_data() {
     printf '{"user":true}\n' > "$CASE/root/config/tuitube/tuitube.json"
     printf 'fav\n' > "$CASE/root/config/tuitube/favlist.json"
     printf 'hist\n' > "$CASE/root/config/tuitube/history.json"
+    printf 'database\n' > "$CASE/root/config/tuitube/history.sqlite3"
     printf 'media\n' > "$CASE/root/config/tuitube/downloads.txt"
     check_ok "uninstall exits zero" run_installer --uninstall
     check "app directory removed" test ! -e "$CASE/root/data/tuitube"
@@ -906,6 +909,7 @@ test_uninstall_preserves_user_data() {
     check_eq "uninstall preserves config" '{"user":true}' "$(cat "$CASE/root/config/tuitube/tuitube.json")"
     check_eq "uninstall preserves favorites" fav "$(cat "$CASE/root/config/tuitube/favlist.json")"
     check_eq "uninstall preserves history" hist "$(cat "$CASE/root/config/tuitube/history.json")"
+    check_eq "uninstall preserves history.sqlite3" database "$(cat "$CASE/root/config/tuitube/history.sqlite3")"
     check "uninstall removes managed yt-dlp" test ! -e "$CASE/root/config/tuitube/yt-dlp"
 }
 
