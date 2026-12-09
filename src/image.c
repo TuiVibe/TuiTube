@@ -47,54 +47,77 @@ static void jpeg_silent_msg(j_common_ptr cinfo) {
 }
 
 static bool decode_jpeg(const uint8_t *data, size_t len, ImageBuffer *out) {
-    struct jpeg_decompress_struct cinfo;
-    JpegErrCtx jerr;
+    /* Heap decoder state stays determinate across libjpeg longjmp. */
+    struct jpeg_decompress_struct *state = calloc(1, sizeof(*state));
+    if (!state) return false;
+    JpegErrCtx *jerr = calloc(1, sizeof(*jerr));
+    if (!jerr) {
+        free(state);
+        free(jerr);
+        return false;
+    }
     uint8_t * volatile pixels = NULL;
+    uint8_t * volatile row_buf = NULL;
 
-    memset(&cinfo, 0, sizeof(cinfo));
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpeg_err_exit;
-    jerr.pub.output_message = jpeg_silent_msg;
+    memset(state, 0, sizeof(*state));
+    state->err = jpeg_std_error(&jerr->pub);
+    jerr->pub.error_exit = jpeg_err_exit;
+    jerr->pub.output_message = jpeg_silent_msg;
 
-    if (setjmp(jerr.env)) {
-        jpeg_destroy_decompress(&cinfo);
+    if (setjmp(jerr->env)) {
+        jpeg_destroy_decompress(state);
+        free(state);
+        free(jerr);
+        free(row_buf);
         free(pixels);
         return false;
     }
 
-    jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, data, (unsigned long)len);
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-        jpeg_destroy_decompress(&cinfo);
+    jpeg_create_decompress(state);
+    jpeg_mem_src(state, data, (unsigned long)len);
+    if (jpeg_read_header(state, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(state);
+        free(state);
+        free(jerr);
         return false;
     }
 
-    cinfo.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&cinfo);
+    state->out_color_space = JCS_RGB;
+    jpeg_start_decompress(state);
 
-    if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
-        cinfo.output_width > MAX_IMAGE_DIM || cinfo.output_height > MAX_IMAGE_DIM ||
-        cinfo.output_components != 3) {
-        jpeg_destroy_decompress(&cinfo);
+    if (state->output_width == 0 || state->output_height == 0 ||
+        state->output_width > MAX_IMAGE_DIM || state->output_height > MAX_IMAGE_DIM ||
+        state->output_components != 3) {
+        jpeg_destroy_decompress(state);
+        free(state);
+        free(jerr);
         return false;
     }
 
-    int w = (int)cinfo.output_width;
-    int h = (int)cinfo.output_height;
+    int w = (int)state->output_width;
+    int h = (int)state->output_height;
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+    if (stride <= 0 || (size_t)h > SIZE_MAX / (size_t)stride) {
+        jpeg_destroy_decompress(state);
+        free(state);
+        free(jerr);
+        return false;
+    }
     pixels = malloc((size_t)stride * (size_t)h);
-    uint8_t *row_buf = malloc((size_t)w * 3u);
+    row_buf = malloc((size_t)w * 3u);
     if (!pixels || !row_buf) {
         free(row_buf);
         free(pixels);
-        jpeg_destroy_decompress(&cinfo);
+        jpeg_destroy_decompress(state);
+        free(state);
+        free(jerr);
         return false;
     }
 
-    while (cinfo.output_scanline < cinfo.output_height) {
-        int y = (int)cinfo.output_scanline;
+    while (state->output_scanline < state->output_height) {
+        int y = (int)state->output_scanline;
         JSAMPROW row_ptr = row_buf;
-        jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+        jpeg_read_scanlines(state, &row_ptr, 1);
         uint8_t *dst = pixels + (size_t)y * (size_t)stride;
         for (int x = 0; x < w; x++) {
             write_argb32_pixel(dst + (size_t)x * 4u,
@@ -103,8 +126,11 @@ static bool decode_jpeg(const uint8_t *data, size_t len, ImageBuffer *out) {
     }
 
     free(row_buf);
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
+    row_buf = NULL;
+    jpeg_finish_decompress(state);
+    jpeg_destroy_decompress(state);
+    free(state);
+    free(jerr);
 
     out->width = w;
     out->height = h;
@@ -121,7 +147,7 @@ typedef struct {
 
 static void png_mem_read_cb(png_structp png_ptr, png_bytep out, png_size_t count) {
     PngMemReader *r = png_get_io_ptr(png_ptr);
-    if (!r || r->pos + count > r->len) {
+    if (!r || r->pos > r->len || count > r->len - r->pos) {
         png_error(png_ptr, "PNG read EOF");
         return;
     }
@@ -182,6 +208,12 @@ static bool decode_png(const uint8_t *data, size_t len, ImageBuffer *out) {
     png_read_update_info(png_ptr, info_ptr);
 
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, (int)w);
+    if (stride <= 0 || (size_t)h > SIZE_MAX / (size_t)stride ||
+        (size_t)w > SIZE_MAX / 4u / (size_t)h ||
+        png_get_rowbytes(png_ptr, info_ptr) != (size_t)w * 4u) {
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return false;
+    }
     pixels = malloc((size_t)stride * (size_t)h);
     rgba = malloc((size_t)w * 4u * (size_t)h);
     row_ptrs = malloc(sizeof(png_bytep) * (size_t)h);

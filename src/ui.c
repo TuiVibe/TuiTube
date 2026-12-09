@@ -1054,6 +1054,10 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
     ui->ctx_menu.hover_idx = -1;
     ui->search_cap = 256;
     ui->search_buf = calloc(1, ui->search_cap);
+    if (!ui->search_buf) {
+        free(ui);
+        return NULL;
+    }
     ui->focus_zone = FOCUS_SEARCH;
     media_list_init(&ui->list);
     snprintf(ui->status_text, sizeof(ui->status_text), "Ready");
@@ -1177,8 +1181,8 @@ static void sync_detail_from_selection(UiState *ui) {
     ui->has_detail_item = false;
     ui->desc_scroll_y = 0.0;
     if (ui->selected_idx >= 0 && (size_t)ui->selected_idx < ui->list.count) {
-        media_item_copy(&ui->detail_item, &ui->list.items[ui->selected_idx]);
-        ui->has_detail_item = true;
+        ui->has_detail_item = media_item_copy(
+            &ui->detail_item, &ui->list.items[ui->selected_idx]);
     }
 }
 

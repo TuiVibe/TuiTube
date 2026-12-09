@@ -24,26 +24,39 @@ void media_item_free_fields(MediaItem *it) {
 }
 
 bool media_item_copy(MediaItem *dst, const MediaItem *src) {
-    if (!dst || !src) return false;
+    if (!dst || !src || dst == src) return false;
     memset(dst, 0, sizeof(*dst));
     dst->kind = src->kind;
     snprintf(dst->id, sizeof(dst->id), "%s", src->id);
-    dst->title = tt_strdup(src->title);
-    dst->original_title = tt_strdup(src->original_title);
-    dst->original_description = tt_strdup(src->original_description);
-    dst->author = tt_strdup(src->author);
-    dst->author_id = tt_strdup(src->author_id);
-    dst->duration_text = tt_strdup(src->duration_text);
-    dst->view_count_text = tt_strdup(src->view_count_text);
-    dst->published_text = tt_strdup(src->published_text);
-    dst->description = tt_strdup(src->description);
-    dst->thumbnail_url = tt_strdup(src->thumbnail_url);
+    dst->title = src->title ? tt_strdup(src->title) : NULL;
+    if (src->title && !dst->title) goto fail;
+    dst->original_title = src->original_title ? tt_strdup(src->original_title) : NULL;
+    if (src->original_title && !dst->original_title) goto fail;
+    dst->original_description = src->original_description ? tt_strdup(src->original_description) : NULL;
+    if (src->original_description && !dst->original_description) goto fail;
+    dst->author = src->author ? tt_strdup(src->author) : NULL;
+    if (src->author && !dst->author) goto fail;
+    dst->author_id = src->author_id ? tt_strdup(src->author_id) : NULL;
+    if (src->author_id && !dst->author_id) goto fail;
+    dst->duration_text = src->duration_text ? tt_strdup(src->duration_text) : NULL;
+    if (src->duration_text && !dst->duration_text) goto fail;
+    dst->view_count_text = src->view_count_text ? tt_strdup(src->view_count_text) : NULL;
+    if (src->view_count_text && !dst->view_count_text) goto fail;
+    dst->published_text = src->published_text ? tt_strdup(src->published_text) : NULL;
+    if (src->published_text && !dst->published_text) goto fail;
+    dst->description = src->description ? tt_strdup(src->description) : NULL;
+    if (src->description && !dst->description) goto fail;
+    dst->thumbnail_url = src->thumbnail_url ? tt_strdup(src->thumbnail_url) : NULL;
+    if (src->thumbnail_url && !dst->thumbnail_url) goto fail;
     dst->published_epoch = src->published_epoch;
     dst->is_live = src->is_live;
     dst->is_members_only = src->is_members_only;
     dst->watched = src->watched;
     dst->details_loaded = src->details_loaded;
     return true;
+fail:
+    media_item_free_fields(dst);
+    return false;
 }
 
 const char *media_item_display_title_for(const MediaItem *it, bool use_original) {
@@ -156,7 +169,7 @@ bool media_item_apply_detail_merge(MediaItem *selected, MediaItem *detail_item,
     }
     if (!has_detail_item || strcmp(detail_item->id, detail->id) != 0) {
         media_item_free_fields(detail_item);
-        media_item_copy(detail_item, selected ? selected : detail);
+        if (!media_item_copy(detail_item, selected ? selected : detail)) return false;
         if (selected) {
             replace_if_nonempty(&detail_item->published_text, detail->published_text);
         }

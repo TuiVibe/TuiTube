@@ -96,6 +96,8 @@ typedef struct {
 } NavStack;
 
 void media_item_free_fields(MediaItem *it);
+/* dst must own no fields and differ from src. Failure leaves dst zeroed and
+ * freeable; self-copy is rejected without modification. Source stays owned. */
 bool media_item_copy(MediaItem *dst, const MediaItem *src);
 const char *media_item_display_title(const MediaItem *it);
 const char *media_item_display_title_for(const MediaItem *it, bool use_original);

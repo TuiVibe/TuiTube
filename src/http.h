@@ -48,12 +48,15 @@ typedef struct {
 bool http_global_init(void);
 void http_global_cleanup(void);
 
+/* reuse_handle is borrowed, reset after use, and never destroyed here. */
 bool http_get(CURL *reuse_handle, const char *url, size_t max_bytes, HttpResponse *out);
 bool http_post_json(CURL *reuse_handle, const char *url, const char *json_body,
                     const char *const *headers, size_t header_count,
                     size_t max_bytes, HttpResponse *out);
 void http_response_free(HttpResponse *res);
 
+/* Destroy joins all started workers before releasing shared state.
+ * Partial creation is accepted; zero workers returns NULL. */
 HttpPool *http_pool_create(int num_threads);
 void http_pool_destroy(HttpPool *pool);
 int http_pool_notify_fd(const HttpPool *pool);

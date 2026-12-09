@@ -119,20 +119,23 @@ void http_global_cleanup(void) {
 
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     CurlWriteCtx *ctx = userdata;
-    if (size != 0 && nmemb > SIZE_MAX / size) return 0;
-    size_t total = size * nmemb;
-    if (ctx->len + total > ctx->max_bytes) {
+    if (size != 0 && nmemb > SIZE_MAX / size) {
         ctx->overflow = true;
         return 0;
     }
-    if (ctx->len + total + 1 > ctx->cap) {
-        size_t new_cap = ctx->cap ? ctx->cap * 2 : 16384;
-        while (new_cap < ctx->len + total + 1) {
-            if (new_cap > ctx->max_bytes + 1) {
-                new_cap = ctx->max_bytes + 1;
-                break;
-            }
-            new_cap *= 2;
+    size_t total = size * nmemb;
+    if (ctx->max_bytes == SIZE_MAX || ctx->len > ctx->max_bytes ||
+        total > ctx->max_bytes - ctx->len) {
+        ctx->overflow = true;
+        return 0;
+    }
+    if (total == 0) return 0;
+    size_t needed = ctx->len + total + 1;
+    if (needed > ctx->cap) {
+        size_t limit = ctx->max_bytes + 1;
+        size_t new_cap = ctx->cap ? ctx->cap : (limit < 16384 ? limit : 16384);
+        while (new_cap < needed) {
+            new_cap = new_cap > limit / 2 ? limit : new_cap * 2;
         }
         char *nb = realloc(ctx->buf, new_cap);
         if (!nb) return 0;
@@ -167,10 +170,24 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
     CurlWriteCtx ctx = {0};
     ctx.max_bytes = max_bytes ? max_bytes : (16u * 1024u * 1024u);
 
+    if (ctx.max_bytes == SIZE_MAX) {
+        snprintf(out->error, sizeof(out->error), "Invalid response size limit");
+        if (reuse_handle) curl_easy_reset(curl);
+        else curl_easy_cleanup(curl);
+        return false;
+    }
     struct curl_slist *slist = NULL;
     for (size_t i = 0; i < header_count; i++) {
         if (headers[i]) {
-            slist = curl_slist_append(slist, headers[i]);
+            struct curl_slist *next = curl_slist_append(slist, headers[i]);
+            if (!next) {
+                curl_slist_free_all(slist);
+                if (reuse_handle) curl_easy_reset(curl);
+                else curl_easy_cleanup(curl);
+                snprintf(out->error, sizeof(out->error), "Failed to allocate CURL headers");
+                return false;
+            }
+            slist = next;
         }
     }
 
@@ -259,9 +276,9 @@ void http_response_free(HttpResponse *res) {
 #ifndef _WIN32
 static bool set_nonblock_cloexec(int fd) {
     int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
     int fdfl = fcntl(fd, F_GETFD, 0);
-    if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) return false;
     return true;
 }
 #endif
@@ -418,11 +435,10 @@ HttpPool *http_pool_create(int num_threads) {
         free(pool);
         return NULL;
     }
-    set_nonblock_cloexec(pool->notify_fds[0]);
-    set_nonblock_cloexec(pool->notify_fds[1]);
-
-    pthread_mutex_init(&pool->mu, NULL);
-    pthread_cond_init(&pool->cond, NULL);
+    if (!set_nonblock_cloexec(pool->notify_fds[0]) ||
+        !set_nonblock_cloexec(pool->notify_fds[1])) goto fail_fds;
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) goto fail_fds;
+    if (pthread_cond_init(&pool->cond, NULL) != 0) goto fail_mutex;
 
     pool->threads = calloc((size_t)num_threads, sizeof(pthread_t));
     if (!pool->threads) {
@@ -436,12 +452,25 @@ HttpPool *http_pool_create(int num_threads) {
 
     pool->num_threads = 0;
     for (int i = 0; i < num_threads; i++) {
-        if (pthread_create(&pool->threads[i], NULL, posix_worker_tramp, pool) == 0) {
+        if (pthread_create(&pool->threads[pool->num_threads], NULL, posix_worker_tramp, pool) == 0) {
             pool->num_threads++;
         }
     }
 #endif
+    if (pool->num_threads == 0) {
+        http_pool_destroy(pool);
+        return NULL;
+    }
     return pool;
+#ifndef _WIN32
+fail_mutex:
+    pthread_mutex_destroy(&pool->mu);
+fail_fds:
+    close(pool->notify_fds[0]);
+    close(pool->notify_fds[1]);
+    free(pool);
+    return NULL;
+#endif
 }
 
 void http_pool_destroy(HttpPool *pool) {

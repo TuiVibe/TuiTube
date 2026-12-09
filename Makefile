@@ -148,6 +148,32 @@ tuitube-debug: $(DBG_OBJS)
 build/test_runner: $(TST_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)
 
+.PHONY: test-safety
+SAFETY_FLAGS := $(CFLAGS_DEBUG) -ffunction-sections -fdata-sections
+build/safety/model.o: src/model.c src/model.h
+	@mkdir -p $(dir $@)
+	$(CC) $(SAFETY_FLAGS) -MMD -MP -Dtt_strdup=safety_strdup -c -o $@ $<
+
+build/safety/ui.o: src/ui.c src/ui.h $(GEN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(SAFETY_FLAGS) -MMD -MP -Dcalloc=safety_calloc -c -o $@ $<
+
+build/safety/test_safety.o: tests/test_safety.c src/http.c src/image.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SAFETY_FLAGS) -MMD -MP -c -o $@ $<
+
+build/safety/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SAFETY_FLAGS) -MMD -MP -c -o $@ $<
+
+-include $(wildcard build/safety/*.d)
+
+build/test_safety: build/safety/test_safety.o build/safety/model.o build/safety/ui.o build/safety/util.o build/safety/config.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PKG_LIBS)
+
+test-safety: build/test_safety
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./build/test_safety
+
 test: build/test_runner tuitube.so
 	./build/test_runner
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'

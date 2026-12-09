@@ -14,6 +14,8 @@
 #include <pango/pangocairo.h>
 #include <sqlite3.h>
 #include <stdio.h>
+#include <jpeglib.h>
+#include <png.h>
 #include <stdlib.h>
 #include <string.h>
 #include <yyjson.h>
@@ -812,6 +814,74 @@ static void test_image_decoding(void) {
     assert(cairo_image_surface_get_height(surf) == 2);
     cairo_surface_destroy(surf);
     test_unlink_file(png_path);
+
+    /* Palette transparency must survive transformation and Cairo ownership. */
+    FILE *fp = fopen(png_path, "wb");
+    assert(fp);
+    png_structp writer = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png_create_info_struct(writer);
+    assert(writer && info);
+    if (setjmp(png_jmpbuf(writer))) {
+        assert(!"Unexpected libpng writer failure");
+        abort();
+    }
+    png_init_io(writer, fp);
+    png_set_IHDR(writer, info, 2, 1, 8, PNG_COLOR_TYPE_PALETTE,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_color palette[] = {{255, 0, 0}, {0, 255, 0}};
+    png_byte alpha[] = {128, 0}, indices[] = {0, 1};
+    png_set_PLTE(writer, info, palette, 2);
+    png_set_tRNS(writer, info, alpha, 2, NULL);
+    png_write_info(writer, info);
+    png_write_row(writer, indices);
+    png_write_end(writer, info);
+    png_destroy_write_struct(&writer, &info);
+    fclose(fp);
+    png = tt_read_file(png_path, &png_len);
+    assert(png && image_decode_bytes((const uint8_t *)png, png_len, &buf));
+    uint32_t pixel;
+    memcpy(&pixel, buf.pixels, sizeof(pixel));
+    assert(pixel == 0x80800000u);
+    memcpy(&pixel, buf.pixels + 4, sizeof(pixel));
+    assert(pixel == 0);
+    surf = image_buffer_to_cairo(&buf);
+    assert(surf && !buf.pixels);
+    cairo_surface_destroy(surf);
+    free(png);
+    test_unlink_file(png_path);
+
+    struct jpeg_compress_struct jpeg;
+    struct jpeg_error_mgr errors;
+    jpeg.err = jpeg_std_error(&errors);
+    jpeg_create_compress(&jpeg);
+    unsigned char *bytes = NULL;
+    unsigned long count = 0;
+    jpeg_mem_dest(&jpeg, &bytes, &count);
+    jpeg.image_width = 2; jpeg.image_height = 1;
+    jpeg.input_components = 3; jpeg.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&jpeg);
+    jpeg_start_compress(&jpeg, TRUE);
+    unsigned char rgb[] = {255, 0, 0, 255, 0, 0};
+    JSAMPROW row = rgb;
+    jpeg_write_scanlines(&jpeg, &row, 1);
+    jpeg_finish_compress(&jpeg);
+    jpeg_destroy_compress(&jpeg);
+    assert(image_decode_bytes(bytes, count, &buf));
+    assert(buf.width == 2 && buf.height == 1);
+    image_buffer_free(&buf);
+    assert(!image_decode_bytes(bytes, 10, &buf));
+    /* Patch SOF dimensions to exceed the decoder cap. */
+    bool patched = false;
+    for (size_t i = 0; i + 8 < count; i++) {
+        if (bytes[i] == 255 && bytes[i + 1] == 192) {
+            bytes[i + 5] = 0x10; bytes[i + 6] = 0x01;
+            patched = true;
+            break;
+        }
+    }
+    assert(patched);
+    assert(!image_decode_bytes(bytes, count, &buf));
+    free(bytes);
 }
 
 static void assert_theme_wcag_aa(const char *name) {
