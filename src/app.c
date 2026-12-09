@@ -858,7 +858,8 @@ static void sponsor_reset(AppState *app, AppPlayback *play) {
 }
 
 static void release_idle_observer(AppPlayback *play) {
-    if (play->dormant && !sponsor_tracking(play)) {
+    /* Independent players must remain observable until their IPC closes. */
+    if (play->dormant && !sponsor_tracking(play) && !play->target.endpoint[0]) {
         player_observer_destroy(play->observer);
         play->observer = NULL;
     }
@@ -975,6 +976,8 @@ static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
     sponsor_reset(app, play);
     play->sponsor_done = true;
     playback_suspend(app, play, restore);
+    player_observer_destroy(play->observer);
+    play->observer = NULL;
     media_item_free_fields(&play->current);
     free(play);
 }
@@ -1109,9 +1112,9 @@ bool app_poll_playback(AppState *app) {
     for (AppPlayback **link = &app->playback; *link;) {
         AppPlayback *play = *link;
         bool restore = false;
-        if ((play->dormant && !sponsor_tracking(play)) || playback_tick(app, play, &restore)) {
+        if ((play->dormant && !sponsor_tracking(play) && !play->observer) || playback_tick(app, play, &restore)) {
             release_idle_observer(play);
-            tracking |= !play->dormant || sponsor_tracking(play);
+            tracking |= !play->dormant || sponsor_tracking(play) || play->observer != NULL;
             link = &play->next;
         } else {
             if (app->cfg.autoplay && !play->entry && !play->automatic)

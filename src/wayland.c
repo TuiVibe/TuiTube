@@ -1643,10 +1643,18 @@ int wayland_poll_once(WaylandApp *wl, int extra_fd, int timeout_ms, bool *out_ex
     if (out_extra_ready) *out_extra_ready = false;
     if (!wl) return -1;
 
+    bool dispatched = false;
     while (wl_display_prepare_read(wl->display) != 0) {
-        wl_display_dispatch_pending(wl->display);
+        if (wl_display_dispatch_pending(wl->display) < 0) return -1;
+        dispatched = true;
     }
     wl_display_flush(wl->display);
+    if (dispatched) {
+        /* Input callbacks may have started playback or downloads since the
+         * caller chose its timeout. Recompute it before blocking. */
+        wl_display_cancel_read(wl->display);
+        return 0;
+    }
 
     struct pollfd pfds[3];
     nfds_t nfds = 0;

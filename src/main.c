@@ -458,7 +458,9 @@ int main(int argc, char **argv) {
     void *notify_handle = app_notify_handle(&app);
     while (!wayland_should_quit(wl)) {
         app_poll_downloads(&app);
-        int timeout = app_poll_playback(&app) ? TT_PLAYBACK_POLL_MS : 250;
+        bool playback_active = app_poll_playback(&app);
+        int timeout = (playback_active || player_get_active_download_summary(NULL, NULL, 0))
+                      ? TT_PLAYBACK_POLL_MS : -1;
         wayland_render_if_needed(wl);
         bool extra_ready = false;
         int pr = win32_poll_once(wl, notify_handle, timeout, &extra_ready);
@@ -472,7 +474,9 @@ int main(int argc, char **argv) {
     int notify_fd = app_notify_fd(&app);
     while (!g_sig_stop && !wayland_should_quit(wl)) {
         app_poll_downloads(&app);
-        int timeout = app_poll_playback(&app) ? TT_PLAYBACK_POLL_MS : 250;
+        bool playback_active = app_poll_playback(&app);
+        int timeout = (playback_active || player_get_active_download_summary(NULL, NULL, 0))
+                      ? TT_PLAYBACK_POLL_MS : -1;
         wayland_render_if_needed(wl);
         bool extra_ready = false;
         int pr = wayland_poll_once(wl, notify_fd, timeout, &extra_ready);

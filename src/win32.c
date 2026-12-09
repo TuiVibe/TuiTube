@@ -896,7 +896,9 @@ int win32_poll_once(WaylandApp *wl, void *extra_event, int timeout_ms, bool *out
     if (!wl) return -1;
 
     MSG msg;
+    bool dispatched = false;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        dispatched = true;
         if (msg.message == WM_QUIT) {
             wl->quit = true;
         } else {
@@ -910,7 +912,8 @@ int win32_poll_once(WaylandApp *wl, void *extra_event, int timeout_ms, bool *out
         return 0;
     }
 
-    if (wl->quit || wl->dirty) {
+    /* Message callbacks can change the caller's playback/download activity. */
+    if (dispatched || wl->quit || wl->dirty) {
         return 0;
     }
 

@@ -29,7 +29,7 @@ TuiTube is organized as a small set of decoupled C17 modules:
 - **Worker Threads (4):** Own thread-local `CURL *` handles, decode images into raw `ImageBuffer` structs (never touching Cairo surfaces off-thread), and push completed results to the mutex-guarded queue before signaling the event-loop `pipe` (POSIX) or `CreateEventW` handle (`_WIN32`).
 - **Generation Counter:** Rapid searches or clicks increment `list_gen` / `detail_gen`, allowing stale responses to be dropped cleanly.
 
-## Retained memory
+## Retained memory and idle waits
 
 Navigation snapshots retain at most 16 entries and 16 MiB combined. Accounting
 includes the copied item-array capacity and all owned strings. Push validates
@@ -43,6 +43,20 @@ entries. Disk caching keeps its independent 64 MiB limit. Non-interlaced PNGs
 use one transformed row plus final premultiplied pixels; Adam7 inputs retain a
 full-frame fallback. Dropping thumbnails frees both queued arguments and completed
 payloads under the pool lock; executing work remains worker-owned.
+
+Standalone event loops use `TT_PLAYBACK_POLL_MS` while playback observers, child
+tracking, or downloads need polling, otherwise wait indefinitely. Existing display,
+keyboard-repeat, HTTP, and Windows message wake sources remain registered.
+If a backend dispatches already-pending events before waiting, it returns to the
+main loop to recompute activity and the timeout. This prevents input that starts
+playback or a download from being followed by a stale indefinite wait.
+`python3 tests/test_idle_wait.py` exercises both backend wait functions with
+deterministic event-source stubs, without a compositor or Windows runtime.
+Independent players keep their observers even after autoplay becomes dormant so
+IPC closure removes their playback records. Removal and shutdown destroy observers,
+free current/successor media, and reset SponsorBlock segments and interval pointers.
+Autoplay transfers successor ownership when advancing; stale async results are
+freed by the normal result callbacks. The mpv host loop remains separate.
 
 Other bounded stores include 256 fixed original-title cache entries (ring eviction
 and explicit reset), 500 history entries, eight download slots, fixed observer IPC
