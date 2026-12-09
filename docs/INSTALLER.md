@@ -84,8 +84,11 @@ Enter always selects option 1:
 ```text
 TuiTube installer
 
-This will install TuiTube to <app directory> and add a 'tuitube' command.
-yt-dlp will be installed if it is missing. An app menu entry may be created. Press Enter for defaults; q cancels.
+Install location: <app directory>
+Choose an action and review the plan before continuing.
+Press Enter to accept the first option; enter q to cancel.
+yt-dlp will be installed if it is missing.
+A desktop app entry can be created.
 
 Choose your operation:
   1) Install/Reinstall (recommended)
@@ -104,16 +107,14 @@ does not apply:
 
 1. **mpv plugin** — only when mpv is available (Linux: on PATH; Windows: on PATH or
    supplied by the bundled archive) and the manifest does not already record an
-   installer-managed plugin. `Mpv detected, do you want to also install the tuitube
-   mpv-plugin?` — default is **Install (recommended)**; the alternative is `Skip for
+   installer-managed plugin. `mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?` — default is **Install (recommended)**; the alternative is `Skip for
    now`. `--install-plugin` / `-InstallPlugin` skips this question and means Install.
 2. **ffmpeg** — only when `ffmpeg` is missing and a supported package manager is
-   available. `Do you wish to install ffmpeg for high-quality video download?` —
-   default is **Install (recommended)** because merged downloads need it. Choosing
-   Install is explicit consent to run the package manager; choosing No continues
-   without ffmpeg.
-3. **App entry** — Linux asks `Create a desktop app entry so TuiTube appears in your
-   app menu?`; Windows asks `Do you wish to pin this on Start Menu?`. Default is
+   available. `Install ffmpeg to enable higher-quality video downloads?` — default is
+   **Install (recommended)**. Skipping may limit download quality. Choosing Install
+   is explicit consent to run the package manager; choosing No continues without ffmpeg.
+3. **App entry** — Linux asks `Create a desktop app entry for TuiTube?`; Windows asks
+   `Create a Start Menu shortcut for TuiTube?`. Default is
    **Yes**. Choosing No skips creation but does not remove an existing managed entry
    and does not drop manifest ownership of it. The question is not asked at all when a
    managed entry already exists (reinstall keeps it as-is).
@@ -127,6 +128,10 @@ it already manages:
    **1) Yes (recommended)**. Choose **2) No** to keep the installed plugin and
    continue updating TuiTube. `--install-plugin` / `-InstallPlugin` selects Yes
    directly.
+
+On Linux, a plugin path that is a symlink (for example, to a development build) is
+left untouched. To keep using that build, decline the plugin refresh. To install
+the release plugin, move the symlink aside first and rerun the installer.
 
 Finally, every path ends with an aligned summary and the proceed confirmation:
 
@@ -339,10 +344,12 @@ matches the generated content (Linux) or still targets the installed executable 
 Progress lines use stage prefixes:
 
 ```text
-[check] [download] [verify] [install] [rollback] [warn] [error]
+[check] [download] [verify] [install] [rollback] [warn] [error] [success]
 ```
 
-On interactive terminals the prefixes are colored. Color is disabled when output is
+The entire `[success]` line is green without bold and has a blank line before it so the
+completed result is easy to distinguish from the installation details above. Other
+prefixes retain their stage colors. On interactive terminals the prefixes are colored. Color is disabled when output is
 redirected, `TERM=dumb`, or `NO_COLOR` is set. Override with:
 
 ```bash
@@ -350,6 +357,55 @@ TUITUBE_INSTALLER_COLOR=auto|always|never
 ```
 
 The same variable works in PowerShell. An invalid value exits 2.
+
+After a successful install or update, one green `[success]` line identifies whether the
+app was installed, updated, reinstalled, or already current. A compact result block shows
+the install location, command path, and managed app-menu/Start Menu shortcut when
+available, followed by platform-specific launch instructions and the app's update and
+uninstall commands. A successful app installation may still include a separate `[warn]`
+line when optional ffmpeg is unavailable. The app success line is emitted only after the
+installer completes its required smoke checks, integration work, and manifest write.
+
+Example Linux result (the app-menu row appears only when a managed entry exists):
+
+```text
+[success] TuiTube updated successfully: v0.1.9 -> v0.2.0.
+  Location  /home/alex/.local/share/tuitube
+  Command   /home/alex/.local/bin/tuitube
+  App menu  /home/alex/.local/share/applications/tuitube.desktop
+
+Run: tuitube
+You can also open TuiTube from your application menu.
+Update: tuitube --update
+Uninstall: tuitube --uninstall
+```
+
+If the shim directory is not on PATH, the installer prints a shell-quoted full command
+for immediate use and retains the PATH setup advice. An unchanged verified install says
+`TuiTube <version> is already installed; app files were not changed.` A same-version
+replacement says `TuiTube <version> reinstalled successfully.` Updates report the exact
+old and new tags without assuming that the requested tag is newer. An optional
+component can fail while the TuiTube app still installs successfully:
+
+```text
+[warn] ffmpeg installation failed; downloads will use the single-file fallback
+[warn] ffmpeg is not installed; downloads may be limited to a single video file. Install ffmpeg with your package manager for higher-quality downloads.
+[success] TuiTube v0.2.0 installed successfully.
+```
+
+Example Windows result:
+
+```text
+[success] TuiTube v0.2.0 installed successfully.
+  Location             C:\Users\Alex\AppData\Local\TuiTube
+  Command              C:\Users\Alex\AppData\Local\TuiTube\bin\tuitube.cmd
+  Start Menu shortcut  <actual shortcut path>
+
+Open a new PowerShell window, then run: tuitube
+To start now: & 'C:\Users\Alex\AppData\Local\TuiTube\bin\tuitube.cmd'
+Update: tuitube --update
+Uninstall: tuitube --uninstall
+```
 
 ## Verification
 

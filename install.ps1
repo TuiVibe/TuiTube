@@ -68,6 +68,7 @@ $script:OldManifestOk = $false
 
 $script:MutationStarted = $false
 $script:InstallSuccess = $false
+$script:AlreadyInstalled = $false
 $script:RollbackDone = $false
 $script:Cleaned = $false
 $script:AppBackedUp = $false
@@ -190,12 +191,16 @@ function Write-Log([string]$Message) {
     [Console]::Out.WriteLine($Message)
 }
 
-function Write-Styled([int]$Stream, [string]$Color, [string]$Prefix, [string]$Message) {
+function Write-Styled([int]$Stream, [string]$Color, [string]$Prefix, [string]$Message, [bool]$WholeLine = $false) {
     $useColor = $false
     if ($Stream -eq 1) { $useColor = $script:ColorOut } else { $useColor = $script:ColorErr }
     if ($useColor) {
         $esc = [char]27
-        $text = "$esc[${Color}m${Prefix}$esc[0m ${Message}"
+        if ($WholeLine) {
+            $text = "$esc[${Color}m${Prefix} ${Message}$esc[0m"
+        } else {
+            $text = "$esc[${Color}m${Prefix}$esc[0m ${Message}"
+        }
     } else {
         $text = "$Prefix $Message"
     }
@@ -220,6 +225,10 @@ function Write-Verify([string]$Message) {
 
 function Write-Install([string]$Message) {
     Write-Styled 1 '32' '[install]' $Message
+}
+
+function Write-Success([string]$Message) {
+    Write-Styled 1 '32' '[success]' $Message $true
 }
 
 function Write-Rollback([string]$Message) {
@@ -348,11 +357,46 @@ function Show-Welcome {
     }
     Show-PromptLine 'TuiTube installer'
     Show-PromptLine ''
-    Show-PromptLine "This will install TuiTube to $($script:InstallDir) and add a 'tuitube' command."
-    Show-PromptLine "$dependencyLine A Start Menu shortcut may be created. Press Enter for defaults; q cancels."
+    Show-PromptLine "Install location: $($script:InstallDir)"
+    Show-PromptLine 'Choose an action and review the plan before continuing.'
+    Show-PromptLine 'Press Enter to accept the first option; enter q to cancel.'
+    Show-PromptLine $dependencyLine
+    if (-not $script:Update) { Show-PromptLine 'A Start Menu shortcut can be created.' }
     if ($script:Update) {
         Show-PromptLine 'Update mode: TuiTube-managed dependencies may be refreshed after confirmation.'
     }
+}
+
+function Show-InstallSuccess([bool]$AlreadyInstalled = $false) {
+    Show-PromptLine ''
+    if ($AlreadyInstalled -or $script:AlreadyInstalled) {
+        Write-Success "TuiTube $($script:ResolvedVersion) is already installed; app files were not changed."
+    } elseif ($script:AppSwapped -and $script:OldManifestOk -and $null -ne $script:OldManifest -and
+        -not [string]::IsNullOrEmpty([string]$script:OldManifest.version)) {
+        $oldVersion = [string]$script:OldManifest.version
+        if ($oldVersion -ceq $script:ResolvedVersion) {
+            Write-Success "TuiTube $($script:ResolvedVersion) reinstalled successfully."
+        } else {
+            Write-Success "TuiTube updated successfully: $oldVersion -> $($script:ResolvedVersion)."
+        }
+    } else {
+        Write-Success "TuiTube $($script:ResolvedVersion) installed successfully."
+    }
+    Show-PromptLine ''
+    Show-PromptLine ("  {0,-20}{1}" -f 'Location', $script:InstallDir)
+    Show-PromptLine ("  {0,-20}{1}" -f 'Command', $script:ShimPath)
+    if ($script:LauncherManaged -and (Test-Path -LiteralPath $script:LauncherPath -PathType Leaf)) {
+        Show-PromptLine ("  {0,-20}{1}" -f 'Start Menu shortcut', $script:LauncherPath)
+    }
+    Show-PromptLine ''
+    Show-PromptLine 'Open a new PowerShell window, then run: tuitube'
+    $quotedShim = $script:ShimPath.Replace("'", "''")
+    Show-PromptLine "To start now: & '$quotedShim'"
+    if ($script:LauncherManaged -and (Test-Path -LiteralPath $script:LauncherPath -PathType Leaf)) {
+        Show-PromptLine 'You can also open TuiTube from the Start Menu.'
+    }
+    Show-PromptLine 'Update: tuitube --update'
+    Show-PromptLine 'Uninstall: tuitube --uninstall'
 }
 
 function Test-Tag([string]$Tag) {
@@ -783,7 +827,7 @@ function Download-Retry([string]$Url, [string]$Destination, [int]$Attempts = 3, 
 }
 
 function Download-Required([string]$Url, [string]$Destination, [string]$Label) {
-    Write-Download "${Label}: $Url"
+    Write-Download "Downloading ${Label}: $Url"
     $rc = Download-Retry -Url $Url -Destination $Destination -Attempts 3
     switch ($rc) {
         0 { return }
@@ -955,7 +999,7 @@ function Verify-Checksum([string]$FilePath, [string]$SumsPath, [string]$Name, [s
     if ($actual -ne $expected) {
         Fail 6 "$Label checksum mismatch" 'Delete the partial download and re-run; report the release if this persists.'
     }
-    Write-Verify "$Label checksum OK ($actual)"
+    Write-Verify "$Label checksum verified."
 }
 
 function Get-YtdlpUrls {
@@ -1481,7 +1525,7 @@ function Test-StagedSmoke {
             Usage-Error 'TUITUBE_TEST_SMOKE_COMMAND must be an absolute executable path'
         }
         if ($env:TUITUBE_TEST_SMOKE_INSTALLED_ONLY -eq '1') {
-            Write-Verify 'Staged TuiTube smoke test skipped by test-only installed-smoke override'
+            Write-Verify 'Downloaded TuiTube startup check skipped by test override.'
             return
         }
         try {
@@ -1492,12 +1536,12 @@ function Test-StagedSmoke {
         if ($result.ExitCode -ne 0) {
             Fail 8 'Staged smoke test failed' 'Inspect the binary/loader error, then re-run with a compatible release.'
         }
-        Write-Verify 'Staged TuiTube smoke test passed'
+        Write-Verify 'Checking that the downloaded TuiTube starts: passed.'
         return
     }
     [void](Test-StagedExecutable (Join-Path $script:StagedApp 'tuitube.exe') '--help' 'Staged TuiTube')
     [void](Test-AppVersion (Join-Path $script:StagedApp 'tuitube.exe') 'Staged TuiTube' 'Report the release; the archive binary is not the requested version.')
-    Write-Verify 'Staged TuiTube --help smoke test passed'
+    Write-Verify 'Checking that the downloaded TuiTube starts: passed.'
 }
 
 function Test-InstalledSmoke {
@@ -1514,12 +1558,12 @@ function Test-InstalledSmoke {
         if ($result.ExitCode -ne 0) {
             Fail 8 'Installed smoke test failed' 'The previous install will be restored; report the release if the binary cannot run.'
         }
-        Write-Verify 'Installed TuiTube smoke test passed'
+        Write-Verify 'Checking that the installed TuiTube starts: passed.'
         return
     }
     [void](Test-StagedExecutable (Join-Path $script:InstallDir 'tuitube.exe') '--help' 'Installed TuiTube')
     [void](Test-AppVersion (Join-Path $script:InstallDir 'tuitube.exe') 'Installed TuiTube' 'The previous install will be restored; report the release if the binary cannot run.')
-    Write-Verify 'Installed TuiTube --help smoke test passed'
+    Write-Verify 'Checking that the installed TuiTube starts: passed.'
 }
 
 function Test-Archive([string]$ZipPath) {
@@ -1921,7 +1965,7 @@ function Install-AppSwap {
         }
         Copy-Item -LiteralPath $script:ShimBackupPath -Destination $script:ShimPath -Force
     }
-    Write-Install "Installed app tree at $($script:InstallDir)"
+    Write-Install "Installing application files at $($script:InstallDir)"
 }
 
 function Install-YtdlpRefresh {
@@ -2010,7 +2054,7 @@ function Write-Shim {
     [IO.File]::WriteAllText($tmp, $content, $utf8)
     Move-Item -LiteralPath $tmp -Destination $script:ShimPath -Force
     $script:ShimChanged = $true
-    Write-Install "PATH shim created at $($script:ShimPath)"
+    Write-Install "Creating the tuitube command at $($script:ShimPath)"
 }
 
 function Verify-Shim {
@@ -2295,10 +2339,10 @@ function Cleanup {
         if (-not (Rollback)) { $status = 9 }
     }
     if (-not $script:InstallSuccess -and $script:MpvInstalledByInstaller) {
-        Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+        Write-Warn 'mpv was installed as a system package; the installer will not remove it.'
     }
     if (-not $script:InstallSuccess -and $script:FfmpegInstalledByInstaller) {
-        Write-Warn 'System package state changed: ffmpeg was installed and will not be rolled back'
+        Write-Warn 'ffmpeg was installed as a system package; the installer will not remove it.'
     }
     if ($script:StagingDir -and (Test-Path -LiteralPath $script:StagingDir)) {
         try { Remove-Item -LiteralPath $script:StagingDir -Recurse -Force } catch { }
@@ -2366,7 +2410,7 @@ function Write-Manifest {
             Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
         }
     }
-    Write-Install "Install manifest written to $($script:ManifestPath)"
+    Write-Install "Saving installation details to $($script:ManifestPath)"
 }
 
 function Complete-Install {
@@ -2381,31 +2425,24 @@ function Complete-Install {
             try { Remove-Item -LiteralPath $backup.Backup -Force } catch { Write-Warn "Could not remove plugin backup: $($backup.Backup)" }
         }
     }
-    Write-Install "TuiTube $($script:ResolvedVersion) installed at $($script:InstallDir)"
-    Write-Install "PATH shim: $($script:ShimPath)"
     if ($script:YtdlpManaged) {
-        Write-Install "Managed yt-dlp: $($script:YtdlpPath)"
+        Write-Install "TuiTube download helper (yt-dlp): $($script:YtdlpPath)"
     } elseif (-not [string]::IsNullOrEmpty($script:YtdlpPath)) {
         Write-Install "Using existing yt-dlp: $($script:YtdlpPath)"
     }
     if ($script:PluginManaged) {
-        Write-Install "Managed mpv plugin files: $($script:PluginPaths.Count)"
+        Write-Install "TuiTube plugin files for mpv: $($script:PluginPaths.Count)"
     }
     if ($script:MpvInstalledByInstaller) {
-        Write-Warn 'System package state changed: mpv was installed and will not be rolled back'
+        Write-Warn 'mpv was installed as a system package; the installer will not remove it.'
     }
     if ($script:FfmpegInstalledByInstaller) {
-        Write-Warn 'System package state changed: ffmpeg was installed and will not be rolled back'
+        Write-Warn 'ffmpeg was installed as a system package; the installer will not remove it.'
     }
     if (-not (Test-CommandAvailable 'ffmpeg')) {
-        Write-Warn 'ffmpeg is not installed; downloads will use the single-file fallback (often 360p)'
+        Write-Warn 'ffmpeg is not installed; downloads may be lower quality. Install ffmpeg to enable higher-quality downloads.'
     }
-    if ($script:LauncherManaged) {
-        Write-Install "Start Menu shortcut: $($script:LauncherPath)"
-    }
-    Write-Install "Open a new shell to pick up the updated user PATH."
-    Write-Install "Run 'tuitube' (or '$($script:ShimPath)') to start."
-    Write-Install 'Re-run the same command to update; use -Uninstall to remove managed files.'
+    Show-InstallSuccess
 }
 
 function Invoke-Uninstall {
@@ -2661,6 +2698,7 @@ function Invoke-Install([switch]$SkipPluginUpdate) {
             Write-Check "Manifest says $($script:ResolvedVersion) is installed, but tuitube.exe is missing; repairing"
         } elseif ((Test-InstalledMatchesRelease) -and (Test-InstalledPluginSources)) {
             Write-Check "TuiTube $($script:ResolvedVersion) is already installed at $($script:InstallDir)"
+            $script:AlreadyInstalled = $true
             Test-InstalledSmoke
             $script:PreservedFiles = @(Get-ManifestArray $script:OldManifest 'preserved_files')
             $script:ManagedAppFiles = @(Get-ManifestArray $script:OldManifest 'managed_files')
@@ -2668,7 +2706,6 @@ function Invoke-Install([switch]$SkipPluginUpdate) {
             $script:MutationStarted = $true
             Install-YtdlpRefresh
             Complete-InstallIntegration
-            Write-Install 'Already installed; app files were not changed'
             return
         } else {
             Write-Check "Installed files could not be verified; reinstalling $($script:ResolvedVersion)"
@@ -2844,18 +2881,20 @@ function Invoke-Main {
                 # when mpv is not yet on PATH but will ship with TuiTube.
                 $mpvUsable = (Test-CommandAvailable 'mpv') -or $script:ArchiveIsBundled
                 if ($mpvUsable -and -not $script:InstallPlugin -and -not $oldPluginManaged) {
-                    $pluginChoice = Show-Menu 'Mpv detected, do you want to also install the tuitube mpv-plugin?' @('Install (recommended)', 'Skip for now')
+                    $pluginChoice = Show-Menu 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?' @('Install (recommended)', 'Skip for now')
                     if ($null -eq $pluginChoice) {
                         Write-Log 'Installation cancelled; nothing was changed.'
                         return
                     }
                     if ($pluginChoice -eq 1) { $script:InstallPlugin = $true }
+                } elseif ($oldPluginManaged -and -not $script:InstallPlugin) {
+                    Write-Check 'The TuiTube mpv plugin is already managed; keeping it installed.'
                 }
                 # Question 3: ffmpeg — install mode only, only when missing and a
                 # package manager is available.
                 if (-not (Test-CommandAvailable 'ffmpeg') -and -not $script:InstallFfmpeg -and
                     ((Test-CommandAvailable 'winget') -or (Test-CommandAvailable 'scoop'))) {
-                    $ffmpegChoice = Show-Menu 'Do you wish to install ffmpeg for high-quality video download?' @('Install (recommended)', 'No')
+                    $ffmpegChoice = Show-Menu 'Install ffmpeg to enable higher-quality video downloads?' @('Install (recommended)', 'No')
                     if ($null -eq $ffmpegChoice) {
                         Write-Log 'Installation cancelled; nothing was changed.'
                         return
@@ -2867,7 +2906,7 @@ function Invoke-Main {
                 $oldLauncherManaged = $script:OldManifestOk -and $null -ne $script:OldManifest -and
                     ($script:OldManifest.launcher_managed -eq $true)
                 if (-not $oldLauncherManaged) {
-                    $launcherChoice = Show-Menu 'Do you wish to pin this on Start Menu?' @('Yes  (recommended)', 'No')
+                    $launcherChoice = Show-Menu 'Create a Start Menu shortcut for TuiTube?' @('Yes  (recommended)', 'No')
                     if ($null -eq $launcherChoice) {
                         Write-Log 'Installation cancelled; nothing was changed.'
                         return

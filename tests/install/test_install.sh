@@ -232,6 +232,11 @@ run_installer() {
     PATH=$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_TEST_NONINTERACTIVE=1 sh "$INSTALLER" "$@"
 }
 
+run_installer_with_bin_on_path() {
+    make_tool_bin "$CASE/system-bin"
+    PATH=$CASE/root/bin:$CASE/fakebin:$CASE/system-bin HOME=$CASE/home TUITUBE_TEST_NONINTERACTIVE=1 sh "$INSTALLER" "$@"
+}
+
 run_installer_no_mpv() {
     _ri_path=$CASE/no-mpv-bin
     mkdir -p "$_ri_path"
@@ -281,6 +286,7 @@ test_help() {
     check_ok "help exits zero" run_installer --help
     grep -q '^Usage:' "$CASE/out" || { not_ok "help prints usage"; return 1; }
     ok "help prints usage"
+    check "help does not report install success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
 }
 
 test_unsupported_arch() {
@@ -312,6 +318,10 @@ test_color_modes() {
     else
         ok "auto mode stays plain when redirected"
     fi
+    TUITUBE_INSTALLER_COLOR=always check_ok "forced-color install exits zero" run_installer --version v0.1.0-test
+    check "entire success line is green without bold and resets at the end" grep -Fxq "$(printf '\033[32m')[success] TuiTube v0.1.0-test installed successfully.$(printf '\033[0m')" "$CASE/out"
+    TUITUBE_INSTALLER_COLOR=never check_ok "plain same-version install exits zero" run_installer --version v0.1.0-test
+    check "never mode keeps success line plain" grep -Fxq '[success] TuiTube v0.1.0-test is already installed; app files were not changed.' "$CASE/out"
 }
 
 test_dry_run_no_write() {
@@ -327,6 +337,18 @@ test_dry_run_no_write() {
 test_happy_path_and_idempotency() {
     setup_case happy
     check_ok "happy path install exits zero" run_installer --version v0.1.0-test
+    check_eq "fresh install prints one success result" 1 "$(grep -Fxc '[success] TuiTube v0.1.0-test installed successfully.' "$CASE/out")"
+    check "fresh result includes actual install location" grep -Fq "  Location  $CASE/root/data/tuitube" "$CASE/out"
+    check "fresh result includes actual command path" grep -Fq "  Command   $CASE/root/bin/tuitube" "$CASE/out"
+    check "fresh result includes app menu entry" grep -Fq "  App menu  $CASE/root/data/applications/tuitube.desktop" "$CASE/out"
+    check "fresh result gives immediate command when PATH is missing" grep -Fq "Run: '$CASE/root/bin/tuitube'" "$CASE/out"
+    if LC_ALL=C grep -Fq "$(printf '\033[')" "$CASE/out"; then
+        not_ok "redirected success output has no ANSI escapes"
+    else
+        ok "redirected success output has no ANSI escapes"
+    fi
+    awk 'prev == "" && /^\[success\]/ { found=1 } { prev=$0 } END { exit !found }' "$CASE/out" || { not_ok "success result has a blank line before it"; return 1; }
+    ok "success result has a blank line before it"
     check "app binary installed" test -x "$CASE/root/data/tuitube/tuitube"
     check "plugin shipped" test -f "$CASE/root/data/tuitube/tuitube.so"
     check "manifest written" test -f "$CASE/root/data/tuitube/.tuitube-install.json"
@@ -343,11 +365,15 @@ test_happy_path_and_idempotency() {
     fi
     shim_before=$(readlink "$CASE/root/bin/tuitube")
     check_ok "second identical install exits zero" run_installer --version v0.1.0-test
+    check_eq "same-version install prints one current result" 1 "$(grep -Fxc '[success] TuiTube v0.1.0-test is already installed; app files were not changed.' "$CASE/out")"
+    check_ok "same-version run with command directory on PATH" run_installer_with_bin_on_path --version v0.1.0-test
+    check "PATH result uses the short command" grep -Fxq 'Run: tuitube' "$CASE/out"
     check_eq "second install keeps one shim target" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
     backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
     check_eq "no nested backups after idempotent reinstall" 0 "$backups"
     check "desktop launcher unchanged after reinstall" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"
     check_ok "uninstall after icon test exits zero" run_installer --uninstall
+    check "uninstall does not report install success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
     check "managed desktop icon removed" test ! -e "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
 }
 
@@ -362,9 +388,11 @@ test_prompt_defaults_enter() {
     check_ok "prompt defaults install exits zero" run_installer_prompt --version v0.1.0-test
     grep -q 'Choose your operation:' "$CASE/out" || { not_ok "default prompt asks operation menu"; return 1; }
     ok "default prompt asks operation menu"
-    grep -q 'do you want to also install the tuitube mpv-plugin?' "$CASE/out" || { not_ok "default prompt asks plugin question"; return 1; }
+    grep -q 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?' "$CASE/out" || { not_ok "default prompt asks plugin question"; return 1; }
     ok "default prompt asks plugin question"
-    grep -q 'Create a desktop app entry' "$CASE/out" || { not_ok "default prompt asks launcher question"; return 1; }
+    grep -q 'Press Enter to accept the first option; enter q to cancel.' "$CASE/out" || { not_ok "welcome explains defaults and cancellation"; return 1; }
+    ok "welcome explains defaults and cancellation"
+    grep -q 'Create a desktop app entry for TuiTube?' "$CASE/out" || { not_ok "default prompt asks launcher question"; return 1; }
     ok "default prompt asks launcher question"
     grep -q 'Installation summary:' "$CASE/out" || { not_ok "default prompt prints installation summary"; return 1; }
     ok "default prompt prints installation summary"
@@ -404,6 +432,7 @@ test_prompt_launcher_declined_fresh() {
     check_ok "launcher No prompt install exits zero" run_installer_prompt --version v0.1.0-test
     check "launcher No skips launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
     check "app still installs when launcher declined" test -x "$CASE/root/data/tuitube/tuitube"
+    check "declined launcher is not advertised in result" test "$(grep -Fc 'App menu ' "$CASE/out" || true)" -eq 0
     grep -q 'Desktop entry   No' "$CASE/out" || { not_ok "declined launcher appears in summary"; return 1; }
     ok "declined launcher appears in summary"
     if grep -q '"launcher_managed": false' "$CASE/root/data/tuitube/.tuitube-install.json"; then
@@ -424,6 +453,7 @@ test_prompt_cancel_proceed_no_changes() {
     check_ok "cancel at proceed exits zero" run_installer_prompt --version v0.1.0-test
     grep -q 'Installation cancelled; nothing was changed\.' "$CASE/out" || { not_ok "cancel prints cancellation line"; return 1; }
     ok "cancel prints cancellation line"
+    check "cancel does not report install success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
     check "cancel makes no app install" test ! -e "$CASE/root/data/tuitube"
     check "cancel makes no launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
     check "cancel makes no PATH shim" test ! -e "$CASE/root/bin/tuitube"
@@ -557,7 +587,7 @@ test_prompt_reinstall_managed_plugin_no_row() {
 
 '
     check_ok "managed-plugin reinstall prompt exits zero" run_installer_prompt --version v0.1.0-test
-    if grep -q 'mpv-plugin?' "$CASE/out"; then
+    if grep -Fq 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?' "$CASE/out"; then
         not_ok "reinstall skips plugin question when plugin already managed"
     else
         ok "reinstall skips plugin question when plugin already managed"
@@ -568,6 +598,7 @@ test_prompt_reinstall_managed_plugin_no_row() {
         ok "summary omits plugin row when plugin already managed"
     fi
     check "plugin still installed after reinstall" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
+    check "reinstall explains managed plugin" grep -Fq 'The TuiTube mpv plugin is already managed; keeping it installed.' "$CASE/out"
     if grep -q '"plugin_managed": true' "$CASE/root/data/tuitube/.tuitube-install.json"; then
         ok "reinstall preserves plugin ownership"
     else
@@ -592,6 +623,16 @@ test_upgrade_preserves_user_files() {
     ok "upgrade manifest version"
 }
 
+test_success_result_modes() {
+    setup_case success-result-modes
+    check_ok "initial app install for forced reinstall" run_installer --version v0.1.0-test
+    check_ok "forced same-version replacement exits zero" run_installer --version v0.1.0-test --force
+    check_eq "forced replacement reports reinstalled" 1 "$(grep -Fxc '[success] TuiTube v0.1.0-test reinstalled successfully.' "$CASE/out")"
+    setup_case update-no-existing-app
+    check_ok "update mode without existing app installs" run_installer --update --version v0.1.0-test
+    check_eq "first update invocation reports installed" 1 "$(grep -Fxc '[success] TuiTube v0.1.0-test installed successfully.' "$CASE/out")"
+}
+
 test_checksum_mismatch() {
     setup_case checksum
     check_ok "seed install for checksum test" run_installer --version v0.1.0-test
@@ -600,6 +641,7 @@ test_checksum_mismatch() {
     printf '0000000000000000000000000000000000000000000000000000000000000000  tuitube-linux-x64.tar.gz\n' > "$CASE/release/SHA256SUMS.txt"
     check_fails "checksum mismatch exits 6" 6 run_installer --version v0.2.0-test
     check_eq "checksum mismatch preserves app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+    check "checksum failure does not report success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
 }
 
 test_missing_archive() {
@@ -610,6 +652,7 @@ test_missing_archive() {
     rm -f "$CASE/release/tuitube-linux-x64.tar.gz"
     check_fails "missing archive exits 5" 5 run_installer --version v0.2.0-test
     check_eq "missing archive preserves app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
+    check "download failure does not report success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
 }
 
 test_corrupt_archive() {
@@ -654,6 +697,7 @@ exit 42'
     check_eq "smoke failure preserves shim" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
     backups=$(find "$CASE/root/data" -maxdepth 1 -name 'tuitube.bak.*' -print | wc -l | tr -d ' ')
     check_eq "smoke failure removes backup after rollback" 0 "$backups"
+    check "smoke rollback does not report success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
 }
 
 test_uninstall_dry_run_no_write() {
@@ -726,7 +770,7 @@ esac'
     check_eq "update repairs unverifiable binary through shim" "TuiTube v0.1.0-test" "$("$CASE/root/bin/tuitube" --version)"
     check_ok "second update of current release exits zero" run_installer --update
     check "current release takes the same-version shortcut" grep -Fq \
-        'Already installed; app files were not changed' "$CASE/out"
+        '[success] TuiTube v0.1.0-test is already installed; app files were not changed.' "$CASE/out"
 }
 
 test_staged_version_mismatch_rejected() {
@@ -749,7 +793,7 @@ test_legacy_binary_accepted() {
     ok "legacy binary reports compatibility"
     check_ok "pinned legacy reinstall exits zero" run_installer --version v0.1.0-test
     check "legacy reinstall verifies archive checksum" grep -Fq \
-        'TuiTube archive checksum OK' "$CASE/out"
+        'TuiTube archive checksum verified.' "$CASE/out"
     check "legacy reinstall passes installed smoke check" grep -Fq \
         'Installed TuiTube predates --version; CLI update/uninstall support confirmed' "$CASE/out"
 }
@@ -792,7 +836,7 @@ test_update_prompt_flow() {
     else
         ok "update flag skips operation menu"
     fi
-    if grep -q 'install ffmpeg\|install the tuitube mpv-plugin\|desktop app entry' "$CASE/out"; then
+    if grep -q 'Install ffmpeg\|Install the TuiTube plugin\|desktop app entry' "$CASE/out"; then
         not_ok "update never suggests installing additional packages"
     else
         ok "update never suggests installing additional packages"
@@ -813,6 +857,7 @@ test_update_prompt_flow() {
         ok "update does not reuse installation wording"
     fi
     check "update applied new version" grep -q '0.2.0-test' "$CASE/root/data/tuitube/.tuitube-install.json"
+    check_eq "version update prints one truthful result" 1 "$(grep -Fxc '[success] TuiTube updated successfully: v0.1.0-test -> v0.2.0-test.' "$CASE/out")"
 }
 
 test_update_prompt_ytdlp_decline() {
@@ -840,7 +885,7 @@ test_update_menu_operation() {
     check_ok "menu-driven update exits zero" run_installer_prompt --version v0.2.0-test
     grep -q 'Update summary:' "$CASE/out" || { not_ok "menu update shows update summary"; return 1; }
     ok "menu update shows update summary"
-    if grep -q 'install ffmpeg\|install the tuitube mpv-plugin' "$CASE/out"; then
+    if grep -q 'Install ffmpeg\|Install the TuiTube plugin' "$CASE/out"; then
         not_ok "menu update never upsells packages"
     else
         ok "menu update never upsells packages"
@@ -903,6 +948,7 @@ test_uninstall_preserves_user_data() {
     printf 'database\n' > "$CASE/root/config/tuitube/history.sqlite3"
     printf 'media\n' > "$CASE/root/config/tuitube/downloads.txt"
     check_ok "uninstall exits zero" run_installer --uninstall
+    check "uninstall does not report install success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
     check "app directory removed" test ! -e "$CASE/root/data/tuitube"
     check "PATH shim removed" test ! -L "$CASE/root/bin/tuitube"
     check "uninstall removes managed desktop launcher" test ! -e "$CASE/root/data/applications/tuitube.desktop"
@@ -951,7 +997,7 @@ exit 0'
     check_ok "accepting the default refreshes the stale plugin" run_installer_prompt --update --version v0.2.0-test
     check "plugin refresh recommends option 1" grep -Fxq '  1) Yes (recommended)' "$CASE/out"
     check_eq "same-version update repairs the mpv scripts copy" plugin-v0.2.0-test "$(cat "$plugin_target")"
-    check "same-version plugin repair skips the app swap" grep -Fq 'Already installed; app files were not changed' "$CASE/out"
+    check "same-version plugin repair skips the app swap" grep -Fq '[success] TuiTube v0.2.0-test is already installed; app files were not changed.' "$CASE/out"
 
     make_release v0.3.0-test "$CASE/release"
     check_ok "unattended update with managed plugin exits zero" run_installer --update --yes --version v0.3.0-test
@@ -971,10 +1017,40 @@ test_update_preserves_unmanaged_plugin() {
     check_eq "update preserves the manually installed plugin" 'manual plugin' "$(cat "$plugin_target")"
 }
 
+test_interactive_update_reports_plugin_symlink() {
+    setup_case update-plugin-symlink
+    write_executable "$CASE/fakebin/yt-dlp" '#!/bin/sh
+exit 0'
+    check_ok "seed managed plugin before symlink conflict" run_installer --install-plugin --version v0.1.0-test
+    plugin_target=$CASE/root/config/mpv/scripts/tuitube.so
+    plugin_source=$CASE/development-plugin.so
+    printf 'development plugin\n' > "$plugin_source"
+    rm -f "$plugin_target"
+    ln -s "$plugin_source" "$plugin_target"
+    # Operation=Update, refresh managed plugin=Yes, proceed=Yes.
+    write_prompt_input '2
+
+
+'
+    check_fails "interactive update rejects plugin symlink with exit 9" 9 run_installer_prompt --version v0.1.0-test
+    check "plugin conflict explains the link" grep -Fq 'Cannot update the mpv plugin: the plugin location is a link to another file.' "$CASE/err"
+    check "plugin conflict identifies the plugin location" grep -Fq "Plugin location: $plugin_target" "$CASE/err"
+    check "plugin conflict identifies the linked file" grep -Fq "Links to: $plugin_source" "$CASE/err"
+    check "plugin conflict explains how to keep the existing plugin" grep -Fq 'choose No when asked to update the mpv plugin.' "$CASE/err"
+    check "plugin conflict explains how to install the release plugin" grep -Fq 'rename the link shown above, then run the installer again and choose Yes.' "$CASE/err"
+    check "conflicting development symlink is preserved" test -L "$plugin_target"
+    check_eq "development plugin contents are preserved" 'development plugin' "$(cat "$plugin_source")"
+    check "failed interactive update reports rollback" grep -Fq '[rollback] Previous app and PATH state restored' "$CASE/out"
+    check "failed interactive update does not report success" test "$(grep -c '^\[success\]' "$CASE/out" || true)" -eq 0
+}
+
 test_manifest_special_paths() {
     setup_case special-paths
     special="$CASE/root/data/with space \"quote\" ü"
-    check_ok "special-character install path exits zero" run_installer --version v0.1.0-test --install-dir "$special"
+    special_bin="$CASE/root/bin special 'quoted'"
+    check_ok "special-character install path exits zero" run_installer --version v0.1.0-test --install-dir "$special" --bin-dir "$special_bin"
+    expected_command=$(printf '%s' "$special_bin/tuitube" | sed "s/'/'\\''/g")
+    check "shell command quotes spaces and single quotes" grep -Fq "Run: '$expected_command'" "$CASE/out"
     check "manifest exists under special path" test -f "$special/.tuitube-install.json"
     if command -v jq >/dev/null 2>&1; then
         check_eq "manifest preserves special install path" "$special" "$(jq -r .install_dir "$special/.tuitube-install.json")"
@@ -1212,9 +1288,22 @@ printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
 
 '
     check_ok "ffmpeg default prompt install exits zero" run_installer_prompt --version v0.1.0-test
-    check "ffmpeg prompt shown" grep -q 'install ffmpeg for high-quality video download?' "$CASE/out"
+    check "ffmpeg prompt shown" grep -q 'Install ffmpeg to enable higher-quality video downloads?' "$CASE/out"
     check "ffmpeg install invoked" test -s "$CASE/pacman.log"
     check "ffmpeg row in summary" grep -q 'ffmpeg          Install' "$CASE/out"
+}
+
+test_ffmpeg_failure_does_not_hide_app_success() {
+    setup_case ffmpeg-failure
+    rm -f "$CASE/fakebin/ffmpeg"
+    write_executable "$CASE/fakebin/sudo" '#!/bin/sh
+exec "$@"'
+    write_executable "$CASE/fakebin/pacman" '#!/bin/sh
+exit 1'
+    check_ok "failed optional ffmpeg install does not fail TuiTube" run_installer --version v0.1.0-test --install-ffmpeg --yes
+    check_eq "app success is still reported" 1 "$(grep -Fxc '[success] TuiTube v0.1.0-test installed successfully.' "$CASE/out")"
+    check "optional ffmpeg failure is explained on stderr" grep -Fq '[warn] ffmpeg is not installed; downloads may be limited' "$CASE/err"
+    check "false ffmpeg success claim is absent" test "$(grep -Fc 'ffmpeg installed for merged downloads' "$CASE/out" || true)" -eq 0
 }
 
 test_ffmpeg_prompt_no_and_yes_flag() {
@@ -1248,6 +1337,7 @@ test_unsupported_arch
 test_color_modes
 test_dry_run_no_write
 test_happy_path_and_idempotency
+test_success_result_modes
 test_prompt_defaults_enter
 test_prompt_plugin_declined
 test_prompt_launcher_declined_fresh
@@ -1288,6 +1378,7 @@ test_uninstall_unmanaged_files_preserved
 test_plugin_install_and_uninstall
 test_update_refreshes_managed_plugin
 test_update_preserves_unmanaged_plugin
+test_interactive_update_reports_plugin_symlink
 test_manifest_special_paths
 test_launcher_special_character_path
 test_launcher_unwritable_dir_nonfatal
@@ -1309,6 +1400,7 @@ test_icon_preserved_when_modified
 test_iconless_release_compatible
 test_ffmpeg_prompt_default_yes
 test_ffmpeg_prompt_no_and_yes_flag
+test_ffmpeg_failure_does_not_hide_app_success
 say ""
 say "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

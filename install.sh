@@ -186,6 +186,10 @@ log_styled() {
     _ls_color=$2
     _ls_prefix=$3
     _ls_message=$4
+    _ls_format='\033[%sm%s\033[0m %s\n'
+    if [ "${5:-0}" -eq 1 ]; then
+        _ls_format='\033[%sm%s %s\033[0m\n'
+    fi
     if [ "$_ls_fd" -eq 1 ]; then
         _ls_use=$COLOR_OUT
     else
@@ -193,9 +197,9 @@ log_styled() {
     fi
     if [ "$_ls_use" -eq 1 ]; then
         if [ "$_ls_fd" -eq 1 ]; then
-            printf '\033[%sm%s\033[0m %s\n' "$_ls_color" "$_ls_prefix" "$_ls_message"
+            printf "$_ls_format" "$_ls_color" "$_ls_prefix" "$_ls_message"
         else
-            printf '\033[%sm%s\033[0m %s\n' "$_ls_color" "$_ls_prefix" "$_ls_message" >&2
+            printf "$_ls_format" "$_ls_color" "$_ls_prefix" "$_ls_message" >&2
         fi
     else
         if [ "$_ls_fd" -eq 1 ]; then
@@ -210,6 +214,7 @@ log_check() { log_styled 1 36 '[check]' "$*"; }
 log_download() { log_styled 1 34 '[download]' "$*"; }
 log_verify() { log_styled 1 32 '[verify]' "$*"; }
 log_install() { log_styled 1 32 '[install]' "$*"; }
+log_success() { log_styled 1 32 '[success]' "$*" 1; }
 log_rollback() { log_styled 1 35 '[rollback]' "$*"; }
 log_warn() { log_styled 2 33 '[warn]' "$*"; }
 log_error() { log_styled 2 31 '[error]' "$*"; }
@@ -258,18 +263,18 @@ prompt_open() {
         PROMPT_OPENED=1
         return 0
     fi
-    exec 3<&- 2>/dev/null || :
-    exec 3>&- 2>/dev/null || :
+    { exec 3<&-; } 2>/dev/null || :
+    { exec 3>&-; } 2>/dev/null || :
     return 1
 }
 
 prompt_close() {
     if [ "$PROMPT_OPENED" -eq 1 ]; then
         if [ "$PROMPT_INPUT_FD" -eq 4 ]; then
-            exec 4<&- 2>/dev/null || :
+            { exec 4<&-; } 2>/dev/null || :
         else
-            exec 3<&- 2>/dev/null || :
-            exec 3>&- 2>/dev/null || :
+            { exec 3<&-; } 2>/dev/null || :
+            { exec 3>&-; } 2>/dev/null || :
         fi
         PROMPT_OPENED=0
     fi
@@ -291,11 +296,45 @@ print_welcome() {
     fi
     prompt_print 'TuiTube installer'
     prompt_print ''
-    prompt_print "This will install TuiTube to $INSTALL_DIR and add a 'tuitube' command."
-    prompt_print "$_pw_ytdlp An app menu entry may be created. Press Enter for defaults; q cancels."
+    prompt_print "Install location: $INSTALL_DIR"
+    prompt_print 'Choose an action and review the plan before continuing.'
+    prompt_print 'Press Enter to accept the first option; enter q to cancel.'
+    prompt_print "$_pw_ytdlp"
+    if [ "$UPDATE_MODE" -eq 0 ]; then
+        prompt_print 'A desktop app entry can be created.'
+    fi
     if [ "$UPDATE_MODE" -eq 1 ]; then
         prompt_print 'Update mode: TuiTube-managed dependencies may be refreshed after confirmation.'
     fi
+}
+
+print_success() {
+    _ps_outcome=$1
+    log_line ''
+    case $_ps_outcome in
+        installed) log_success "TuiTube $RESOLVED_VERSION installed successfully." ;;
+        updated) log_success "TuiTube updated successfully: $OLD_VERSION -> $RESOLVED_VERSION." ;;
+        reinstalled) log_success "TuiTube $RESOLVED_VERSION reinstalled successfully." ;;
+        current) log_success "TuiTube $RESOLVED_VERSION is already installed; app files were not changed." ;;
+    esac
+    log_line ''
+    log_line "  Location  $INSTALL_DIR"
+    log_line "  Command   $SHIM_PATH"
+    if [ "$LAUNCHER_MANAGED" -eq 1 ] && [ -n "$LAUNCHER_PATH" ] && [ -f "$LAUNCHER_PATH" ]; then
+        log_line "  App menu  $LAUNCHER_PATH"
+    fi
+    log_line ''
+    if path_contains_bin; then
+        log_line 'Run: tuitube'
+    else
+        _ps_quoted=$(printf '%s' "$SHIM_PATH" | sed "s/'/'\\''/g")
+        log_line "Run: '$_ps_quoted'"
+    fi
+    if [ "$LAUNCHER_MANAGED" -eq 1 ] && [ -n "$LAUNCHER_PATH" ] && [ -f "$LAUNCHER_PATH" ]; then
+        log_line 'You can also open TuiTube from your application menu.'
+    fi
+    log_line 'Update: tuitube --update'
+    log_line 'Uninstall: tuitube --uninstall'
 }
 
 # ask_menu <question> <option1> [option2 ...]
@@ -814,7 +853,7 @@ fetch_required() {
     _fq_label=$3
     _fq_attempts=${4:-3}
     _fq_rc=0
-    log_download "$_fq_label: $_fq_url"
+    log_download "Downloading $_fq_label: $_fq_url"
     fetch_retry "$_fq_url" "$_fq_dest" "$_fq_attempts" || _fq_rc=$?
     case $_fq_rc in
         0) return 0 ;;
@@ -910,7 +949,7 @@ verify_checksum() {
         fail 6 "$_vc_label checksum mismatch" \
             "Delete the partial download and re-run; report the release if this persists."
     fi
-    log_verify "$_vc_label checksum OK ($_vc_actual)"
+    log_verify "$_vc_label checksum verified."
 }
 
 json_tag_from_file() {
@@ -2189,9 +2228,16 @@ prepare_plugin() {
         fail 7 "Staged archive is missing tuitube.so" \
             "Report the release; the plugin cannot be installed."
     if [ -e "$PLUGIN_TARGET" ] || [ -L "$PLUGIN_TARGET" ]; then
-        if [ -L "$PLUGIN_TARGET" ] || [ ! -f "$PLUGIN_TARGET" ]; then
-            fail 9 "Plugin target is not a regular file: $PLUGIN_TARGET" \
-                "Move it aside and re-run; the installer does not overwrite non-files."
+        if [ -L "$PLUGIN_TARGET" ]; then
+            log_error 'Cannot update the mpv plugin: the plugin location is a link to another file.'
+            log_error "Plugin location: $PLUGIN_TARGET"
+            log_error "Links to: $(readlink "$PLUGIN_TARGET")"
+            log_error 'To keep using that plugin, run the installer again and choose No when asked to update the mpv plugin.'
+            log_error 'To use the release plugin instead, rename the link shown above, then run the installer again and choose Yes.'
+            exit 9
+        elif [ ! -f "$PLUGIN_TARGET" ]; then
+            fail 9 "Cannot install the mpv plugin: $PLUGIN_TARGET is a directory or another unsupported file type." \
+                'Rename that item to keep a backup, then run the installer again.'
         fi
         _pp_managed=0
         if plugin_target_is_managed; then
@@ -2300,7 +2346,7 @@ install_app_swap() {
         fail 9 "Could not move the staged app into place" \
             "Check permissions for $INSTALL_DIR and re-run."
     APP_SWAPPED=1
-    log_install "Installed app tree at $INSTALL_DIR"
+    log_install "Installing application files at $INSTALL_DIR"
 }
 
 path_contains_bin() {
@@ -2327,7 +2373,7 @@ create_shim() {
             *) _cs_current_norm=$(normalize_path "$BIN_DIR/$_cs_current" || true) ;;
         esac
         if [ "$_cs_current_norm" = "$INSTALL_DIR/tuitube" ]; then
-            log_check "PATH shim already points to $INSTALL_DIR/tuitube"
+            log_check "The tuitube command already points to $INSTALL_DIR/tuitube"
             return 0
         fi
         SHIM_EXISTED=1
@@ -2346,7 +2392,7 @@ create_shim() {
             "Check permissions for $BIN_DIR and re-run."
     }
     SHIM_CHANGED=1
-    log_install "PATH shim created at $SHIM_PATH"
+    log_install "Creating the tuitube command at $SHIM_PATH"
 }
 
 verify_shim() {
@@ -2701,7 +2747,7 @@ write_manifest() {
             "Check permissions for $INSTALL_DIR and re-run."
     }
     MANIFEST_WRITTEN=1
-    log_install "Install manifest written to $MANIFEST_FILE"
+    log_install "Saving installation details to $MANIFEST_FILE"
 }
 
 finalize_success() {
@@ -2716,15 +2762,13 @@ finalize_success() {
     if [ -n "$PLUGIN_BACKUP" ] && [ -e "$PLUGIN_BACKUP" ] && [ "$PLUGIN_KEEP_BACKUP" -ne 1 ]; then
         rm -f "$PLUGIN_BACKUP" 2>/dev/null || log_warn "Could not remove plugin backup: $PLUGIN_BACKUP"
     fi
-    log_install "TuiTube $RESOLVED_VERSION installed at $INSTALL_DIR"
-    log_install "PATH shim: $SHIM_PATH"
     if [ "$YTDLP_MANAGED" -eq 1 ]; then
-        log_install "Managed yt-dlp: $YTDLP_PATH"
+        log_install "TuiTube download helper (yt-dlp): $YTDLP_PATH"
     elif [ -n "$YTDLP_PATH" ]; then
         log_install "Using existing yt-dlp: $YTDLP_PATH"
     fi
     if [ "$PLUGIN_MANAGED" -eq 1 ]; then
-        log_install "Managed mpv plugin: $PLUGIN_TARGET"
+        log_install "TuiTube plugin for mpv: $PLUGIN_TARGET"
     fi
     if [ "$PLUGIN_KEEP_BACKUP" -eq 1 ] && [ -n "$PLUGIN_BACKUP" ]; then
         log_install "Previous mpv plugin kept at $PLUGIN_BACKUP"
@@ -2736,23 +2780,21 @@ finalize_success() {
         log_warn "System package state changed: ffmpeg was installed and will not be rolled back"
     fi
     if ! path_contains_bin; then
-        log_warn "Add the shim directory to PATH for new shells:"
+        log_warn "Add the tuitube command directory to PATH for new shells:"
         log_warn "  export PATH=\"$BIN_DIR:\$PATH\""
     fi
     if ! command -v ffmpeg >/dev/null 2>&1; then
-        if [ "$INSTALL_FFMPEG" -eq 1 ]; then
-            log_install "ffmpeg installed for merged downloads"
+        log_warn 'ffmpeg is not installed; downloads may be limited to a single video file. Install ffmpeg with your package manager for higher-quality downloads.'
+    fi
+    if [ "$OLD_MANIFEST_OK" -eq 1 ] && [ -n "$OLD_VERSION" ]; then
+        if [ "$OLD_VERSION" != "$RESOLVED_VERSION" ]; then
+            print_success updated
         else
-            log_warn "ffmpeg is not installed; downloads will use the single-file fallback (often 360p)"
+            print_success reinstalled
         fi
-    fi
-    if [ "$LAUNCHER_MANAGED" -eq 1 ]; then
-        log_install "Desktop launcher: $LAUNCHER_PATH"
-        log_install "Launch TuiTube from your application menu, or run 'tuitube' (or '$SHIM_PATH')."
     else
-        log_install "Run 'tuitube' (or '$SHIM_PATH') to start."
+        print_success installed
     fi
-    log_install "Re-run the same command to update; use --uninstall to remove managed files."
 }
 
 already_installed() {
@@ -2835,7 +2877,10 @@ already_installed() {
     fi
     write_manifest
     INSTALL_SUCCESS=1
-    log_install "Already installed; app files were not changed"
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        log_warn 'ffmpeg is not installed; downloads may be limited to a single video file. Install ffmpeg with your package manager for higher-quality downloads.'
+    fi
+    print_success current
     return 0
 }
 
@@ -2886,8 +2931,8 @@ print_dry_run() {
             log_warn "  Install with --install-ffmpeg --yes or your package manager"
         fi
     fi
-    log_install "Would stage beside $INSTALL_DIR, verify checksums, smoke-test, and swap atomically"
-    log_install "Would create/update the PATH shim only after smoke checks pass"
+    log_install "Would prepare files beside $INSTALL_DIR, verify them, check that TuiTube starts, then install them"
+    log_install "Would create or update the tuitube command after the startup check passes"
     log_check "Dry run complete; no files or PATH entries were changed"
 }
 
@@ -3213,17 +3258,19 @@ main() {
             # Question 2: mpv plugin — default flipped to Install; skipped when the
             # manifest already records an installer-managed plugin (nothing to decide).
             if [ "$MPV_PRESENT" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ] && [ "$OLD_PLUGIN_MANAGED" -ne 1 ]; then
-                ask_menu 'Mpv detected, do you want to also install the tuitube mpv-plugin?' \
+                ask_menu 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?' \
                     'Install (recommended)' 'Skip for now'
                 case $PROMPT_RESULT in
                     1) INSTALL_PLUGIN=1 ;;
                     cancel) cancel_install ;;
                 esac
+            elif [ "$OLD_PLUGIN_MANAGED" -eq 1 ] && [ "$INSTALL_PLUGIN" -eq 0 ]; then
+                log_check 'The TuiTube mpv plugin is already managed; keeping it installed.'
             fi
             # Question 3: ffmpeg — install mode only, only when missing and a
             # package manager is available.
             if ! command -v ffmpeg >/dev/null 2>&1 && [ "$INSTALL_FFMPEG" -eq 0 ] && [ -n "$(ffmpeg_package_manager)" ]; then
-                ask_menu 'Do you wish to install ffmpeg for high-quality video download?' \
+                ask_menu 'Install ffmpeg to enable higher-quality video downloads?' \
                     'Install (recommended)' 'No'
                 case $PROMPT_RESULT in
                     1) INSTALL_FFMPEG=1 ;;
@@ -3233,7 +3280,7 @@ main() {
             # Question 4: desktop entry — skipped when a managed launcher already
             # exists (reinstall/update of an existing install keeps it as-is).
             if [ "$OLD_LAUNCHER_MANAGED" -ne 1 ]; then
-                ask_menu 'Create a desktop app entry so TuiTube appears in your app menu?' \
+                ask_menu 'Create a desktop app entry for TuiTube?' \
                     'Yes  (recommended)' 'No'
                 case $PROMPT_RESULT in
                     2) LAUNCHER_ENABLED=0 ;;
