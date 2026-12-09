@@ -3608,6 +3608,10 @@ static void test_history_original_title_roundtrip(void) {
     MediaItem delayed = {.id = "delayed"};
     assert(!history_store_record(app, &delayed, 1010));
     assert(history_store_load(plugin, &hl) && hl.count == 4);
+    assert(sqlite3_exec(locker, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
+
+    /* Block the retry from taking a read lock that could stall the locker's COMMIT. */
+    assert(sqlite3_exec(locker, "BEGIN EXCLUSIVE", NULL, NULL, NULL) == SQLITE_OK);
     assert(sqlite3_exec(locker,
         "INSERT INTO watch_history SELECT 'contender','','','','','','',1010,MAX(recency)+1"
         " FROM watch_history", NULL, NULL, NULL) == SQLITE_OK);

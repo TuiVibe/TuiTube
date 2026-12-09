@@ -6,6 +6,8 @@
 
 Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search inside the mpv player you already use.
 
+![TuiTube showing YouTube search results and video details in the dark theme](assets/screenshots/search-and-details-dark.png)
+
 ---
 
 ## Why TuiTube?
@@ -14,8 +16,8 @@ Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search
 - **Original titles, not auto-translated ones** — see the titles uploaders actually wrote, in any region.
 - **Your subscriptions, your way** — favorite channels, a chronological subscription feed (RSS-powered, no Google account needed), and watch history with dimmed watched videos.
 - **One-key downloads** — `Ctrl+S` saves any video in the background while you keep browsing.
-- **Speaks your language** — search results and YouTube metadata (titles, descriptions, region) follow your OS language automatically (Vietnamese, English, Japanese, Chinese, and more), while original titles stay just one setting away.
-- **Plays through mpv** — the best-in-class player, with your own `mpv.conf` settings respected.
+- **YouTube search follows your language** — results and region use your OS locale automatically (Vietnamese, English, Japanese, Chinese, and more). Video titles default to the uploader's original; choose localized titles and descriptions in settings.
+- **Plays through mpv** — your own `mpv.conf` settings are respected.
 - **Yours to shape** — themes (dark, light, yuuka, or your own JSON), custom fonts, rebindable keys, portable mode.
 
 Press `F1` inside the app anytime to see all shortcuts.
@@ -36,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
-The installer downloads the latest release, verifies its checksum, and gives you a `tuitube` command plus a Start Menu/app-menu entry. Run interactively, it first asks what you want to do — install/reinstall, update, or uninstall — then offers the optional extras (mpv plugin, ffmpeg) and confirms a summary before changing anything; Enter accepts the recommended default at every step. Open a new terminal afterwards and run `tuitube`.
+The installer downloads the latest release, verifies its checksum, and adds a `tuitube` command and an app-menu entry. In an interactive terminal, it asks whether to install, update, or uninstall, then offers optional components and shows a summary before making changes. Press Enter to accept the recommended choices. Open a new terminal and run `tuitube`.
 
 **Requirements:** On Linux, install mpv first (`sudo pacman -S mpv` or `sudo apt install mpv`). The installer fetches yt-dlp and offers to install ffmpeg for merged high-resolution downloads. The Windows installer includes mpv and yt-dlp.
 
@@ -67,7 +69,7 @@ Both Windows archives include the SQLite DLL. If Linux reports `libsqlite3.so.0`
 Installer flags:
 
 ```bash
-sh install.sh --version v0.1.4      # pin a specific release
+sh install.sh --version v0.1.7      # replace with the release tag you want
 sh install.sh --install-plugin      # also install the mpv plugin
 sh install.sh --install-ffmpeg --yes # install ffmpeg non-interactively
 sh install.sh --yes                 # skip all prompts, accept defaults
@@ -83,7 +85,7 @@ You can fetch `install.sh` / `install.ps1` first and inspect them before running
 
 ## Usage
 
-Launch `tuitube` (or find it in your app menu), type a search, press `Enter` to play. That's the whole learning curve.
+Launch `tuitube` (or find it in your app menu), type a search, and press `Enter` to play.
 
 | Key | Action |
 | :--- | :--- |
@@ -134,8 +136,8 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 
 | Key | What it does | Default |
 | :--- | :--- | :--- |
-| `language` | UI + metadata language (`"vi"`, `"en"`, `"ja"`, …) | `"auto"` (OS locale) |
-| `original_titles` | Show uploader-original titles instead of translations | `true` |
+| `language` | YouTube metadata language (`"vi"`, `"en"`, `"ja"`, …) | `"auto"` (OS locale) |
+| `original_titles` | Show uploader-original video titles instead of locale-translated titles | `true` |
 | `theme` | `"dark"`, `"light"`, `"yuuka"`, or `"custom"` | `"dark"` |
 | `video_format` | Quality preference, e.g. `"720p"`, `"1080p60"` | `""` (1080p60) |
 | `reuse_player` | Reuse the TuiTube-owned standalone mpv window for the next video | `true` |
@@ -146,7 +148,7 @@ Configuration options, custom themes, keybinding remapping, and yt-dlp lookup ru
 
 To use your YouTube session for Premium formats or paid channel videos, see [YouTube cookie setup](docs/CONFIGURATION.md#youtube-cookie-setup).
 
-**Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary and everything — config, history, cache, downloads — lives in that folder. (For the mpv plugin, the marker moves config/history into the plugin folder, but cache and downloads stay in the standard user locations.)
+**Portable mode:** drop an empty `tuitube_portable_mode.txt` beside the binary. The standalone app stores config, favorites, history, thumbnail cache, and default downloads there. For the mpv plugin, only config, favorites, and history move into the plugin folder; cache and downloads stay in their standard user locations.
 
 **Where things live:** config, favorites (`favlist.json`), and history (`history.sqlite3`) in the config directory above; thumbnails cached in `~/.cache/tuitube/thumbs` / `%LOCALAPPDATA%\tuitube\thumbs`. The standalone app and the mpv plugin share history when they use the same config directory. On upgrade, TuiTube imports the existing `history.json` once and keeps it as a backup.
 
