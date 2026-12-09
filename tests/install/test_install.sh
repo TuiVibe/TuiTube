@@ -105,7 +105,7 @@ case "${1:-}" in
 esac
 exit 0'
     printf 'plugin-%s\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.so"
-    cp "$REPO_ROOT/assets/tuitube-256.png" "$_mr_src/tuitube-linux-x64/tuitube.png"
+    cp "$REPO_ROOT/assets/icons/tuitube-256.png" "$_mr_src/tuitube-linux-x64/tuitube.png"
     printf '{"fixture":"%s"}\n' "$_mr_version" > "$_mr_src/tuitube-linux-x64/tuitube.json"
     printf '# fixture docs\n' > "$_mr_src/tuitube-linux-x64/docs/CONFIGURATION.md"
     printf '{}\n' > "$_mr_src/tuitube-linux-x64/examples/tuitube.json"
@@ -129,7 +129,7 @@ case \"\${1:-}\" in
 esac
 exit 0"
     printf 'plugin-%s\n' "$_mrc_version" > "$_mrc_src/tuitube-linux-x64/tuitube.so"
-    cp "$REPO_ROOT/assets/tuitube-256.png" "$_mrc_src/tuitube-linux-x64/tuitube.png"
+    cp "$REPO_ROOT/assets/icons/tuitube-256.png" "$_mrc_src/tuitube-linux-x64/tuitube.png"
     printf '{"fixture":"%s"}\n' "$_mrc_version" > "$_mrc_src/tuitube-linux-x64/tuitube.json"
     printf '# fixture docs\n' > "$_mrc_src/tuitube-linux-x64/docs/CONFIGURATION.md"
     printf '{}\n' > "$_mrc_src/tuitube-linux-x64/examples/tuitube.json"
@@ -356,7 +356,7 @@ test_happy_path_and_idempotency() {
     check_eq "PATH shim target" "$CASE/root/data/tuitube/tuitube" "$(readlink "$CASE/root/bin/tuitube")"
     check "managed yt-dlp installed" test -x "$CASE/root/config/tuitube/yt-dlp"
     check "desktop icon installed" test -f "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
-    check "desktop icon matches shipped asset" cmp -s "$REPO_ROOT/assets/tuitube-256.png" "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
+    check "desktop icon matches shipped asset" cmp -s "$REPO_ROOT/assets/icons/tuitube-256.png" "$CASE/root/data/icons/hicolor/256x256/apps/tuitube.png"
     check "desktop launcher created" test -f "$CASE/root/data/applications/tuitube.desktop"
     sed "s|__EXEC__|$CASE/root/data/tuitube/tuitube|" "$TEST_DIR/fixtures/tuitube.desktop.expected" > "$CASE/expected.desktop"
     check "desktop launcher content matches fixture" cmp -s "$CASE/expected.desktop" "$CASE/root/data/applications/tuitube.desktop"

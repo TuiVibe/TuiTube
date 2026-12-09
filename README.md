@@ -1,6 +1,6 @@
 # TuiTube
 
-![TuiTube](icon2.svg)
+![TuiTube](assets/branding/banner.svg)
 
 **Watch YouTube without a browser** — a fast, lightweight desktop client for Linux (Wayland) and Windows, written in pure C. No Electron, no Qt, no GTK: just a small native window that starts instantly and stays out of your way.
 
