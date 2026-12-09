@@ -521,6 +521,7 @@ void nav_stack_clear(NavStack *ns) {
         nav_entry_free_fields(&ns->entries[i]);
     }
     ns->count = 0;
+    ns->bytes = 0;
 }
 
 void nav_stack_free(NavStack *ns) {
@@ -531,9 +532,49 @@ bool nav_stack_can_pop(const NavStack *ns) {
     return ns && ns->count > 0;
 }
 
+/* Count the capacity allocated by snapshot copying, not the source capacity. */
+static bool nav_snapshot_bytes(const NavEntry *e, size_t *out) {
+    size_t cap = e->list.count ? 32 : 0;
+    while (cap < e->list.count) {
+        if (cap > SIZE_MAX / 2) return false;
+        cap *= 2;
+    }
+    if (cap > SIZE_MAX / sizeof(MediaItem)) return false;
+    size_t bytes = cap * sizeof(MediaItem);
+#define COUNT_STRING(s) do { if (s) { size_t n = strlen(s); \
+    if (n == SIZE_MAX || bytes > SIZE_MAX - n - 1) return false; \
+    bytes += n + 1; } } while (0)
+    for (size_t i = 0; i < e->list.count; i++) {
+        const MediaItem *it = &e->list.items[i];
+        COUNT_STRING(it->title);
+        COUNT_STRING(it->original_title);
+        COUNT_STRING(it->original_description);
+        COUNT_STRING(it->author);
+        COUNT_STRING(it->author_id);
+        COUNT_STRING(it->duration_text);
+        COUNT_STRING(it->view_count_text);
+        COUNT_STRING(it->published_text);
+        COUNT_STRING(it->description);
+        COUNT_STRING(it->thumbnail_url);
+    }
+    COUNT_STRING(e->list.heading);
+    COUNT_STRING(e->list.continuation_token);
+    COUNT_STRING(e->list.source_id);
+    COUNT_STRING(e->query);
+    COUNT_STRING(e->browse_id);
+    COUNT_STRING(e->browse_params);
+    COUNT_STRING(e->next_video_id);
+    COUNT_STRING(e->heading);
+#undef COUNT_STRING
+    *out = bytes;
+    return true;
+}
+
 bool nav_stack_push(NavStack *ns, const NavEntry *snapshot) {
     if (!ns || !snapshot) return false;
 
+    size_t bytes;
+    if (!nav_snapshot_bytes(snapshot, &bytes) || bytes > NAV_STACK_MAX_BYTES) return false;
     NavEntry copy = {0};
     media_list_init(&copy.list);
     for (size_t i = 0; i < snapshot->list.count; i++) {
@@ -543,8 +584,11 @@ bool nav_stack_push(NavStack *ns, const NavEntry *snapshot) {
         }
     }
     copy.list.heading = tt_strdup(snapshot->list.heading);
+    if (snapshot->list.heading && !copy.list.heading) { nav_entry_free_fields(&copy); return false; }
     copy.list.continuation_token = tt_strdup(snapshot->list.continuation_token);
+    if (snapshot->list.continuation_token && !copy.list.continuation_token) { nav_entry_free_fields(&copy); return false; }
     copy.list.source_id = tt_strdup(snapshot->list.source_id);
+    if (snapshot->list.source_id && !copy.list.source_id) { nav_entry_free_fields(&copy); return false; }
 
     copy.selected_idx = snapshot->selected_idx;
     copy.scroll_y = snapshot->scroll_y;
@@ -553,23 +597,34 @@ bool nav_stack_push(NavStack *ns, const NavEntry *snapshot) {
     copy.filter_type = snapshot->filter_type;
     copy.filter_live_only = snapshot->filter_live_only;
     copy.query = tt_strdup(snapshot->query);
+    if (snapshot->query && !copy.query) { nav_entry_free_fields(&copy); return false; }
     copy.browse_id = tt_strdup(snapshot->browse_id);
+    if (snapshot->browse_id && !copy.browse_id) { nav_entry_free_fields(&copy); return false; }
     copy.browse_params = tt_strdup(snapshot->browse_params);
+    if (snapshot->browse_params && !copy.browse_params) { nav_entry_free_fields(&copy); return false; }
     copy.next_video_id = tt_strdup(snapshot->next_video_id);
+    if (snapshot->next_video_id && !copy.next_video_id) { nav_entry_free_fields(&copy); return false; }
     copy.heading = tt_strdup(snapshot->heading);
+    if (snapshot->heading && !copy.heading) { nav_entry_free_fields(&copy); return false; }
 
-    if (ns->count == NAV_STACK_MAX) {
+    while (ns->count && (ns->count == NAV_STACK_MAX || ns->bytes > NAV_STACK_MAX_BYTES - bytes)) {
+        size_t removed = 0;
+        nav_snapshot_bytes(&ns->entries[0], &removed);
+        ns->bytes -= removed;
         nav_entry_free_fields(&ns->entries[0]);
-        memmove(&ns->entries[0], &ns->entries[1], (NAV_STACK_MAX - 1) * sizeof(NavEntry));
-        ns->entries[NAV_STACK_MAX - 1] = copy;
-    } else {
-        ns->entries[ns->count++] = copy;
+        ns->count--;
+        memmove(&ns->entries[0], &ns->entries[1], ns->count * sizeof(NavEntry));
     }
+    ns->entries[ns->count++] = copy;
+    ns->bytes += bytes;
     return true;
 }
 
 bool nav_stack_pop(NavStack *ns, NavEntry *out) {
     if (!nav_stack_can_pop(ns) || !out) return false;
+    size_t bytes = 0;
+    nav_snapshot_bytes(&ns->entries[ns->count - 1], &bytes);
+    ns->bytes -= bytes;
     *out = ns->entries[--ns->count];
     memset(&ns->entries[ns->count], 0, sizeof(NavEntry));
     return true;

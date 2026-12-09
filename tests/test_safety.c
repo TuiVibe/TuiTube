@@ -197,6 +197,33 @@ static void test_jpeg_failures(void) {
     free(data);
 }
 
+static int result_frees;
+static void count_result_free(void *ptr) {
+    result_frees++;
+    free(ptr);
+}
+
+static void test_completed_payload_cleanup(void) {
+    HttpPool *pool = http_pool_create(1);
+    assert(pool);
+    pool_lock(pool);
+    for (int i = 0; i < 3; i++) {
+        HttpResult res = {.kind = RES_JOB_DONE,
+            .job_type = i == 1 ? JOB_SEARCH : JOB_THUMBNAIL,
+            .data = malloc(1), .free_data = count_result_free};
+        assert(res.data);
+        push_result_locked(pool, res);
+    }
+    pool_unlock(pool);
+    http_pool_drop_thumbnails(pool);
+    assert(result_frees == 2);
+    HttpResult res;
+    assert(http_pool_pop_result(pool, &res) && res.job_type == JOB_SEARCH);
+    http_result_free(&res);
+    assert(result_frees == 3 && !http_pool_pop_result(pool, &res));
+    http_pool_destroy(pool);
+}
+
 int main(void) {
     test_jpeg_failures();
     alloc_calls = 0; fail_alloc = 1;
@@ -221,6 +248,7 @@ int main(void) {
         assert(pool_alloc_calls == i + 1);
     }
     fail_pool_alloc = -1;
+    test_completed_payload_cleanup();
     mutex_calls = cond_calls = mutex_destroys = cond_destroys = 0;
     create_calls = 0;
     fail_mutex = 1;
@@ -303,6 +331,25 @@ int main(void) {
     assert(!memcmp(&source, &original, sizeof(source)));
     assert(media_item_copy(&copy, &empty));
     assert(!memcmp(&copy, &empty, sizeof(copy)));
+    NavEntry snapshot = {.list = {.items = &source, .count = 1,
+        .heading = "list", .continuation_token = "token", .source_id = "source"},
+        .query = "query", .browse_id = "browse", .browse_params = "params",
+        .next_video_id = "next", .heading = "heading"};
+    NavStack stack;
+    nav_stack_init(&stack);
+    fail_dup = -1;
+    assert(nav_stack_push(&stack, &snapshot));
+    size_t retained = stack.bytes;
+    for (int i = 0; i < 18; i++) {
+        dup_calls = 0; fail_dup = i;
+        assert(!nav_stack_push(&stack, &snapshot));
+        assert(stack.count == 1 && stack.bytes == retained);
+        assert(!strcmp(stack.entries[0].query, "query"));
+        assert(!memcmp(&source, &original, sizeof(source)));
+    }
+    fail_dup = -1;
+    nav_stack_free(&stack);
+    assert(!stack.count && !stack.bytes);
     http_global_cleanup();
     return 0;
 }

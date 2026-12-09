@@ -13,7 +13,7 @@ TuiTube is organized as a small set of decoupled C17 modules:
 | `src/history_store.{h,c}` | Transactional watch history (`history.sqlite3`), per-video updates, and one-time `history.json` import. |
 | `src/http.{h,c}` | `libcurl` GET/POST wrappers and a 4-thread priority `HttpPool` (interactive API jobs take priority over `JOB_THUMBNAIL`) with generation-based cancellation and a non-blocking notification `pipe` (POSIX) or manual-reset `HANDLE` event (`_WIN32`). |
 | `src/innertube.{h,c}` | YouTube InnerTube v1 (`search`, `browse`, `next`, `navigation/resolve_url`), protobuf+Base64 search filter encoding, dual legacy/`lockupViewModel` JSON parsers, `yt-dlp --flat-playlist` fallback via `tt_spawn_capture_stdout`, URL/handle detection, and Atom RSS feed parsing. |
-| `src/image.{h,c}` | Safe `libjpeg` (`setjmp`) and `libpng` decoding to premultiplied `CAIRO_FORMAT_ARGB32`, disk thumbnail cache, and 256-entry LRU `cairo_surface_t` cache. |
+| `src/image.{h,c}` | Safe `libjpeg` (`setjmp`) and `libpng` decoding to premultiplied `CAIRO_FORMAT_ARGB32`, disk thumbnail cache, and 256-entry / 32 MiB LRU `cairo_surface_t` cache. |
 | `src/player.{h,c}` | `video_format` to `yt-dlp` selector mapping, non-blocking `mpv`/`vlc` launcher and `yt-dlp` downloader (`fork`+`execvp`+`SIGCHLD` on POSIX; `CreateProcessW`+`PeekNamedPipe`+`WaitForSingleObject` on `_WIN32`), default-on owned-mpv JSON IPC reuse with fresh-launch fallback, plus `wl-copy` / `CF_UNICODETEXT` clipboard fallback. |
 | `src/wayland.{h,c}` | Wayland backend (`src/wayland.c`): globals, grow/shrink single-idle `wl_shm` Cairo surfaces, `wp_fractional_scale_v1`/`wp_viewporter`, `wl_surface.frame` VSync throttling, `xdg_toplevel` + SSD/CSD negotiation, `wl_seat` + `xkbcommon`, `text-input-v3` IME, `wl_data_device` clipboard, and `poll()` loop. |
 | `src/win32.c` | Native Win32 `WaylandApp` backend: Per-Monitor-DPI-v2 `HWND`, dark titlebar, top-down BGRA `DIBSection` Cairo surface, `MsgWaitForMultipleObjects` loop, mouse/cursors/`WM_KEYDOWN`+`WM_CHAR` keyboard, IMM32 IME, and `CF_UNICODETEXT` clipboard. |
@@ -28,3 +28,24 @@ TuiTube is organized as a small set of decoupled C17 modules:
 - **Main Thread:** Owns UI/window state (`WaylandApp` / `mpv` host loop), `UiState`, `ThumbCache`, `FavoriteList`, and `HistoryList`. Never blocks on network I/O.
 - **Worker Threads (4):** Own thread-local `CURL *` handles, decode images into raw `ImageBuffer` structs (never touching Cairo surfaces off-thread), and push completed results to the mutex-guarded queue before signaling the event-loop `pipe` (POSIX) or `CreateEventW` handle (`_WIN32`).
 - **Generation Counter:** Rapid searches or clicks increment `list_gen` / `detail_gen`, allowing stale responses to be dropped cleanly.
+
+## Retained memory
+
+Navigation snapshots retain at most 16 entries and 16 MiB combined. Accounting
+includes the copied item-array capacity and all owned strings. Push validates
+sizes and completes the copy before evicting oldest entries; allocation failure
+or an oversized snapshot preserves the stack. Pop transfers ownership and removes
+its bytes from the stack total.
+
+The thumbnail RAM LRU counts Cairo image stride times height, with both a
+256-entry and 32 MiB limit. Invalid or oversized replacements preserve existing
+entries. Disk caching keeps its independent 64 MiB limit. Non-interlaced PNGs
+use one transformed row plus final premultiplied pixels; Adam7 inputs retain a
+full-frame fallback. Dropping thumbnails frees both queued arguments and completed
+payloads under the pool lock; executing work remains worker-owned.
+
+Other bounded stores include 256 fixed original-title cache entries (ring eviction
+and explicit reset), 500 history entries, eight download slots, fixed observer IPC
+buffers, and the existing autoplay visited-ID/reuse-load limits. Download completion
+consumption clears the slot and closes its pipe/process handles. SponsorBlock HTTP
+responses remain capped at 1 MiB, with existing segment and chapter validation.

@@ -8,6 +8,7 @@
 
 #define HISTORY_MAX_ENTRIES 500
 #define NAV_STACK_MAX 16
+#define NAV_STACK_MAX_BYTES (16u * 1024u * 1024u)
 
 typedef enum {
     ITEM_VIDEO = 0,
@@ -93,6 +94,7 @@ typedef struct {
 typedef struct {
     NavEntry entries[NAV_STACK_MAX];
     size_t count;
+    size_t bytes;
 } NavStack;
 
 void media_item_free_fields(MediaItem *it);

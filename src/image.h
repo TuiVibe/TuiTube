@@ -30,6 +30,8 @@ void image_resolve_thumb_url(ItemKind kind, const char *id, const char *raw_url,
 ThumbCache *thumb_cache_create(const char *cache_dir);
 void thumb_cache_destroy(ThumbCache *tc);
 cairo_surface_t *thumb_cache_get(ThumbCache *tc, const char *key);
+/* Retains a reference; RAM LRU is bounded by 256 entries and 32 MiB of pixels.
+ * Invalid/oversized surfaces leave any existing entry intact. */
 void thumb_cache_put(ThumbCache *tc, const char *key, cairo_surface_t *surf);
 void thumb_cache_flush_ram(ThumbCache *tc);
 void thumb_cache_clear(ThumbCache *tc);

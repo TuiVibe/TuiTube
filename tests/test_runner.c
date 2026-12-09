@@ -816,39 +816,44 @@ static void test_image_decoding(void) {
     test_unlink_file(png_path);
 
     /* Palette transparency must survive transformation and Cairo ownership. */
-    FILE *fp = fopen(png_path, "wb");
-    assert(fp);
-    png_structp writer = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    png_infop info = png_create_info_struct(writer);
-    assert(writer && info);
-    if (setjmp(png_jmpbuf(writer))) {
-        assert(!"Unexpected libpng writer failure");
-        abort();
+    for (int interlace = 0; interlace < 2; interlace++) {
+        FILE *fp = fopen(png_path, "wb");
+        assert(fp);
+        png_structp writer = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+        png_infop info = png_create_info_struct(writer);
+        assert(writer && info);
+        if (setjmp(png_jmpbuf(writer))) {
+            assert(!"Unexpected libpng writer failure");
+            abort();
+        }
+        png_init_io(writer, fp);
+        png_set_IHDR(writer, info, 2, 1, 8, PNG_COLOR_TYPE_PALETTE,
+                     interlace ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+        png_color palette[] = {{255, 0, 0}, {0, 255, 0}};
+        png_byte alpha[] = {128, 0}, indices[] = {0, 1};
+        png_set_PLTE(writer, info, palette, 2);
+        png_set_tRNS(writer, info, alpha, 2, NULL);
+        png_write_info(writer, info);
+        png_bytep rows[] = {indices};
+        png_write_image(writer, rows);
+        png_write_end(writer, info);
+        png_destroy_write_struct(&writer, &info);
+        fclose(fp);
+        png = tt_read_file(png_path, &png_len);
+        assert(png && image_decode_bytes((const uint8_t *)png, png_len, &buf));
+        assert(buf.width == 2 && buf.height == 1);
+        uint32_t pixel;
+        memcpy(&pixel, buf.pixels, sizeof(pixel));
+        assert(pixel == 0x80800000u);
+        memcpy(&pixel, buf.pixels + 4, sizeof(pixel));
+        assert(pixel == 0);
+        surf = image_buffer_to_cairo(&buf);
+        assert(surf && !buf.pixels);
+        cairo_surface_destroy(surf);
+        assert(!image_decode_bytes((const uint8_t *)png, png_len / 2, &buf));
+        free(png);
+        test_unlink_file(png_path);
     }
-    png_init_io(writer, fp);
-    png_set_IHDR(writer, info, 2, 1, 8, PNG_COLOR_TYPE_PALETTE,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_color palette[] = {{255, 0, 0}, {0, 255, 0}};
-    png_byte alpha[] = {128, 0}, indices[] = {0, 1};
-    png_set_PLTE(writer, info, palette, 2);
-    png_set_tRNS(writer, info, alpha, 2, NULL);
-    png_write_info(writer, info);
-    png_write_row(writer, indices);
-    png_write_end(writer, info);
-    png_destroy_write_struct(&writer, &info);
-    fclose(fp);
-    png = tt_read_file(png_path, &png_len);
-    assert(png && image_decode_bytes((const uint8_t *)png, png_len, &buf));
-    uint32_t pixel;
-    memcpy(&pixel, buf.pixels, sizeof(pixel));
-    assert(pixel == 0x80800000u);
-    memcpy(&pixel, buf.pixels + 4, sizeof(pixel));
-    assert(pixel == 0);
-    surf = image_buffer_to_cairo(&buf);
-    assert(surf && !buf.pixels);
-    cairo_surface_destroy(surf);
-    free(png);
-    test_unlink_file(png_path);
 
     struct jpeg_compress_struct jpeg;
     struct jpeg_error_mgr errors;
@@ -1002,8 +1007,75 @@ static void test_nav_stack_push_pop_and_eviction(void) {
     }
 
     assert(!nav_stack_can_pop(&ns));
-    assert(ns.count == 0);
+    assert(ns.count == 0 && ns.bytes == 0);
     nav_stack_free(&ns);
+}
+
+static void test_memory_budgets(void) {
+    NavStack ns;
+    nav_stack_init(&ns);
+    char *text = malloc(NAV_STACK_MAX_BYTES + 1);
+    assert(text);
+    memset(text, 120, NAV_STACK_MAX_BYTES);
+    text[NAV_STACK_MAX_BYTES] = 0;
+    NavEntry snapshot = {.query = text};
+    assert(!nav_stack_push(&ns, &snapshot) && !ns.count && !ns.bytes);
+    text[NAV_STACK_MAX_BYTES / 2] = 0;
+    assert(nav_stack_push(&ns, &snapshot));
+    size_t bytes = ns.bytes;
+    snapshot.selected_idx = 2;
+    assert(nav_stack_push(&ns, &snapshot));
+    assert(ns.count == 1 && ns.bytes == bytes && ns.entries[0].selected_idx == 2);
+    text[NAV_STACK_MAX_BYTES / 2] = 120;
+    assert(!nav_stack_push(&ns, &snapshot));
+    assert(ns.count == 1 && ns.bytes == bytes && ns.entries[0].selected_idx == 2);
+    NavEntry popped = {0};
+    assert(nav_stack_pop(&ns, &popped) && !ns.bytes);
+    nav_entry_free_fields(&popped);
+    text[NAV_STACK_MAX_BYTES - 1] = 0;
+    assert(nav_stack_push(&ns, &snapshot) && ns.bytes == NAV_STACK_MAX_BYTES);
+    nav_stack_clear(&ns);
+    assert(!ns.count && !ns.bytes);
+    free(text);
+
+    ThumbCache *cache = thumb_cache_create(NULL);
+    assert(cache);
+    cairo_surface_t *half = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 2048, 2048);
+    cairo_surface_t *full = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4096, 2048);
+    cairo_surface_t *huge = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4096, 2049);
+    thumb_cache_put(cache, "a", half);
+    thumb_cache_put(cache, "b", half);
+    assert(thumb_cache_get(cache, "a"));
+    thumb_cache_put(cache, "c", half);
+    assert(!thumb_cache_get(cache, "b") && thumb_cache_get(cache, "a"));
+    thumb_cache_put(cache, "a", huge);
+    assert(thumb_cache_get(cache, "a") == half);
+    thumb_cache_put(cache, "a", full);
+    assert(thumb_cache_get(cache, "a") == full && !thumb_cache_get(cache, "c"));
+    thumb_cache_put(cache, "oversize", huge);
+    assert(!thumb_cache_get(cache, "oversize"));
+    thumb_cache_flush_ram(cache);
+    assert(!thumb_cache_get(cache, "a"));
+    thumb_cache_put(cache, "new", full);
+    assert(thumb_cache_get(cache, "new") == full);
+    thumb_cache_clear(cache);
+    assert(!thumb_cache_get(cache, "new"));
+    cairo_surface_t *invalid = cairo_recording_surface_create(CAIRO_CONTENT_COLOR_ALPHA, NULL);
+    thumb_cache_put(cache, "invalid", invalid);
+    assert(!thumb_cache_get(cache, "invalid"));
+    cairo_surface_destroy(invalid);
+    cairo_surface_t *tiny = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    for (int i = 0; i <= 256; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "key%d", i);
+        thumb_cache_put(cache, key, tiny);
+    }
+    assert(!thumb_cache_get(cache, "key0") && thumb_cache_get(cache, "key1"));
+    cairo_surface_destroy(tiny);
+    thumb_cache_destroy(cache);
+    cairo_surface_destroy(half);
+    cairo_surface_destroy(full);
+    cairo_surface_destroy(huge);
 }
 
 typedef struct {
@@ -1226,6 +1298,25 @@ static void test_lockup_relative_publish_classification(void) {
            strcmp(ml.items[2].published_text, "3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c") == 0);
     assert(ml.items[2].view_count_text == NULL);
     media_list_free(&ml);
+}
+
+static void test_drop_completed_thumbnails(void) {
+    HttpPool *pool = http_pool_create(1);
+    assert(pool);
+    http_pool_post_progress(pool, JOB_THUMBNAIL, 1, "obsolete");
+    http_pool_post_progress(pool, JOB_SEARCH, 2, "keep");
+    http_pool_post_progress(pool, JOB_THUMBNAIL, 3, "obsolete tail");
+    http_pool_drop_thumbnails(pool);
+    HttpResult result;
+    assert(http_pool_pop_result(pool, &result));
+    assert(result.job_type == JOB_SEARCH && result.request_gen == 2);
+    assert(strcmp(result.progress_text, "keep") == 0);
+    http_result_free(&result);
+    assert(!http_pool_pop_result(pool, &result));
+    http_pool_post_progress(pool, JOB_SEARCH, 4, "new tail");
+    assert(http_pool_pop_result(pool, &result) && result.request_gen == 4);
+    http_result_free(&result);
+    http_pool_destroy(pool);
 }
 
 static void test_http_pool_detail_gen_independence(void) {
@@ -4466,9 +4557,11 @@ int main(void) {
     RUN_TEST(test_wcag_themes_and_default_dark);
     RUN_TEST(test_new_keybindings_and_formatting);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);
+    RUN_TEST(test_memory_budgets);
     RUN_TEST(test_live_shelf_lockup_engagement_and_members_only);
     RUN_TEST(test_lockup_relative_publish_classification);
     RUN_TEST(test_http_pool_detail_gen_independence);
+    RUN_TEST(test_drop_completed_thumbnails);
     RUN_TEST(test_config_members_only_and_download);
     RUN_TEST(test_wayland_shm_sizing_and_scaling);
     RUN_TEST(test_mpv_osd_dims_and_script_opts);

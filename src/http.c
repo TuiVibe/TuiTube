@@ -632,6 +632,19 @@ void http_pool_drop_thumbnails(HttpPool *pool) {
         }
     }
     pool->job_count = w;
+    ResultNode **link = &pool->res_head;
+    pool->res_tail = NULL;
+    while (*link) {
+        ResultNode *node = *link;
+        if (node->res.job_type == JOB_THUMBNAIL) {
+            *link = node->next;
+            http_result_free(&node->res);
+            free(node);
+        } else {
+            pool->res_tail = node;
+            link = &node->next;
+        }
+    }
     pool_unlock(pool);
 }
 

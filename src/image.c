@@ -205,6 +205,8 @@ static bool decode_png(const uint8_t *data, size_t len, ImageBuffer *out) {
         png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
     }
 
+    bool interlaced = png_get_interlace_type(png_ptr, info_ptr) != PNG_INTERLACE_NONE;
+    if (interlaced) png_set_interlace_handling(png_ptr);
     png_read_update_info(png_ptr, info_ptr);
 
     int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, (int)w);
@@ -215,9 +217,9 @@ static bool decode_png(const uint8_t *data, size_t len, ImageBuffer *out) {
         return false;
     }
     pixels = malloc((size_t)stride * (size_t)h);
-    rgba = malloc((size_t)w * 4u * (size_t)h);
-    row_ptrs = malloc(sizeof(png_bytep) * (size_t)h);
-    if (!pixels || !rgba || !row_ptrs) {
+    rgba = malloc((size_t)w * 4u * (interlaced ? (size_t)h : 1u));
+    if (interlaced) row_ptrs = malloc(sizeof(png_bytep) * (size_t)h);
+    if (!pixels || !rgba || (interlaced && !row_ptrs)) {
         free(row_ptrs);
         free(rgba);
         free(pixels);
@@ -225,14 +227,14 @@ static bool decode_png(const uint8_t *data, size_t len, ImageBuffer *out) {
         return false;
     }
 
-    for (png_uint_32 y = 0; y < h; y++) {
-        row_ptrs[y] = rgba + (size_t)y * (size_t)w * 4u;
+    if (interlaced) {
+        for (png_uint_32 y = 0; y < h; y++)
+            row_ptrs[y] = rgba + (size_t)y * (size_t)w * 4u;
+        png_read_image(png_ptr, row_ptrs);
     }
-    png_read_image(png_ptr, row_ptrs);
-    png_read_end(png_ptr, NULL);
-
     for (png_uint_32 y = 0; y < h; y++) {
-        const uint8_t *src = row_ptrs[y];
+        if (!interlaced) png_read_row(png_ptr, rgba, NULL);
+        const uint8_t *src = interlaced ? row_ptrs[y] : rgba;
         uint8_t *dst = pixels + (size_t)y * (size_t)stride;
         for (png_uint_32 x = 0; x < w; x++) {
             write_argb32_pixel(dst + (size_t)x * 4u,
@@ -240,6 +242,7 @@ static bool decode_png(const uint8_t *data, size_t len, ImageBuffer *out) {
         }
     }
 
+    png_read_end(png_ptr, NULL);
     free(row_ptrs);
     free(rgba);
     png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
@@ -316,6 +319,7 @@ void image_resolve_thumb_url(ItemKind kind, const char *id, const char *raw_url,
 typedef struct ThumbNode {
     char *key;
     cairo_surface_t *surf;
+    size_t bytes;
     struct ThumbNode *prev;
     struct ThumbNode *next;
 } ThumbNode;
@@ -325,6 +329,7 @@ struct ThumbCache {
     ThumbNode *head;
     ThumbNode *tail;
     size_t count;
+    size_t bytes;
     atomic_uint disk_writes;
     atomic_bool pruning;
 };
@@ -351,6 +356,7 @@ static void thumb_cache_flush_mem(ThumbCache *tc) {
     tc->head = NULL;
     tc->tail = NULL;
     tc->count = 0;
+    tc->bytes = 0;
 }
 
 void thumb_cache_destroy(ThumbCache *tc) {
@@ -384,39 +390,49 @@ cairo_surface_t *thumb_cache_get(ThumbCache *tc, const char *key) {
     return NULL;
 }
 
-void thumb_cache_put(ThumbCache *tc, const char *key, cairo_surface_t *surf) {
-    if (!tc || !key || !key[0] || !surf) return;
-    for (ThumbNode *n = tc->head; n; n = n->next) {
-        if (strcmp(n->key, key) == 0) {
-            if (n->surf != surf) {
-                cairo_surface_destroy(n->surf);
-                n->surf = cairo_surface_reference(surf);
-            }
-            move_to_head(tc, n);
-            return;
-        }
-    }
+#define THUMB_CACHE_MAX_BYTES (32u * 1024u * 1024u)
 
-    if (tc->count >= THUMB_CACHE_MAX_MEM && tc->tail) {
+void thumb_cache_put(ThumbCache *tc, const char *key, cairo_surface_t *surf) {
+    if (!tc || !key || !key[0] || !surf ||
+        cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS ||
+        cairo_surface_get_type(surf) != CAIRO_SURFACE_TYPE_IMAGE) return;
+    int stride = cairo_image_surface_get_stride(surf);
+    int height = cairo_image_surface_get_height(surf);
+    if (stride <= 0 || height <= 0 || (size_t)height > SIZE_MAX / (size_t)stride) return;
+    size_t bytes = (size_t)stride * (size_t)height;
+    if (bytes > THUMB_CACHE_MAX_BYTES) return;
+    ThumbNode *n = tc->head;
+    while (n && strcmp(n->key, key) != 0) n = n->next;
+    if (!n) {
+        n = calloc(1, sizeof(*n));
+        if (!n) return;
+        n->key = tt_strdup(key);
+        if (!n->key) { free(n); return; }
+        n->next = tc->head;
+        if (tc->head) tc->head->prev = n;
+        tc->head = n;
+        if (!tc->tail) tc->tail = n;
+        tc->count++;
+    } else {
+        tc->bytes -= n->bytes;
+        move_to_head(tc, n);
+    }
+    cairo_surface_t *retained = cairo_surface_reference(surf);
+    if (n->surf) cairo_surface_destroy(n->surf);
+    n->surf = retained;
+    n->bytes = bytes;
+    tc->bytes += bytes;
+    while (tc->count > THUMB_CACHE_MAX_MEM || tc->bytes > THUMB_CACHE_MAX_BYTES) {
         ThumbNode *victim = tc->tail;
-        if (victim->prev) victim->prev->next = NULL;
         tc->tail = victim->prev;
-        if (tc->head == victim) tc->head = NULL;
+        if (tc->tail) tc->tail->next = NULL;
+        else tc->head = NULL;
         tc->count--;
+        tc->bytes -= victim->bytes;
         free(victim->key);
-        if (victim->surf) cairo_surface_destroy(victim->surf);
+        cairo_surface_destroy(victim->surf);
         free(victim);
     }
-
-    ThumbNode *n = calloc(1, sizeof(ThumbNode));
-    if (!n) return;
-    n->key = tt_strdup(key);
-    n->surf = cairo_surface_reference(surf);
-    n->next = tc->head;
-    if (tc->head) tc->head->prev = n;
-    tc->head = n;
-    if (!tc->tail) tc->tail = n;
-    tc->count++;
 }
 
 void thumb_cache_flush_ram(ThumbCache *tc) {
