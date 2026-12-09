@@ -62,6 +62,15 @@ typedef struct {
     AppChild *children;
     uint64_t play_gen;
 
+    /* Host-thread-only identities, independent of browsing generations. */
+    uint64_t import_gen, import_list_gen, import_detail_gen;
+    long long import_entry, import_seen_entry;
+    char import_video_id[sizeof(((MediaItem *)0)->id)];
+    bool import_recorded;
+    bool import_finished;
+    long long owned_previous_entry, owned_entry;
+    char owned_video_id[sizeof(((MediaItem *)0)->id)];
+
     uint64_t list_gen;
     uint64_t detail_gen;
 
@@ -87,6 +96,9 @@ void *app_notify_handle(const AppState *app);
 void app_process_async_results(AppState *app);
 enum { TT_PLAYBACK_POLL_MS = 250 };
 bool app_poll_playback(AppState *app);
+/* The full original path is borrowed and consumed before returning. */
+void app_host_file_loaded(AppState *app, long long entry, const char *original_path);
+void app_host_file_invalidated(AppState *app);
 void app_skip_sponsor(AppState *app);
 void app_poll_downloads(AppState *app);
 void app_release_hidden_resources(AppState *app);

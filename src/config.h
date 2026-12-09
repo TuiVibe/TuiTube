@@ -140,6 +140,7 @@ typedef struct {
     char *player_path;
     bool reuse_player;
     bool autoplay;
+    bool mpv_auto_import;
     SponsorBlockMode sponsorblock;
     char sponsorblock_key[48];
     char *ytdlp_path;

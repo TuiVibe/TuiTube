@@ -2691,7 +2691,7 @@ bool tt_open_url(const char *url, char *err_buf, size_t err_cap) {
         pid_t grandchild = fork();
         if (grandchild < 0) {
             int err = errno;
-            (void)write(err_fd, &err, sizeof(err));
+            if (write(err_fd, &err, sizeof(err)) != (ssize_t)sizeof(err)) _exit(127);
             _exit(127);
         }
         if (grandchild > 0) _exit(0);
@@ -2709,7 +2709,7 @@ bool tt_open_url(const char *url, char *err_buf, size_t err_cap) {
         char *const argv_gio[] = {"gio", "open", url_arg, NULL};
         execvp(argv_gio[0], argv_gio);
         int err = errno;
-        (void)write(err_fd, &err, sizeof(err));
+        if (write(err_fd, &err, sizeof(err)) != (ssize_t)sizeof(err)) _exit(127);
         _exit(127);
     }
 

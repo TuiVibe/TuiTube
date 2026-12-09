@@ -232,10 +232,29 @@ plugin is running.
 
 ### Edit tuitube.json directly
 
+`mpv_auto_import` is a plugin-only boolean, default `false`. Set it to JSON `true`
+in the resolved plugin configuration and restart mpv to import YouTube videos
+opened directly in that mpv instance. Standalone applications parse this setting
+but never attach to other players. Absent or non-boolean values leave it disabled.
+
+An imported video appears first and selected in **Video and recommendations**,
+with existing download, favorite, channel and recommendation actions. Back returns
+to the previous populated view. The overlay stays closed if it was closed.
+Successful metadata lookup records local watch history only with `save_history`
+enabled, even if you browse elsewhere before it finishes. Metadata failures leave
+playback running and show the existing retry action in the import view.
+
+Watch links containing a playlist import the current video; mpv's queue is
+preserved. Import does not reload, seek or advance playback, change player
+options, or enable autoplay or SponsorBlock for external videos. Playing through
+TuiTube later uses the usual playback controls. Disabling the setting and
+restarting restores the default behavior.
+
 TuiTube reads hand-edited settings at startup.
 
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `mpv_auto_import` | `boolean` | `false` | JSON `true` / `false` | Plugin only; import external YouTube playback as Video and recommendations. Restart mpv after changing. History follows `save_history`; playback controls and queue are preserved. |
 | `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |

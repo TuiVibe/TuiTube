@@ -29,6 +29,23 @@ TuiTube is organized as a small set of decoupled C17 modules:
 - **Worker Threads (4):** Own thread-local `CURL *` handles, decode images into raw `ImageBuffer` structs (never touching Cairo surfaces off-thread), and push completed results to the mutex-guarded queue before signaling the event-loop `pipe` (POSIX) or `CreateEventW` handle (`_WIN32`).
 - **Generation Counter:** Rapid searches or clicks increment `list_gen` / `detail_gen`, allowing stale responses to be dropped cleanly.
 
+With the default-off `mpv_auto_import` setting, the plugin host thread samples a
+stable playlist entry and allocated, full original `path` on `FILE_LOADED` and at
+startup. It calls `app_host_file_loaded` synchronously; the controller copies the
+video ID before returning and the plugin frees the mpv path. `START_FILE`,
+`END_FILE` and queue overflow retire pending imports. Overflow also reconciles
+the current loaded snapshot. No new polling timer is needed.
+
+`JOB_HOST_VIDEO` reuses the direct-video `next` fetch and free callbacks but has an
+independent import generation, alongside independent autoplay and SponsorBlock
+jobs. Workers receive owned request data and never access the host or AppState.
+The host thread checks the token and freshly sampled loaded entry before any
+result side effects. History acceptance is independent of browsing; list and
+detail generations protect newer navigation and selections. Bounded current and
+last-seen entry identities deduplicate events, while playback records and a fixed
+pending provenance slot suppress TuiTube-owned loads even if tracking allocation
+fails. External imports do not create playback tracking or issue player commands.
+
 ## Retained memory and idle waits
 
 Navigation snapshots retain at most 16 entries and 16 MiB combined. Accounting

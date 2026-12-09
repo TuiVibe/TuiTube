@@ -12,6 +12,8 @@
   "player_path": "mpv",
   // Reuse the TuiTube-owned standalone mpv window for the next video (false = one process per play)
   "reuse_player": true,
+  // mpv plugin only: import external YouTube playback into the overlay; restart mpv after changing
+  "mpv_auto_import": false,
   // manual prompts before skipping, auto skips on encounter, off disables SponsorBlock lookups
   "sponsorblock": "auto",
   // Optional custom yt-dlp path or directory ("" auto-detects config dir, app dir, and PATH)

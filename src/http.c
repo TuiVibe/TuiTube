@@ -357,7 +357,8 @@ static void worker_main_impl(HttpPool *pool) {
         bool stale = false;
         if (job.type == JOB_DETAIL) {
             stale = (job.request_gen < active_detail_gen);
-        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY && job.type != JOB_SPONSORBLOCK) {
+        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY && job.type != JOB_SPONSORBLOCK &&
+                   job.type != JOB_HOST_VIDEO) {
             stale = (job.request_gen < active_gen);
         }
         if (stale) {

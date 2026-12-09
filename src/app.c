@@ -168,6 +168,8 @@ typedef struct {
     bool hide_members_only;
     bool original_titles;
     bool direct_video;
+    bool host_import;
+    long long host_entry;
 } NextJobReq;
 
 typedef struct {
@@ -176,6 +178,8 @@ typedef struct {
     bool append;
     MediaItem details;
     MediaList recommended;
+    long long host_entry;
+    char host_video_id[sizeof(((MediaItem *)0)->id)];
     char error[256];
 } NextJobRes;
 
@@ -202,6 +206,9 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     res->load_list = req->load_list;
     res->append = req->append;
     media_list_init(&res->recommended);
+    res->host_entry = req->host_entry;
+    if (req->host_import)
+        snprintf(res->host_video_id, sizeof(res->host_video_id), "%s", req->video_id);
     res->recommended.heading = tt_strdup(req->direct_video ? "Video and recommendations"
                                                            : "Recommended");
     res->ok = innertube_next(curl, req->video_id, req->continuation,
@@ -209,8 +216,8 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
                              req->load_list ? &res->recommended : NULL,
                              res->error, sizeof(res->error));
     if (res->ok && req->original_titles && res->details.id[0] &&
-        !(req->load_list ? http_pool_should_cancel(pool, gen)
-                         : http_pool_should_cancel_detail(pool, gen))) {
+        (req->host_import || !(req->load_list ? http_pool_should_cancel(pool, gen)
+                                             : http_pool_should_cancel_detail(pool, gen)))) {
         char orig[512];
         char *orig_desc = NULL;
         if (innertube_resolve_original_metadata(curl, res->details.id, orig, sizeof(orig),
@@ -793,6 +800,7 @@ struct AppPlayback {
     size_t visited_count;
     long long entry;
     long long previous_entry;
+    long long host_load_entry;
     char keep_open[8];
     uint64_t generation;
     uint64_t deadline;
@@ -818,15 +826,111 @@ struct AppChild {
     long long pid;
 };
 
-static void record_play(AppState *app, const MediaItem *item) {
+static void record_play_reporting(AppState *app, const MediaItem *item, bool report) {
     if (!app->cfg.save_history) return;
     if (!open_history(app) ||
         !history_store_record(app->history_store, item, (int64_t)time(NULL))) {
-        ui_set_status(app->ui, "Could not save watch history");
+        if (report) ui_set_status(app->ui, "Could not save watch history");
         return;
     }
-    if (!refresh_history(app)) ui_set_status(app->ui, "Could not refresh watch history");
+    if (!refresh_history(app) && report) ui_set_status(app->ui, "Could not refresh watch history");
     ui_mark_video_watched(app->ui, item->id);
+}
+
+static void record_play(AppState *app, const MediaItem *item) {
+    record_play_reporting(app, item, true);
+}
+
+void app_host_file_invalidated(AppState *app) {
+    if (!app || !app->cfg.mpv_auto_import) return;
+    if (app->import_entry && app->list_gen == app->import_list_gen)
+        ui_set_busy(app->ui, false);
+    if (app->import_entry && !app->import_finished)
+        app->import_seen_entry = 0;
+    ++app->import_gen;
+    app->import_entry = 0;
+}
+
+static void remember_owned_host(AppState *app, const MediaItem *item, long long previous) {
+    app->owned_previous_entry = previous;
+    app->owned_entry = 0;
+    snprintf(app->owned_video_id, sizeof(app->owned_video_id), "%s", item->id);
+}
+
+void app_host_file_loaded(AppState *app, long long entry, const char *original_path) {
+    if (!app || !app->cfg.mpv_auto_import || !app->player_label[0] ||
+        !app->host.sample || entry <= 0 || !original_path || entry == app->import_seen_entry)
+        return;
+    app_host_file_invalidated(app);
+    app->import_seen_entry = entry;
+    ParsedUrl parsed;
+    bool valid = innertube_parse_input_url(original_path, &parsed) && parsed.kind == URL_VIDEO &&
+        parsed.id[0] && strlen(parsed.id) < sizeof(app->import_video_id);
+    for (const char *p = parsed.id; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) valid = false;
+
+    bool owned = valid && (app->owned_entry == entry ||
+        (app->owned_video_id[0] && !app->owned_entry && entry != app->owned_previous_entry &&
+         strcmp(parsed.id, app->owned_video_id) == 0));
+    for (AppPlayback *play = app->playback; play; play = play->next) {
+        if (play->target.endpoint[0] || play->observer) continue;
+        bool pending = valid && !play->entry && !play->host_load_entry &&
+            player_clock_ms() < play->deadline && entry != play->previous_entry &&
+            strcmp(parsed.id, play->current.id) == 0;
+        owned |= play->entry == entry || play->host_load_entry == entry || pending;
+        if (!play->entry && !play->host_load_entry && entry != play->previous_entry)
+            play->host_load_entry = pending ? entry : -1;
+    }
+    if (owned) {
+        app->owned_entry = entry;
+        return;
+    }
+    app->owned_entry = 0;
+    app->owned_video_id[0] = 0;
+    if (!valid) return;
+    NextJobReq *req = calloc(1, sizeof(*req));
+    char *video_id = tt_strdup(parsed.id);
+    char *heading = tt_strdup("Video and recommendations");
+    char *pending_heading = tt_strdup("Video and recommendations");
+    if (!req || !video_id || !heading || !pending_heading) {
+        free(req); free(video_id); free(heading); free(pending_heading);
+        return;
+    }
+    req->video_id = tt_strdup(parsed.id);
+    if (!req->video_id) {
+        free_next_req(req); free(video_id); free(heading); free(pending_heading);
+        return;
+    }
+    req->load_list = req->direct_video = req->host_import = true;
+    req->host_entry = entry;
+    req->hide_members_only = app->cfg.hide_members_only;
+    req->original_titles = app->cfg.original_titles;
+    if (!http_pool_submit(app->pool, JOB_HOST_VIDEO, app->import_gen, req,
+                          run_next_job, free_next_req, free_next_res)) {
+        free(video_id); free(heading); free(pending_heading);
+        return;
+    }
+    push_current_nav(app);
+    app->import_list_gen = bump_list_gen(app);
+    app->import_detail_gen = ++app->detail_gen;
+    http_pool_set_active_detail_gen(app->pool, app->detail_gen);
+    app->import_entry = entry;
+    app->import_recorded = false;
+    app->import_finished = false;
+    memcpy(app->import_video_id, parsed.id, strlen(parsed.id) + 1);
+    app->view_mode = MODE_VIDEO;
+    app->has_view = true;
+    free(app->last_next_video_id); app->last_next_video_id = video_id;
+    free(app->last_heading); app->last_heading = heading;
+    MediaList pending;
+    media_list_init(&pending);
+    pending.heading = pending_heading;
+    ui_set_list(app->ui, &pending, false);
+    ui_set_error(app->ui, NULL);
+    ui_set_busy(app->ui, true);
+    sync_ui_nav(app);
+    ui_set_status(app->ui, "Opening linked video...");
 }
 
 static bool playback_keep_open(AppState *app, AppPlayback *play, const char *value, bool resume) {
@@ -1089,7 +1193,11 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     if (play->target.reusable && !player_target_count_load(&play->target, &app->cfg)) return false;
     bool loaded = play->observer ? player_observer_load(play->observer, &app->cfg, &play->successor) :
                   app->host.advance(app->play_ctx, &app->cfg, &play->successor, NULL, 0);
-    if (!loaded) return false;
+    if (!loaded) {
+        if (!play->observer) app->owned_video_id[0] = 0;
+        return false;
+    }
+    if (!play->observer) remember_owned_host(app, &play->successor, play->entry);
     sponsor_reset(app, play);
     play->sponsor_mode = app->cfg.sponsorblock;
     if (sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
@@ -1097,6 +1205,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     play->current = play->successor;
     memset(&play->successor, 0, sizeof(play->successor));
     play->previous_entry = play->entry;
+    play->host_load_entry = 0;
     play->target.entry_id = 0;
     play->generation = 0;
     play->entry = 0;
@@ -1219,8 +1328,10 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
     }
 
     if (played) {
-        if (host) cancel_target(app, NULL);
-        else if (target.reusable) cancel_target(app, target.endpoint);
+        if (host) {
+            remember_owned_host(app, it, previous.entry);
+            cancel_target(app, NULL);
+        } else if (target.reusable) cancel_target(app, target.endpoint);
         const char *pname = app->player_label[0]
                                 ? app->player_label
                                 : (app->cfg.player_path ? app->cfg.player_path : "mpv");
@@ -1247,6 +1358,7 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
         if ((host && app->host.sample) || (!host && !player_is_vlc(app->cfg.player_path)) || separate)
             track_playback(app, it, host ? NULL : &target, host, previous.entry);
     } else {
+        if (host) app->owned_video_id[0] = 0;
         ui_set_status(app->ui, "%s", err[0] ? err : "Playback unavailable");
     }
 }
@@ -1717,6 +1829,29 @@ static void handle_original_title_result(AppState *app, const HttpResult *res) {
 
 static void handle_next_job_result(AppState *app, const HttpResult *res) {
     NextJobRes *nr = res->data;
+    bool imported = res->job_type == JOB_HOST_VIDEO;
+    HttpResult presentation = *res;
+    NextJobRes failed = {.load_list = true};
+    if (imported) {
+        PlayerPlayback current = {0};
+        if (!app->import_entry || res->request_gen != app->import_gen ||
+            !app->host.sample(app->play_ctx, &current, false) || !current.loaded ||
+            current.entry != app->import_entry) return;
+        if (!nr) nr = &failed;
+        if (nr != &failed && (nr->host_entry != app->import_entry ||
+            strcmp(nr->host_video_id, app->import_video_id) != 0)) return;
+        app->import_finished = true;
+        if (nr->ok && strcmp(nr->details.id, app->import_video_id) != 0) {
+            nr->ok = false;
+            snprintf(nr->error, sizeof(nr->error), "Could not load the linked video");
+        }
+        if (nr->ok && !app->import_recorded) {
+            app->import_recorded = true;
+            record_play_reporting(app, &nr->details, app->list_gen == app->import_list_gen);
+        }
+        presentation.request_gen = app->import_list_gen;
+        res = &presentation;
+    }
     if (!nr) return;
     if (nr->load_list && res->request_gen == app->list_gen) {
         ui_set_busy(app->ui, false);
@@ -1729,8 +1864,13 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
             }
             ui_set_list(app->ui, &nr->recommended, nr->append);
             if (!nr->append && nr->details.id[0]) {
-                ui_set_detail_item(app->ui, &nr->details);
+                if (!imported || app->detail_gen == app->import_detail_gen)
+                    ui_set_detail_item(app->ui, &nr->details);
+                else
+                    sync_selected_item_details(app);
             }
+            if (imported && app->cfg.save_history)
+                ui_mark_video_watched(app->ui, nr->details.id);
             enqueue_original_title_jobs_from(app, title_start);
             if (app->view_mode == MODE_VIDEO && !nr->append) {
                 ui_set_status(app->ui, "Linked video selected");
@@ -1827,6 +1967,7 @@ void app_process_async_results(AppState *app) {
                 break;
             case JOB_DETAIL:
             case JOB_NEXT:
+            case JOB_HOST_VIDEO:
                 handle_next_job_result(app, &res);
                 break;
             case JOB_SPONSORBLOCK:

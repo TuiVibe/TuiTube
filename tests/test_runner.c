@@ -2221,6 +2221,35 @@ static void test_sponsorblock_bindings(void) {
     assert(strcmp(player_sponsor_binding(bindings, 6, "ipc_0", "F9"), "F3") == 0);
 }
 
+static void test_mpv_auto_import_config(void) {
+    char dir[PATH_MAX], path[PATH_MAX + 32], override[PATH_MAX + 32];
+    test_make_temp_dir("tuitube_test_import", dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/tuitube.json", dir);
+    snprintf(override, sizeof(override), "%s/plugin.json", dir);
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir) && !cfg.mpv_auto_import);
+    config_free(&cfg);
+    const char *values[] = {"false", "true", "null", "1", "\"true\"", "{}"};
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+        char json[128];
+        snprintf(json, sizeof(json), "{\"mpv_auto_import\":%s}", values[i]);
+        assert(tt_write_file_atomic(path, json, strlen(json)));
+        assert(config_load(&cfg, dir) && cfg.mpv_auto_import == (i == 1));
+        config_free(&cfg);
+    }
+    const char *enabled = "{\"mpv_auto_import\":true}";
+    assert(tt_write_file_atomic(override, enabled, strlen(enabled)));
+    assert(config_load_from(&cfg, dir, override) && cfg.mpv_auto_import);
+    config_free(&cfg);
+    assert(tt_write_file_atomic(path, enabled, strlen(enabled)));
+    assert(tt_write_file_atomic(override, "{}", 2));
+    assert(config_load_from(&cfg, dir, override) && !cfg.mpv_auto_import);
+    config_free(&cfg);
+    test_unlink_file(override);
+    test_unlink_file(path);
+    test_rmdir(dir);
+}
+
 static void test_autoplay_preference(void) {
     char dir[PATH_MAX], state[PATH_MAX + 32], settings[PATH_MAX + 32];
     test_make_temp_dir("tuitube_test_autoplay_state", dir, sizeof(dir));
@@ -4580,6 +4609,7 @@ int main(void) {
     RUN_TEST(test_sponsorblock_bindings);
     RUN_TEST(test_sponsorblock_chapters);
     RUN_TEST(test_autoplay_target);
+    RUN_TEST(test_mpv_auto_import_config);
     RUN_TEST(test_autoplay_preference);
     RUN_TEST(test_player_playlist_playback_url);
     RUN_TEST(test_player_reuse_state_roundtrip);

@@ -1161,6 +1161,28 @@ static void mpv_wakeup_cb(void *d) {
 #endif
 }
 
+/* Read the original path without PlayerPlayback's fixed-size path buffer. */
+static void reconcile_host_file(WaylandApp *wl) {
+    if (!wl->app || !wl->app->cfg.mpv_auto_import) return;
+    int64_t position = -1, confirmed_position = -1, entry = 0, confirmed_entry = 0;
+    double time_pos;
+    char property[64];
+    char *path = NULL;
+    if (mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &position) < 0 ||
+        position < 0) return;
+    snprintf(property, sizeof(property), "playlist/%lld/id", (long long)position);
+    if (mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &entry) < 0 || entry <= 0)
+        return;
+    bool loaded = mpv_get_property(wl->mpv, "path", MPV_FORMAT_STRING, &path) >= 0 && path &&
+        mpv_get_property(wl->mpv, "time-pos", MPV_FORMAT_DOUBLE, &time_pos) >= 0 &&
+        mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &confirmed_position) >= 0 &&
+        confirmed_position == position &&
+        mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &confirmed_entry) >= 0 &&
+        confirmed_entry == entry;
+    if (loaded) app_host_file_loaded(wl->app, entry, path);
+    mpv_free(path);
+}
+
 static void drain_mpv_events(WaylandApp *wl) {
     for (;;) {
         mpv_event *ev = mpv_wait_event(wl->mpv, 0);
@@ -1171,7 +1193,14 @@ static void drain_mpv_events(WaylandApp *wl) {
             break;
         }
 
-        if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE && ev->data) {
+        if (ev->event_id == MPV_EVENT_START_FILE || ev->event_id == MPV_EVENT_END_FILE) {
+            app_host_file_invalidated(wl->app);
+        } else if (ev->event_id == MPV_EVENT_QUEUE_OVERFLOW) {
+            app_host_file_invalidated(wl->app);
+            reconcile_host_file(wl);
+        } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
+            reconcile_host_file(wl);
+        } else if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE && ev->data) {
             mpv_event_property *prop = ev->data;
             if (ev->reply_userdata == OBS_OSD_W && prop->format == MPV_FORMAT_INT64 && prop->data) {
                 int nw = (int)(*(int64_t *)prop->data);
@@ -1269,6 +1298,8 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
 
     setup_input_sections(&wl, &app.cfg);
     mpv_set_wakeup_callback(mpv, mpv_wakeup_cb, &wl);
+    drain_mpv_events(&wl);
+    reconcile_host_file(&wl);
 
 #ifdef _WIN32
     HANDLE notify_h = (HANDLE)app_notify_handle(&app);

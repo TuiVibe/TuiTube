@@ -23,7 +23,8 @@ typedef enum {
     JOB_THUMBNAIL,
     JOB_AUTOPLAY,
     JOB_ORIGINAL_TITLE,
-    JOB_SPONSORBLOCK
+    JOB_SPONSORBLOCK,
+    JOB_HOST_VIDEO
 } HttpJobType;
 
 typedef enum {
