@@ -42,7 +42,7 @@ PLUGIN_SRCS_WIN := $(CORE_SRCS) src/app.c src/ui.c src/mpv_plugin.c
 REL_OBJS_WIN := $(patsubst %.c,build/win-release/%.o,$(ALL_SRCS_WIN))
 DBG_OBJS_WIN := $(patsubst %.c,build/win-debug/%.o,$(ALL_SRCS_WIN))
 PLG_OBJS_WIN := $(patsubst %.c,build/win-plugin/%.o,$(PLUGIN_SRCS_WIN))
-TST_OBJS_WIN := $(patsubst %.c,build/win-test/%.o,$(TEST_SRCS))
+TST_OBJS_WIN := $(patsubst %.c,build/win-debug/%.o,$(CORE_SRCS)) build/win-test/tests/test_runner.o
 
 release: tuitube.exe tuitube.dll tuitube-plugin.dll
 
@@ -128,7 +128,7 @@ PLUGIN_SRCS := $(CORE_SRCS) src/app.c src/ui.c src/mpv_plugin.c
 REL_OBJS := $(patsubst %.c,build/release/%.o,$(ALL_SRCS) $(GEN_SRCS))
 DBG_OBJS := $(patsubst %.c,build/debug/%.o,$(ALL_SRCS) $(GEN_SRCS))
 PLG_OBJS := $(patsubst %.c,build/plugin/%.o,$(PLUGIN_SRCS))
-TST_OBJS := $(patsubst %.c,build/test/%.o,$(TEST_SRCS))
+TST_OBJS := $(patsubst %.c,build/debug/%.o,$(CORE_SRCS)) build/test/tests/test_runner.o
 
 release: tuitube tuitube.so
 
