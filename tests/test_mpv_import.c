@@ -1,25 +1,6 @@
-#!/usr/bin/env python3
-"""Offline C17 controller/lifecycle and real HTTP dispatcher regressions."""
-from pathlib import Path
-import os
-import shlex
-import subprocess
-import tempfile
+#define _GNU_SOURCE
+#include "regression_support.h"
 
-if os.name == "posix":
-    import resource
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def function(path, name):
-    source = (ROOT / path).read_text()
-    start = source.rfind("\n", 0, source.index(f" {name}(")) + 1
-    return source[start:source.index("\n}\n", start) + 3]
-
-
-CONTROLLER = r'''
 #include "app.h"
 #include "mpv_cplugin.h"
 #include <assert.h>
@@ -48,23 +29,20 @@ static char *duplicate(const char *s) {
 #define innertube_next fake_next
 #define innertube_resolve_original_metadata fake_original
 #define innertube_resolve_original_title fake_title
-#include "app.c"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../src/app.c"
+#pragma GCC diagnostic pop
 #undef calloc
 #undef tt_strdup
 #undef innertube_next
 #undef innertube_resolve_original_metadata
 #undef innertube_resolve_original_title
 struct UiState { MediaList list; MediaItem detail; bool busy; int errors, watched, statuses; };
-struct WaylandApp {
-    mpv_handle *mpv;
-    AppState *app;
-    bool visible, dirty, quit;
-    int osd_w, osd_h;
-    double hidpi_scale;
-};
-enum { OBS_OSD_W = 1, OBS_OSD_H, OBS_HIDPI, OBS_MOUSE };
-static void update_mouse_pos_node(WaylandApp *w, const mpv_node *n) {(void)w;(void)n;}
-static void handle_client_message(WaylandApp *w, const mpv_event_client_message *m) {(void)w;(void)m;}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../src/mpv_plugin.c"
+#pragma GCC diagnostic pop
 static const char *path = "https://youtu.be/first000001";
 static long long entry = 1;
 static bool eof;
@@ -89,9 +67,7 @@ static size_t event_index;
 mpv_event *mpv_wait_event(mpv_handle *m, double timeout) {
     (void)m; (void)timeout; return &events[event_index++];
 }
-'''
 
-STUBS = r'''
 static void *request;
 static HttpWorkFn work;
 static HttpFreeFn request_free, result_free;
@@ -194,11 +170,14 @@ void http_pool_post_progress(HttpPool *p, HttpJobType t, uint64_t g, const char 
     (void)p;(void)t;(void)g;(void)s;
 }
 int main(int argc, char **argv) {
-    assert(argc==2);
+    if(argc==2 && !strcmp(argv[1],"--assert-failure")) {assert(false);}
+    assert(argc==1);
+    char directory[4096];regression_temp_dir(directory,sizeof(directory));
     UiState ui={0}; AppState a={.ui=&ui};
-    WaylandApp wl={.app=&a}; a.play_ctx=&wl;a.host.sample=host_playback_sample;
+    WaylandApp wl={.app=&a,.fb_fd=-1,.wakeup_pipe={-1,-1}}; a.play_ctx=&wl;a.host.sample=host_playback_sample;
     snprintf(a.player_label,sizeof(a.player_label),"mpv");
-    snprintf(a.cfg.config_dir,sizeof(a.cfg.config_dir),"%s",argv[1]);
+    int path_len=snprintf(a.cfg.config_dir,sizeof(a.cfg.config_dir),"%s",directory);
+    assert(path_len>=0 && (size_t)path_len<sizeof(a.cfg.config_dir));
     reconcile_host_file(&wl);assert(submissions==0);
     a.cfg.mpv_auto_import=true;
     reconcile_host_file(&wl);assert(submissions==1 && job_type==JOB_HOST_VIDEO);
@@ -303,61 +282,31 @@ int main(int argc, char **argv) {
     media_list_free(&ui.list);media_item_free_fields(&ui.detail);
     nav_stack_free(&a.nav_stack);history_free(&a.history);history_store_close(a.history_store);
     free(a.last_heading);free(a.last_next_video_id);
+    regression_remove_dir(directory);
     return 0;
 }
-'''
 
-DISPATCH = r'''
-#include "http.c"
-#include <assert.h>
-static int ran, freed;
-static void cleanup(void *p) {freed++;free(p);}
-static void *run(CURL *c, void *a, uint64_t g, HttpPool *p) {
-    (void)c;(void)a;(void)g;(void)p;ran++;return malloc(1);
+/* Inert host/UI boundaries retained by the complete event dispatcher. */
+void http_pool_drop_thumbnails(HttpPool *p) {(void)p;}
+void ui_release_hidden_caches(UiState *u) {(void)u;}
+void ui_clear_text_selection(UiState *u) {(void)u;}
+void ui_on_resize(void *u,int w,int h) {(void)u;(void)w;(void)h;}
+void ui_on_pointer_leave(void *u) {(void)u;}
+void ui_on_pointer_motion(void *u,double x,double y) {(void)u;(void)x;(void)y;}
+void ui_on_pointer_axis(void *u,double x,double y) {(void)u;(void)x;(void)y;}
+void ui_on_pointer_button(void *u,TtMouseButton b,bool p,bool d,double x,double y) {
+    (void)u;(void)b;(void)p;(void)d;(void)x;(void)y;
 }
-static void *stop(CURL *c, void *a, uint64_t g, HttpPool *p) {
-    (void)c;(void)a;(void)g;p->stop=true;return malloc(1);
+void ui_on_key(void *u,uint32_t m,xkb_keysym_t k,const char *t,bool p) {
+    (void)u;(void)m;(void)k;(void)t;(void)p;
 }
-int main(void) {
-    assert(http_global_init());
-    HttpPool pool={.notify_fds={-1,-1}};
-    assert(!pthread_mutex_init(&pool.mu,NULL));assert(!pthread_cond_init(&pool.cond,NULL));
-    assert(http_pool_submit(&pool,JOB_NEXT,1,malloc(1),run,cleanup,cleanup));
-    assert(http_pool_submit(&pool,JOB_HOST_VIDEO,1,malloc(1),run,cleanup,cleanup));
-    assert(http_pool_submit(&pool,JOB_HOST_VIDEO,1,malloc(1),stop,cleanup,cleanup));
-    http_pool_set_active_gen(&pool,99);worker_main_impl(&pool);
-    assert(ran==1 && freed==4);
-    HttpResult r;while(http_pool_pop_result(&pool,&r))http_result_free(&r);
-    assert(freed==5);
-    pthread_cond_destroy(&pool.cond);pthread_mutex_destroy(&pool.mu);
-    HttpPool *real=http_pool_create(1);assert(real);http_pool_destroy(real);
-    http_global_cleanup();return 0;
+bool ui_can_escape_internally(const UiState *u) {(void)u;return false;}
+int mpv_set_property(mpv_handle *m,const char *n,mpv_format f,void *v) {
+    (void)m;(void)n;(void)f;(void)v;return 0;
 }
-'''
-
-packages = ["cairo", "pangocairo", "xkbcommon", "libcurl", "yyjson", "sqlite3"]
-flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
-with tempfile.TemporaryDirectory(prefix="tuitube-import-") as directory:
-    base = Path(directory)
-    for name, code, sources in [
-        ("controller", CONTROLLER + "\n".join(function("src/mpv_plugin.c", f) for f in
-         ["host_string", "host_playback_sample", "reconcile_host_file", "drain_mpv_events"]) + STUBS,
-         ["model.c", "util.c", "innertube.c", "history_store.c", "player.c", "sponsorblock.c", "config.c"]),
-        ("dispatcher", DISPATCH, ["util.c"]),
-    ]:
-        source, binary = base / f"{name}.c", base / name
-        source.write_text(code)
-        subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
-            "-std=c17", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror",
-            "-Wno-unused-function", "-ffunction-sections", "-fdata-sections",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-O1",
-            "-Isrc", str(source), *[str(ROOT / "src" / s) for s in sources],
-            "-Wl,--gc-sections", "-o", str(binary), *flags, "-lm", "-lpthread",
-        ], cwd=ROOT, check=True)
-        subprocess.run([str(binary), directory], check=True)
-        if name == "controller":
-            # Its argc assertion must abort: never silently accept disabled C assertions.
-            probe = subprocess.run([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if probe.returncode == 0:
-                raise RuntimeError("Controller assertion failures did not return nonzero")
-print("mpv import controller, lifecycle and dispatcher regressions passed")
+int mpv_command(mpv_handle *m,const char **a) {(void)m;(void)a;assert(false);return -1;}
+int mpv_observe_property(mpv_handle *m,uint64_t u,const char *n,mpv_format f) {
+    (void)m;(void)u;(void)n;(void)f;return 0;
+}
+int mpv_unobserve_property(mpv_handle *m,uint64_t u) {(void)m;(void)u;return 0;}
+void mpv_free_node_contents(mpv_node *n) {(void)n;}

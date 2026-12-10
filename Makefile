@@ -148,6 +148,37 @@ tuitube-debug: $(DBG_OBJS)
 build/test_runner: $(TST_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)
 
+REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c
+REGRESSION_BINS := $(patsubst tests/%.c,build/%,$(REGRESSION_SRCS))
+REGRESSION_FLAGS := $(CFLAGS_DEBUG) -D_XOPEN_SOURCE=700 -UNDEBUG -ffunction-sections -fdata-sections
+
+build/test_ui_regressions: build/regression/tests/test_ui_regressions.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/innertube.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_history_controller: build/regression/tests/test_history_controller.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_shorts_policy: build/regression/tests/test_shorts_policy.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_mpv_import: build/regression/tests/test_mpv_import.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_http_dispatch: build/regression/tests/test_http_dispatch.o build/regression/src/util.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/regression/tests/test_ui_regressions.o: src/ui.c src/mpv_plugin.c
+build/regression/tests/test_history_controller.o: src/app.c
+build/regression/tests/test_shorts_policy.o: src/app.c
+build/regression/tests/test_mpv_import.o: src/app.c src/mpv_plugin.c
+build/regression/tests/test_http_dispatch.o: src/http.c
+
+build/regression/%.o: %.c | $(VERSION_FILE)
+	@mkdir -p $(dir $@)
+	$(CC) $(REGRESSION_FLAGS) -MMD -MP -c -o $@ $<
+
+-include $(wildcard build/regression/tests/*.d build/regression/src/*.d)
+
 .PHONY: test-safety
 SAFETY_FLAGS := $(CFLAGS_DEBUG) -ffunction-sections -fdata-sections
 build/safety/model.o: src/model.c src/model.h
@@ -174,15 +205,19 @@ build/test_safety: build/safety/test_safety.o build/safety/model.o build/safety/
 test-safety: build/test_safety
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./build/test_safety
 
-test: build/test_runner tuitube.so
+test: build/test_runner tuitube.so $(REGRESSION_BINS)
 	./build/test_runner
-	python3 tests/test_history_menu.py
-	python3 tests/test_text_selection.py
-	python3 tests/test_mpv_import.py
+	./build/test_ui_regressions
+	./build/test_history_controller
+	./build/test_shorts_policy
+	./build/test_mpv_import
+	./build/test_http_dispatch
+	@ulimit -c 0; if ./build/test_mpv_import --assert-failure >/dev/null 2>&1; then echo "Assertions disabled"; exit 1; fi
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'
 	! readelf -d ./tuitube.so | grep -qE 'NEEDED.*(libmpv|libwayland)'
 
 lint: $(GEN_HDRS) $(VERSION_FILE)
+	$(CC) $(REGRESSION_FLAGS) -Werror -fsyntax-only $(REGRESSION_SRCS)
 	$(CC) $(CFLAGS_BASE) -fsyntax-only -Wall -Wextra -Wpedantic -Werror $(ALL_SRCS) tests/test_runner.c
 	$(CC) $(PLUGIN_CFLAGS) -fsyntax-only -Wall -Wextra -Wpedantic -Werror src/mpv_plugin.c
 

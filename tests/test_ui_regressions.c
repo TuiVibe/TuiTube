@@ -1,36 +1,42 @@
-#!/usr/bin/env python3
-"""Exercise the real Pango selection helpers and verify plugin hide cleanup."""
-from pathlib import Path
-import shlex
-import subprocess
-import tempfile
-
-ROOT = Path(__file__).resolve().parent.parent
-
-PROBE = r'''
-#include "ui.c"
-#include "model.c"
-#define tt_open_url original_open_url
-#include "util.c"
+#define _GNU_SOURCE
+#include "regression_support.h"
+#include "app.h"
+#include "util.h"
+#include "wayland.h"
+bool test_wayland_clipboard_copy(WaylandApp *, const char *);
+void test_wayland_request_redraw(WaylandApp *);
+void test_wayland_set_cursor(WaylandApp *, TtCursorShape);
+bool test_tt_open_url(const char *, char *, size_t);
+#define wayland_clipboard_copy test_wayland_clipboard_copy
+#define wayland_request_redraw test_wayland_request_redraw
+#define wayland_set_cursor test_wayland_set_cursor
+#define tt_open_url test_tt_open_url
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../src/ui.c"
+#pragma GCC diagnostic pop
+#undef wayland_clipboard_copy
+#undef wayland_request_redraw
+#undef wayland_set_cursor
 #undef tt_open_url
-#include "config.c"
-#include "player.c"
-#include <assert.h>
-
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../src/mpv_plugin.c"
+#pragma GCC diagnostic pop
 static char clipboard[256];
 static int redraws;
 static bool clipboard_fail;
 static int links_opened, activations;
-bool tt_open_url(const char *url,char *err,size_t cap) {
+bool test_tt_open_url(const char *url,char *err,size_t cap) {
     (void)url;(void)err;(void)cap;links_opened++;return true;
 }
 static void activate(void *ctx,size_t index) {(void)ctx;(void)index;activations++;}
-bool wayland_clipboard_copy(WaylandApp *wl, const char *text) {
+bool test_wayland_clipboard_copy(WaylandApp *wl, const char *text) {
     (void)wl; if (!text || clipboard_fail) return false;
     snprintf(clipboard, sizeof(clipboard), "%s", text); return true;
 }
-void wayland_request_redraw(WaylandApp *wl) {(void)wl; redraws++;}
-void wayland_set_cursor(WaylandApp *wl, TtCursorShape shape) {(void)wl; (void)shape;}
+void test_wayland_request_redraw(WaylandApp *wl) {(void)wl; redraws++;}
+void test_wayland_set_cursor(WaylandApp *wl, TtCursorShape shape) {(void)wl; (void)shape;}
 
 static void set_selection(UiState *ui, int field, size_t start, size_t end) {
     size_t len = 0;
@@ -43,7 +49,27 @@ static void set_selection(UiState *ui, int field, size_t start, size_t end) {
     snprintf(ui->text_selection_item_id, sizeof(ui->text_selection_item_id), "%s", ui->detail_item.id);
 }
 
-int main(void) {
+cairo_surface_t *thumb_cache_get(ThumbCache *tc,const char *key){(void)tc;(void)key;return NULL;}
+void image_resolve_thumb_url(ItemKind kind,const char *id,const char *raw,char *out,size_t cap){
+    (void)kind;(void)id;(void)raw;if(cap)out[0]=0;
+}
+
+static int disabled;
+int mpv_get_property(mpv_handle *m, const char *n, mpv_format f, void *o) {
+    (void)m;(void)n;(void)f;(void)o;return -1;
+}
+int mpv_command(mpv_handle *m, const char **args) {
+    (void)m;if (!strcmp(args[0],"disable-section")) disabled++; return 0;
+}
+int mpv_observe_property(mpv_handle *m, uint64_t u, const char *n, mpv_format f) {
+    (void)m;(void)u;(void)n;(void)f;return 0;
+}
+int mpv_unobserve_property(mpv_handle *m, uint64_t u) {(void)m;(void)u;return 0;}
+void mpv_free_node_contents(mpv_node *n) {(void)n;}
+void app_release_hidden_resources(AppState *a) {(void)a;}
+void app_skip_sponsor(AppState *a) {(void)a;}
+int mpv_set_property(mpv_handle *m,const char *n,mpv_format f,void *v) {(void)m;(void)n;(void)f;(void)v;return 0;}
+static void test_selection_helpers(void) {
     TuiTubeConfig cfg = {0};
     cfg.scale = 1.0; cfg.font_size = 13; cfg.thumb_size = 72;
     cfg.original_titles = false; cfg.theme_name = "dark"; cfg.font = tt_strdup("Sans");
@@ -88,81 +114,10 @@ int main(void) {
 
     free(ui.detail_item.title); free(ui.detail_item.description); free(cfg.font);
     g_object_unref(ui.measure_pl);
-    pango_cairo_font_map_set_default(NULL); FcFini();
-    return 0;
-}
-'''
 
-packages = ["cairo", "pangocairo", "fontconfig", "glib-2.0", "libcurl", "yyjson", "sqlite3", "xkbcommon"]
-flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
-with tempfile.TemporaryDirectory(prefix="tuitube-selection-", dir=ROOT / "build") as directory:
-    source = Path(directory) / "probe.c"
-    binary = Path(directory) / "probe"
-    source.write_text(PROBE)
-    subprocess.run([
-        "cc", "-std=c17", "-D_POSIX_C_SOURCE=200809L", "-D_XOPEN_SOURCE=700", "-Isrc", "-Ibuild", "-Ibuild/gen",
-        "-O1", "-g", "-ffunction-sections", "-fdata-sections", "-fsanitize=address,undefined",
-        "-fno-omit-frame-pointer", "-Wl,--gc-sections", str(source), "-o", str(binary),
-        *flags, "-lpthread", "-lm", "-ldl",
-    ], cwd=ROOT, check=True)
-    subprocess.run([str(binary)], cwd=ROOT, check=True)
+    return;
+}
 
-def function(name):
-    source = (ROOT / "src/mpv_plugin.c").read_text()
-    start = source.rfind("\n", 0, source.index(f" {name}(")) + 1
-    return source[start:source.index("\n}\n", start) + 3]
-
-
-HOST = r'''
-#include "app.h"
-#include "mpv_cplugin.h"
-cairo_surface_t *thumb_cache_get(ThumbCache *tc,const char *key){(void)tc;(void)key;return NULL;}
-void image_resolve_thumb_url(ItemKind kind,const char *id,const char *raw,char *out,size_t cap){
-    (void)kind;(void)id;(void)raw;if(cap)out[0]=0;
-}
-struct WaylandApp {
-    mpv_handle *mpv; AppState *app;
-    bool visible, dirty, quit;
-    int osd_w, osd_h, logical_w, logical_h;
-    double hidpi_scale, mouse_phys_x, mouse_phys_y;
-};
-enum { OBS_MOUSE = 4, TT_OVERLAY_ID = 61 };
-static int disabled;
-int mpv_get_property(mpv_handle *m, const char *n, mpv_format f, void *o) {
-    (void)m;(void)n;(void)f;(void)o;return -1;
-}
-int mpv_command(mpv_handle *m, const char **args) {
-    (void)m;if (!strcmp(args[0],"disable-section")) disabled++; return 0;
-}
-int mpv_observe_property(mpv_handle *m, uint64_t u, const char *n, mpv_format f) {
-    (void)m;(void)u;(void)n;(void)f;return 0;
-}
-int mpv_unobserve_property(mpv_handle *m, uint64_t u) {(void)m;(void)u;return 0;}
-void mpv_free_node_contents(mpv_node *n) {(void)n;}
-static void update_mouse_pos_node(WaylandApp *w, const mpv_node *n) {(void)w;(void)n;}
-static void sync_host_ime(WaylandApp *w) {(void)w;}
-static void release_fb(WaylandApp *w) {(void)w;}
-static void trim_process_heap(void) {}
-void app_release_hidden_resources(AppState *a) {(void)a;}
-void app_skip_sponsor(AppState *a) {(void)a;}
-bool wayland_needs_csd(const WaylandApp *w) {(void)w;return false;}
-bool wayland_is_maximized(const WaylandApp *w) {(void)w;return false;}
-void wayland_set_opaque(WaylandApp *w, bool b) {(void)w;(void)b;}
-void wayland_request_quit(WaylandApp *w) {(void)w;}
-void wayland_start_move(WaylandApp *w) {(void)w;}
-void wayland_start_resize(WaylandApp *w, uint32_t e) {(void)w;(void)e;}
-void wayland_toggle_maximize(WaylandApp *w) {(void)w;}
-void wayland_minimize(WaylandApp *w) {(void)w;}
-char *wayland_clipboard_paste(WaylandApp *w) {(void)w;return NULL;}
-void wayland_ime_set_enabled(WaylandApp *w, bool b) {(void)w;(void)b;}
-void wayland_ime_set_surrounding(WaylandApp *w,const char *s,int32_t c,int32_t a,bool e) {
-    (void)w;(void)s;(void)c;(void)a;(void)e;
-}
-void wayland_ime_set_cursor_rect(WaylandApp *w,int32_t x,int32_t y,int32_t a,int32_t b) {
-    (void)w;(void)x;(void)y;(void)a;(void)b;
-}
-'''
-ESCAPE = r'''
 static void pointer(UiState *u,TtMouseButton b,bool down,bool twice,double x,double y) {
     double sc=config_effective_ui_scale(u->cfg);
     ui_on_pointer_button(u,b,down,twice,x*sc,y*sc);
@@ -315,18 +270,18 @@ static void input_regressions(UiState *u) {
     desc_links_reset(u);g_clear_object(&u->measure_pl);
     media_item_free_fields(&u->detail_item);media_list_free(&u->list);u->has_detail_item=false;
     free(u->search_buf);u->search_buf=NULL;u->search_len=u->search_cap=0;
-    pango_cairo_font_map_set_default(NULL);FcFini();
+
 }
 static void send_escape(WaylandApp *w) {
     const char *args[]={"key-binding","input","p","ESC",""};
     mpv_event_client_message msg={.num_args=5,.args=args};
     handle_client_message(w,&msg);
 }
-int main(void) {
+static void test_input_overlay(void) {
     TuiTubeConfig cfg={0};config_init_defaults(&cfg);
     UiState ui={0};ui.cfg=&cfg;ui.focus_zone=FOCUS_DETAIL;
     AppState app={0};app.ui=&ui;
-    WaylandApp w={.mpv=(mpv_handle *)1,.app=&app,.visible=true};ui.wl=&w;
+    WaylandApp w={.mpv=(mpv_handle *)1,.app=&app,.visible=true,.fb_fd=-1,.wakeup_pipe={-1,-1}};ui.wl=&w;
     ui.search_buf=calloc(128,1);ui.search_cap=128;
     input_regressions(&ui);
     ui.search_buf=calloc(128,1);ui.search_cap=128;
@@ -354,20 +309,134 @@ int main(void) {
     const char *args[]={"tuitube-toggle"};mpv_event_client_message msg={.num_args=1,.args=args};
     handle_client_message(&w,&msg);assert(!w.visible && !ui.text_selection_field);
     handle_client_message(&w,&msg);assert(w.visible && !ui.text_selection_field);
-    free(ui.search_buf);config_free(&cfg);return 0;
+    free(ui.search_buf);config_free(&cfg);return;
 }
-'''
-with tempfile.TemporaryDirectory(prefix="tuitube-escape-", dir=ROOT / "build") as directory:
-    source = Path(directory) / "probe.c"
-    binary = Path(directory) / "probe"
-    prelude = PROBE[:PROBE.index("int main(void)")]
-    source.write_text(prelude + HOST + "\n".join(function(name) for name in
-        ["mpv_overlay_set_visible", "has_binding_suffix", "handle_client_message"]) + ESCAPE)
-    subprocess.run([
-        "cc", "-std=c17", "-D_POSIX_C_SOURCE=200809L", "-D_XOPEN_SOURCE=700", "-Isrc", "-Ibuild", "-Ibuild/gen",
-        "-O1", "-g", "-ffunction-sections", "-fdata-sections", "-fsanitize=address,undefined",
-        "-fno-omit-frame-pointer", "-Wl,--gc-sections", str(source), str(ROOT / "src/innertube.c"), "-o", str(binary),
-        *flags, "-lpthread", "-lm", "-ldl",
-    ], cwd=ROOT, check=True)
-    subprocess.run([str(binary)], cwd=ROOT, check=True)
-print("Pango selection and real overlay Escape dispatch regression passed")
+static int callbacks;
+static void callback_item(void *ctx, size_t index) {(void)ctx; (void)index; callbacks++;}
+static void callback_video(void *ctx, const MediaItem *item) {(void)ctx; (void)item; callbacks++;}
+static void callback_void(void *ctx) {(void)ctx; callbacks++;}
+static void callback_remove(void *ctx, const char *id) {(void)ctx; (void)id; callbacks++;}
+
+static void assert_label_order(const CtxMenu *m, const char *const *labels, size_t count) {
+    assert(m->count == count);
+    for (size_t i = 0; i < count; i++) assert(strcmp(m->labels[i], labels[i]) == 0);
+    for (size_t i = 0; i < m->count; i++) assert(strcmp(m->labels[i], "Autoplay") != 0);
+}
+
+static void test_history_menus(void) {
+    TuiTubeConfig cfg = {0};
+    cfg.scale = 1.0; cfg.font_size = 13; cfg.thumb_size = 72;
+    cfg.original_titles = false; cfg.theme_name = "dark"; cfg.font = tt_strdup("Sans");
+    FavoriteList favs = {0};
+    HistoryList history = {0};
+    UiState ui = {0};
+    ui.cfg = &cfg; ui.favs = &favs; ui.history = &history;
+    PangoContext *pctx = pango_font_map_create_context(PANGO_FONT_MAP(pango_cairo_font_map_get_default()));
+    ui.measure_pl = pango_layout_new(pctx);
+    g_object_unref(pctx);
+    UiCallbacks cbs = {
+        .on_activate_item = callback_item, .on_play_separate = callback_video,
+        .on_play_playlist = callback_void, .on_download_video = callback_void,
+        .on_view_channel = callback_void, .on_view_recommended = callback_void,
+        .on_toggle_favorite = callback_void, .on_mark_watched = callback_video,
+        .on_remove_history = callback_remove,
+    };
+    ui.cbs = cbs;
+
+    MediaItem video = {0};
+    video.kind = ITEM_VIDEO; snprintf(video.id, sizeof(video.id), "video-menu");
+    video.title = tt_strdup("Video"); video.description = tt_strdup("Description");
+    video.author_id = tt_strdup("channel-menu");
+    assert(media_list_append_copy(&ui.list, &video));
+    media_item_free_fields(&video);
+
+    build_ctx_menu(&ui, &ui.list.items[0], 2.0, 2.0, false);
+    const char *row_labels[] = {
+        "Play Video", "Open mpv in new window", "Add channel to Favorites",
+        "Mark as watched", "View Channel", "Recommended Videos", "Download Video",
+        "Copy URL", "Copy Title"
+    };
+    assert_label_order(&ui.ctx_menu, row_labels, sizeof(row_labels) / sizeof(row_labels[0]));
+    assert(ui.ctx_menu.count <= CTX_MENU_CAP);
+    assert(ui.ctx_menu.separator_before[2]);
+    assert(ui.ctx_menu.separator_before[4]);
+    assert(ui.ctx_menu.separator_before[6]);
+
+    history.items = calloc(1, sizeof(*history.items));
+    history.count = history.cap = 1;
+    snprintf(history.items[0].video_id, sizeof(history.items[0].video_id), "%s", "video-menu");
+    build_ctx_menu(&ui, &ui.list.items[0], 2.0, 2.0, false);
+    const char *history_labels[] = {
+        "Play Video", "Open mpv in new window", "Add channel to Favorites",
+        "View Channel", "Recommended Videos", "Download Video", "Copy URL", "Copy Title",
+        "Remove from watch history"
+    };
+    assert_label_order(&ui.ctx_menu, history_labels, sizeof(history_labels) / sizeof(history_labels[0]));
+
+    MediaItem changed = {0};
+    changed.kind = ITEM_VIDEO; snprintf(changed.id, sizeof(changed.id), "replacement");
+    media_item_free_fields(&ui.list.items[0]);
+    assert(media_list_append_copy(&ui.list, &changed));
+    size_t index = 0;
+    assert(ctx_target_item(&ui, &index) == NULL);
+
+    MediaItem playlist = {0};
+    playlist.kind = ITEM_PLAYLIST; snprintf(playlist.id, sizeof(playlist.id), "playlist-menu");
+    playlist.title = tt_strdup("Playlist"); playlist.author_id = tt_strdup("channel-menu");
+    build_ctx_menu(&ui, &playlist, 2.0, 2.0, false);
+    assert(ui.ctx_menu.count >= 3);
+    assert(strcmp(ui.ctx_menu.labels[0], "Open Playlist") == 0);
+    assert(strcmp(ui.ctx_menu.labels[1], "Play Playlist") == 0);
+    assert(strcmp(ui.ctx_menu.labels[2], "Add playlist to Favorites") == 0);
+
+    MediaItem channel = {.kind=ITEM_CHANNEL,.id="channel-menu",.title="Channel"};
+    build_ctx_menu(&ui,&channel,2,2,false);
+    const char *channel_labels[]={"View Channel","Add channel to Favorites","Copy URL","Copy Title"};
+    assert_label_order(&ui.ctx_menu,channel_labels,4);
+    FavoriteItem fav={.kind=ITEM_CHANNEL,.id="channel-menu",.title="Channel"};
+    assert(favlist_add(&favs,&fav));
+    build_ctx_menu(&ui,&channel,2,2,false);
+    assert(!strcmp(ui.ctx_menu.labels[1],"Remove channel from Favorites"));
+    ui.cbs=(UiCallbacks){0};build_ctx_menu(&ui,&channel,2,2,false);
+    const char *copy_labels[]={"Copy URL","Copy Title"};assert_label_order(&ui.ctx_menu,copy_labels,2);
+    ui.cbs=cbs;
+
+    ui.detail_item=(MediaItem){.kind=ITEM_VIDEO,.id="maximum",.title=tt_strdup("Full menu"),
+        .author_id=tt_strdup("channel-menu"),.description=tt_strdup("Description")};
+    ui.has_detail_item=true;
+    ui.text_selection_field=TEXT_SELECTION_TITLE;
+    ui.text_selection_anchor=0;ui.text_selection_extent=4;
+    snprintf(ui.text_selection_item_id,sizeof(ui.text_selection_item_id),"maximum");
+    ui.text_selection_source_len=strlen(ui.detail_item.title);
+    ui.text_selection_source_hash=detail_text_hash(ui.detail_item.title,strlen(ui.detail_item.title));
+    build_ctx_menu(&ui,&ui.detail_item,2,2,true);
+    assert(ui.ctx_menu.count==11 && ui.ctx_menu.actions[7]==CTX_ACT_COPY_SELECTION);
+    assert(!strcmp(ui.ctx_menu.labels[10],"Copy Description"));
+    for(size_t i=1;i<ui.ctx_menu.count;i++)if(ui.ctx_menu.separator_before[i]){
+        Rect a=ui.ctx_menu.item_rects[i-1],b=ui.ctx_menu.item_rects[i];
+        assert(b.y>a.y+a.h);
+    }
+    ui.win_w=320;ui.win_h=220;cfg.font_size=28;
+    build_ctx_menu(&ui,&ui.detail_item,310,210,true);
+    assert(ui.ctx_menu.box.y+ui.ctx_menu.box.h<=220 && ui.ctx_menu.count==11);
+    ui_mark_video_watched(&ui,"maximum");assert(ui.detail_item.watched);
+    media_item_free_fields(&ui.detail_item);favlist_free(&favs);
+
+    media_item_free_fields(&playlist); media_list_free(&ui.list); history_free(&history);
+    g_object_unref(ui.measure_pl); free(cfg.font);
+
+    return;
+}
+
+static void reset_hooks(void) {
+    clipboard[0]=0;redraws=0;clipboard_fail=false;links_opened=activations=disabled=callbacks=0;
+}
+int main(void) {
+    reset_hooks();test_selection_helpers();
+    reset_hooks();test_input_overlay();
+    reset_hooks();test_history_menus();
+    pango_cairo_font_map_set_default(NULL);FcFini();return 0;
+}
+
+char *mpv_get_property_string(mpv_handle *m,const char *n) {(void)m;(void)n;return NULL;}
+void mpv_free(void *p) {free(p);}
