@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -307,9 +308,24 @@ static ItemKind str_to_fav_kind(const char *s, const char *id) {
 }
 
 bool favlist_load(FavoriteList *fl, const char *path) {
-    favlist_free(fl);
-    favlist_init(fl);
-    if (!path || !tt_file_exists(path)) return true;
+    if (!fl) return false;
+    FavoriteList staged = {0};
+    if (!path) { favlist_free(fl); return true; }
+    errno = 0;
+#ifdef _WIN32
+    wchar_t *wide_path = tt_utf8_to_wide(path);
+    if (!wide_path) return false;
+    FILE *probe = _wfopen(wide_path, L"rb");
+    free(wide_path);
+#else
+    FILE *probe = fopen(path, "rb");
+#endif
+    if (!probe) {
+        if (errno != ENOENT) return false;
+        favlist_free(fl);
+        return true;
+    }
+    if (fclose(probe) != 0) return false;
 
     size_t len = 0;
     char *raw = tt_read_file(path, &len);
@@ -343,15 +359,20 @@ bool favlist_load(FavoriteList *fl, const char *path) {
         FavoriteItem fi = {0};
         fi.kind = str_to_fav_kind(vk && yyjson_is_str(vk) ? yyjson_get_str(vk) : NULL, id);
         snprintf(fi.id, sizeof(fi.id), "%s", id);
-        fi.title = tt_strdup((vt && yyjson_is_str(vt)) ? yyjson_get_str(vt) : id);
-        fi.thumbnail_url = (vu && yyjson_is_str(vu)) ? tt_strdup(yyjson_get_str(vu)) : NULL;
-        fi.extra_info = (ve && yyjson_is_str(ve)) ? tt_strdup(yyjson_get_str(ve)) : NULL;
+        fi.title = (char *)((vt && yyjson_is_str(vt)) ? yyjson_get_str(vt) : id);
+        fi.thumbnail_url = (vu && yyjson_is_str(vu)) ? (char *)yyjson_get_str(vu) : NULL;
+        fi.extra_info = (ve && yyjson_is_str(ve)) ? (char *)yyjson_get_str(ve) : NULL;
 
-        favlist_add(fl, &fi);
-        fav_item_free_fields(&fi);
+        if (!favlist_add(&staged, &fi)) {
+            favlist_free(&staged);
+            yyjson_doc_free(doc);
+            return false;
+        }
     }
 
     yyjson_doc_free(doc);
+    favlist_free(fl);
+    *fl = staged;
     return true;
 }
 
@@ -360,21 +381,22 @@ bool favlist_save(const FavoriteList *fl, const char *path) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return false;
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    if (!arr) { yyjson_mut_doc_free(doc); return false; }
     yyjson_mut_doc_set_root(doc, arr);
 
     for (size_t i = 0; i < fl->count; i++) {
         const FavoriteItem *it = &fl->items[i];
         yyjson_mut_val *obj = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, obj, "kind", kind_to_str(it->kind));
-        yyjson_mut_obj_add_str(doc, obj, "id", it->id);
-        yyjson_mut_obj_add_str(doc, obj, "title", it->title ? it->title : "");
-        if (it->thumbnail_url) {
-            yyjson_mut_obj_add_str(doc, obj, "thumbnail_url", it->thumbnail_url);
+        if (!obj ||
+            !yyjson_mut_obj_add_str(doc, obj, "kind", kind_to_str(it->kind)) ||
+            !yyjson_mut_obj_add_str(doc, obj, "id", it->id) ||
+            !yyjson_mut_obj_add_str(doc, obj, "title", it->title ? it->title : "") ||
+            (it->thumbnail_url && !yyjson_mut_obj_add_str(doc, obj, "thumbnail_url", it->thumbnail_url)) ||
+            (it->extra_info && !yyjson_mut_obj_add_str(doc, obj, "extra_info", it->extra_info)) ||
+            !yyjson_mut_arr_append(arr, obj)) {
+            yyjson_mut_doc_free(doc);
+            return false;
         }
-        if (it->extra_info) {
-            yyjson_mut_obj_add_str(doc, obj, "extra_info", it->extra_info);
-        }
-        yyjson_mut_arr_append(arr, obj);
     }
 
     size_t out_len = 0;
@@ -397,37 +419,44 @@ bool favlist_contains(const FavoriteList *fl, const char *id) {
 
 bool favlist_add(FavoriteList *fl, const FavoriteItem *item) {
     if (!fl || !item || !item->id[0]) return false;
+    size_t index = fl->count;
     for (size_t i = 0; i < fl->count; i++) {
-        if (strcmp(fl->items[i].id, item->id) == 0) {
-            if (item->title && item->title[0]) {
-                free(fl->items[i].title);
-                fl->items[i].title = tt_strdup(item->title);
-            }
-            if (item->thumbnail_url && item->thumbnail_url[0]) {
-                free(fl->items[i].thumbnail_url);
-                fl->items[i].thumbnail_url = tt_strdup(item->thumbnail_url);
-            }
-            if (item->extra_info && item->extra_info[0]) {
-                free(fl->items[i].extra_info);
-                fl->items[i].extra_info = tt_strdup(item->extra_info);
-            }
-            return true;
-        }
+        if (strcmp(fl->items[i].id, item->id) == 0) { index = i; break; }
     }
-    if (fl->count == fl->cap) {
+    bool existing = index < fl->count;
+    FavoriteItem copy = {0};
+    copy.kind = existing ? fl->items[index].kind :
+        (item->kind == ITEM_PLAYLIST ? ITEM_PLAYLIST : ITEM_CHANNEL);
+    snprintf(copy.id, sizeof(copy.id), "%s", item->id);
+    const char *title = existing && (!item->title || !item->title[0]) ?
+        fl->items[index].title : item->title;
+    const char *thumb = existing && (!item->thumbnail_url || !item->thumbnail_url[0]) ?
+        fl->items[index].thumbnail_url : item->thumbnail_url;
+    const char *extra = existing && (!item->extra_info || !item->extra_info[0]) ?
+        fl->items[index].extra_info : item->extra_info;
+    if (!existing && !title) title = item->id;
+    copy.title = tt_strdup(title);
+    copy.thumbnail_url = tt_strdup(thumb);
+    copy.extra_info = tt_strdup(extra);
+    if ((title && !copy.title) || (thumb && !copy.thumbnail_url) ||
+        (extra && !copy.extra_info)) {
+        fav_item_free_fields(&copy);
+        return false;
+    }
+    if (!existing && fl->count == fl->cap) {
         size_t new_cap = fl->cap ? fl->cap * 2 : 16;
+        if (new_cap < fl->cap || new_cap > SIZE_MAX / sizeof(FavoriteItem)) {
+            fav_item_free_fields(&copy);
+            return false;
+        }
         FavoriteItem *arr = realloc(fl->items, new_cap * sizeof(FavoriteItem));
-        if (!arr) return false;
+        if (!arr) { fav_item_free_fields(&copy); return false; }
         fl->items = arr;
         fl->cap = new_cap;
     }
-    FavoriteItem copy = {0};
-    copy.kind = (item->kind == ITEM_PLAYLIST) ? ITEM_PLAYLIST : ITEM_CHANNEL;
-    snprintf(copy.id, sizeof(copy.id), "%s", item->id);
-    copy.title = tt_strdup(item->title ? item->title : item->id);
-    copy.thumbnail_url = tt_strdup(item->thumbnail_url);
-    copy.extra_info = tt_strdup(item->extra_info);
-    fl->items[fl->count++] = copy;
+    if (existing) fav_item_free_fields(&fl->items[index]);
+    else fl->count++;
+    fl->items[index] = copy;
     return true;
 }
 

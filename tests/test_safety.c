@@ -331,6 +331,42 @@ int main(void) {
     assert(!memcmp(&source, &original, sizeof(source)));
     assert(media_item_copy(&copy, &empty));
     assert(!memcmp(&copy, &empty, sizeof(copy)));
+    FavoriteList favs = {0};
+    FavoriteItem favorite = {.id="UCtest", .title="title",
+        .thumbnail_url="thumb", .extra_info="extra"};
+    for (int i = 0; i < 3; i++) {
+        dup_calls = 0; fail_dup = i;
+        assert(!favlist_add(&favs, &favorite));
+        assert(!favs.count && !favs.items && !favs.cap);
+    }
+    fail_dup = -1;
+    assert(favlist_add(&favs, &favorite));
+    FavoriteItem saved = favs.items[0];
+    FavoriteItem replacement = {.id="UCtest", .title="new",
+        .thumbnail_url="new thumb", .extra_info="new extra"};
+    for (int i = 0; i < 3; i++) {
+        dup_calls = 0; fail_dup = i;
+        assert(!favlist_add(&favs, &replacement));
+        assert(favs.count == 1 && !memcmp(&saved, &favs.items[0], sizeof(saved)));
+        assert(!strcmp(favs.items[0].title, "title"));
+    }
+    char favorite_path[] = "/tmp/tuitube-fav-safety-XXXXXX";
+    int favorite_fd = mkstemp(favorite_path);
+    assert(favorite_fd >= 0);
+    const char favorite_json[] = "[{\"id\":\"UCnew\",\"title\":\"new\","
+        "\"thumbnail_url\":\"thumb\",\"extra_info\":\"extra\"}]";
+    assert(write(favorite_fd, favorite_json, sizeof(favorite_json)-1) == sizeof(favorite_json)-1);
+    assert(close(favorite_fd) == 0);
+    for (int i = 0; i < 3; i++) {
+        dup_calls = 0; fail_dup = i;
+        assert(!favlist_load(&favs, favorite_path));
+        assert(favs.count == 1 && !memcmp(&saved, &favs.items[0], sizeof(saved)));
+    }
+    assert(unlink(favorite_path) == 0);
+    fail_dup = -1;
+    assert(favlist_add(&favs, &favs.items[0]));
+    assert(!strcmp(favs.items[0].title, "title"));
+    favlist_free(&favs);
     NavEntry snapshot = {.list = {.items = &source, .count = 1,
         .heading = "list", .continuation_token = "token", .source_id = "source"},
         .query = "query", .browse_id = "browse", .browse_params = "params",

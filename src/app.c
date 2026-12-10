@@ -687,6 +687,42 @@ static void cb_next_page(void *ctx) {
     }
 }
 
+static bool build_favorites(const FavoriteList *favs, MediaList *list) {
+    list->heading = tt_strdup("Favorites");
+    if (!list->heading) return false;
+    for (size_t i = 0; i < favs->count; i++) {
+        const FavoriteItem *f = &favs->items[i];
+        MediaItem item = {.kind=f->kind, .title=f->title ? f->title : (char *)f->id,
+            .author=f->kind == ITEM_CHANNEL ? "Channel" : "Playlist",
+            .view_count_text=f->extra_info, .thumbnail_url=f->thumbnail_url};
+        snprintf(item.id, sizeof(item.id), "%s", f->id);
+        if (!media_list_append_copy(list, &item)) {
+            media_list_free(list);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void restore_favorites(AppState *app, MediaList *list, const char *selected_id,
+                              ItemKind kind, ssize_t selected, double scroll) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (selected_id && list->items[i].kind == kind &&
+            !strcmp(list->items[i].id, selected_id)) { selected = (ssize_t)i; break; }
+    }
+    ui_restore_list_state(app->ui, list, selected, scroll);
+}
+
+static void refresh_favorites(AppState *app, const char *selected_id,
+                              ItemKind kind, ssize_t selected, double scroll) {
+    MediaList list = {0};
+    if (!build_favorites(&app->favs, &list)) {
+        ui_set_status(app->ui, "Could not refresh favorites");
+        return;
+    }
+    restore_favorites(app, &list, selected_id, kind, selected, scroll);
+}
+
 static void cb_show_favorites(void *ctx) {
     AppState *app = ctx;
     if (!(app->has_view && app->view_mode == MODE_FAVORITES)) {
@@ -700,21 +736,7 @@ static void cb_show_favorites(void *ctx) {
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, false);
 
-    MediaList ml;
-    media_list_init(&ml);
-    ml.heading = tt_strdup("Favorites");
-    for (size_t i = 0; i < app->favs.count; i++) {
-        const FavoriteItem *f = &app->favs.items[i];
-        MediaItem it = {0};
-        it.kind = f->kind;
-        snprintf(it.id, sizeof(it.id), "%s", f->id);
-        it.title = tt_strdup(f->title ? f->title : f->id);
-        it.author = tt_strdup(f->kind == ITEM_CHANNEL ? "Channel" : "Playlist");
-        it.view_count_text = tt_strdup(f->extra_info);
-        it.thumbnail_url = tt_strdup(f->thumbnail_url);
-        media_list_append_move(&ml, &it);
-    }
-    ui_set_list(app->ui, &ml, false);
+    refresh_favorites(app, NULL, ITEM_CHANNEL, 0, 0);
     sync_ui_nav(app);
     sync_selected_item_details(app);
     enqueue_original_title_jobs_from(app, 0);
@@ -1643,6 +1665,13 @@ static void cb_navigate_back(void *ctx) {
         history_loaded = refresh_history(app);
         show_history_results_preserving(app, app->last_query, selected_id,
                                         entry.selected_idx, entry.scroll_y);
+    } else if (app->view_mode == MODE_FAVORITES) {
+        const MediaItem *selected = entry.selected_idx >= 0 &&
+            (size_t)entry.selected_idx < entry.list.count ?
+            &entry.list.items[entry.selected_idx] : NULL;
+        refresh_favorites(app, selected ? selected->id : NULL,
+                          selected ? selected->kind : ITEM_CHANNEL,
+                          entry.selected_idx, entry.scroll_y);
     } else {
         ui_restore_list_state(app->ui, &entry.list, entry.selected_idx, entry.scroll_y);
     }
@@ -1691,6 +1720,10 @@ static void cb_retry(void *ctx) {
 
 static void cb_toggle_favorite(void *ctx) {
     AppState *app = ctx;
+    if (app->favorites_load_failed) {
+        ui_set_status(app->ui, "Cannot save favorites: repair the unreadable favorites file first");
+        return;
+    }
     const MediaItem *it = ui_get_detail_item(app->ui);
     if (!it) return;
 
@@ -1710,20 +1743,38 @@ static void cb_toggle_favorite(void *ctx) {
         return;
     }
 
-    if (favlist_contains(&app->favs, fi.id)) {
-        favlist_remove(&app->favs, fi.id);
-        ui_set_status(app->ui, "Removed from favorites: %s", fi.title ? fi.title : fi.id);
-    } else {
-        favlist_add(&app->favs, &fi);
-        ui_set_status(app->ui, "Added to favorites: %s", fi.title ? fi.title : fi.id);
-    }
+    if (!fi.title) { ui_set_status(app->ui, "Could not save favorites"); return; }
+    FavoriteList candidate = {0};
+    bool ok = true;
+    for (size_t i = 0; ok && i < app->favs.count; i++)
+        ok = favlist_add(&candidate, &app->favs.items[i]);
+    bool removing = favlist_contains(&app->favs, fi.id);
+    if (ok) ok = removing ? favlist_remove(&candidate, fi.id) : favlist_add(&candidate, &fi);
+    MediaList view = {0};
+    if (ok && app->view_mode == MODE_FAVORITES) ok = build_favorites(&candidate, &view);
+    char *fp = favlist_path(app);
+    if (ok) ok = fp && favlist_save(&candidate, fp);
+    free(fp);
+    if (ok) {
+        ssize_t selected = ui_get_selected_index(app->ui);
+        const MediaItem *current = ui_get_selected_item(app->ui);
+        char selected_id[sizeof(fi.id)] = {0};
+        ItemKind kind = current ? current->kind : ITEM_CHANNEL;
+        if (current) snprintf(selected_id, sizeof(selected_id), "%s", current->id);
+        double scroll = ui_get_list_scroll(app->ui);
+        favlist_free(&app->favs);
+        app->favs = candidate;
+        memset(&candidate, 0, sizeof(candidate));
+        if (app->view_mode == MODE_FAVORITES) {
+            restore_favorites(app, &view, selected_id, kind, selected, scroll);
+            sync_selected_item_details(app);
+        }
+        ui_set_status(app->ui, "%s favorites: %s", removing ? "Removed from" : "Added to", fi.title);
+    } else ui_set_status(app->ui, "Could not save favorites");
+    media_list_free(&view);
+    favlist_free(&candidate);
     free(fi.title);
 
-    char *fp = favlist_path(app);
-    if (fp) {
-        favlist_save(&app->favs, fp);
-        free(fp);
-    }
     wayland_request_redraw(app->wl);
 }
 
@@ -1778,8 +1829,9 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
 
     favlist_init(&app->favs);
     char *fp = favlist_path(app);
+    app->favorites_load_failed = !fp;
     if (fp) {
-        favlist_load(&app->favs, fp);
+        app->favorites_load_failed = !favlist_load(&app->favs, fp);
         free(fp);
     }
 
@@ -1861,6 +1913,8 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
                       "Warning: yt-dlp not found — install yt-dlp or set ytdlp_path in tuitube.json");
     }
 
+    if (app->favorites_load_failed)
+        ui_set_status(app->ui, "Could not load favorites; favorites changes are disabled until the file is repaired");
     return true;
 }
 

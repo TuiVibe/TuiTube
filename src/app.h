@@ -47,6 +47,7 @@ typedef struct {
 typedef struct {
     TuiTubeConfig cfg;
     FavoriteList favs;
+    bool favorites_load_failed;
     HistoryList history;
     HistoryStore *history_store;
     ThumbCache *thumbs;

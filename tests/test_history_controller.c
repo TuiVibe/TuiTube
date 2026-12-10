@@ -2,6 +2,7 @@
 #include "app.h"
 #include "regression_support.h"
 #include <stdarg.h>
+#include <sys/stat.h>
 static bool fail_load, fail_write;
 static bool load_history(HistoryStore *s, HistoryList *h) {
     return !fail_load && history_store_load(s, h);
@@ -80,6 +81,8 @@ void ui_refresh_watched(UiState *u) {(void)u;}
 void ui_set_detail_item(UiState *u,const MediaItem *d) {(void)d;u->detail_updates++;}
 bool ui_set_detail_original_title(UiState *u,const char *id,const char *t) {(void)u;(void)id;(void)t;return false;}
 
+const MediaItem *ui_get_detail_item(const UiState *u) { return ui_get_selected_item(u); }
+
 int main(void) {
     char directory[4096];regression_temp_dir(directory,sizeof(directory));UiState u={0};AppState a={.ui=&u,.has_view=true};
     int path_len=snprintf(a.cfg.config_dir,sizeof(a.cfg.config_dir),"%s",directory);
@@ -127,6 +130,35 @@ int main(void) {
     HistoryList persisted={0};assert(history_store_load(a.history_store,&persisted));
     assert(history_contains(&persisted,"one") && history_contains(&persisted,"other"));
     assert(!history_contains(&persisted,"two"));
+    FavoriteItem favorite = {.kind=ITEM_CHANNEL, .id="UCfavorite", .title="Favorite"};
+    FavoriteItem second = {.kind=ITEM_PLAYLIST, .id="PLsecond", .title="Second"};
+    assert(favlist_add(&a.favs, &favorite) && favlist_add(&a.favs, &second));
+    a.view_mode=MODE_FAVORITES;
+    refresh_favorites(&a, second.id, second.kind, 0, 0);
+    assert(u.selected==1);
+    push_current_nav(&a);
+    size_t favorite_depth=a.nav_stack.count;
+    a.favorites_load_failed=true;
+    cb_toggle_favorite(&a);
+    assert(a.favs.count==2 && u.list.count==2);
+    a.favorites_load_failed=false;
+    char *favorite_file=favlist_path(&a);
+    assert(favorite_file);
+    assert(mkdir(favorite_file,0700)==0);
+    cb_toggle_favorite(&a);
+    assert(a.favs.count==2 && u.list.count==2);
+    assert(strstr(u.status,"Could not save"));
+    assert(rmdir(favorite_file)==0);
+    cb_toggle_favorite(&a);
+    assert(a.favs.count==1 && u.list.count==1 && u.selected==0);
+    assert(a.nav_stack.count==favorite_depth);
+    cb_navigate_back(&a);
+    assert(u.list.count==1 && u.selected==0 && !strcmp(u.list.items[0].id,favorite.id));
+    cb_toggle_favorite(&a);
+    assert(!a.favs.count && !u.list.count && u.selected==-1);
+    FavoriteList disk={0};
+    assert(favlist_load(&disk,favorite_file) && !disk.count);
+    favlist_free(&disk);favlist_free(&a.favs);assert(unlink(favorite_file)==0);free(favorite_file);
     history_free(&persisted);history_free(&a.history);history_store_close(a.history_store);
     nav_stack_free(&a.nav_stack);media_list_free(&u.list);free(a.last_query);
     free(a.last_browse_id);free(a.last_browse_params);free(a.last_next_video_id);free(a.last_heading);

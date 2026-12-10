@@ -772,6 +772,13 @@ static void test_model_favlist_and_history_persistence(void) {
     favlist_init(&fl);
     assert(favlist_load(&fl, fav_path));
     assert(fl.count == 1 && strcmp(fl.items[0].id, "UC123") == 0);
+    assert(tt_write_file_atomic(fav_path, "{broken", 7));
+    assert(!favlist_load(&fl, fav_path));
+    assert(fl.count == 1 && !strcmp(fl.items[0].title, "Ch One"));
+    size_t malformed_len = 0;
+    char *malformed = tt_read_file(fav_path, &malformed_len);
+    assert(malformed && malformed_len == 7 && !memcmp(malformed, "{broken", 7));
+    free(malformed);
     assert(favlist_remove(&fl, "UC123"));
     assert(!favlist_contains(&fl, "UC123"));
     favlist_free(&fl);
