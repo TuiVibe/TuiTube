@@ -1403,6 +1403,12 @@ SearchFilter ui_get_filter(const UiState *ui) {
     return ui ? ui->filter : (SearchFilter){0};
 }
 
+void ui_set_filter(UiState *ui, SearchFilter filter) {
+    if (!ui) return;
+    ui->filter = filter;
+    wayland_request_redraw(ui->wl);
+}
+
 void ui_set_search_text(UiState *ui, const char *text) {
     if (!ui) return;
     const char *s = text ? text : "";

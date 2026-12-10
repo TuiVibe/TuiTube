@@ -74,6 +74,7 @@ MediaList *ui_get_list(UiState *ui);
 const MediaItem *ui_get_selected_item(const UiState *ui);
 const MediaItem *ui_get_detail_item(const UiState *ui);
 SearchFilter ui_get_filter(const UiState *ui);
+void ui_set_filter(UiState *ui, SearchFilter filter);
 void ui_set_search_text(UiState *ui, const char *text);
 double ui_get_list_scroll(const UiState *ui);
 ssize_t ui_get_selected_index(const UiState *ui);

@@ -128,6 +128,7 @@ void ui_set_list(UiState *u, MediaList *l, bool append) {
         media_list_free(l);
     } else {media_list_free(&u->list);u->list=*l;memset(l,0,sizeof(*l));}
 }
+void ui_set_filter(UiState *u,SearchFilter f) {(void)u;(void)f;}
 void ui_set_search_text(UiState *u, const char *s) {(void)u;(void)s;}
 void ui_restore_list_state(UiState *u, MediaList *l, ssize_t i, double scroll) {
     (void)i;(void)scroll;ui_set_list(u,l,false);

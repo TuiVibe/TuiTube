@@ -70,6 +70,7 @@ void ui_set_error(UiState *u,const char *s){(void)u;(void)s;}
 void ui_set_status(UiState *u,const char *fmt,...){(void)u;(void)fmt;}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b){(void)u;(void)k;(void)b;}
 void ui_set_channel_tabs(UiState *u,bool a,bool b){(void)u;(void)a;(void)b;}
+void ui_set_filter(UiState *u,SearchFilter f) {(void)u;(void)f;}
 void ui_set_search_text(UiState *u,const char *s){(void)u;(void)s;}
 bool http_request(CURL *c,const char *url,const char *body,const char **h,size_t n,size_t max,HttpResponse *r){
     (void)c;(void)url;(void)body;(void)h;(void)n;(void)max;(void)r;assert(false);return false;

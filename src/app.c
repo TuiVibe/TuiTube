@@ -1644,6 +1644,7 @@ static void cb_navigate_back(void *ctx) {
         (SearchType)entry.filter_type,
         entry.filter_live_only
     };
+    if (app->view_mode == MODE_SEARCH) ui_set_filter(app->ui, app->last_filter);
     free(app->last_query); app->last_query = entry.query; entry.query = NULL;
     free(app->last_browse_id); app->last_browse_id = entry.browse_id; entry.browse_id = NULL;
     free(app->last_browse_params); app->last_browse_params = entry.browse_params; entry.browse_params = NULL;

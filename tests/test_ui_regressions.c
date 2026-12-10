@@ -428,10 +428,37 @@ static void test_history_menus(void) {
     return;
 }
 
+static int searches;
+static SearchFilter received_filter;
+static void capture_search(void *ctx, const char *query, SearchFilter filter) {
+    (void)ctx; assert(!strcmp(query,"query")); searches++; received_filter=filter;
+}
+static void test_filter_restore(void) {
+    TuiTubeConfig cfg={.font_size=16, .scale=1.0};
+    UiState u={.cfg=&cfg, .show_filters=true, .search_buf="query", .search_len=5,
+        .view_kind=UI_VIEW_SEARCH, .win_w=1100, .win_h=850, .font_family="Sans"};
+    u.cbs.on_search=capture_search;
+    SearchFilter filters[]={{SORT_RELEVANCE,TYPE_ALL,false},{SORT_UPLOAD_DATE,TYPE_VIDEO,true}};
+    for (size_t i=0;i<2;i++) {
+        int before=searches;
+        ui_set_filter(&u,filters[i]);
+        assert(searches==before);
+        SearchFilter restored=ui_get_filter(&u);
+        assert(restored.sort==filters[i].sort && restored.type==filters[i].type &&
+               restored.live_only==filters[i].live_only);
+        Layout layout; compute_layout(&u,&layout);
+        assert(layout.btn_sort.w>0 && layout.btn_type.w>0 && layout.btn_live.w>0);
+        trigger_filter_search_if_active(&u);
+        assert(searches==before+1 && received_filter.sort==filters[i].sort &&
+               received_filter.type==filters[i].type && received_filter.live_only==filters[i].live_only);
+    }
+}
+
 static void reset_hooks(void) {
     clipboard[0]=0;redraws=0;clipboard_fail=false;links_opened=activations=disabled=callbacks=0;
 }
 int main(void) {
+    reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
     reset_hooks();test_input_overlay();
     reset_hooks();test_history_menus();

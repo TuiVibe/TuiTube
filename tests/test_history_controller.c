@@ -25,7 +25,7 @@ static bool remove_history(HistoryStore *s, const char *id) {
 #undef history_store_remove
 struct UiState {
     MediaList list; MediaItem detail; ssize_t selected; double scroll;
-    char status[256], search[128]; int detail_updates;
+    char status[256], search[128]; int detail_updates; SearchFilter filter;
 };
 static uint64_t active_detail;
 static int submissions;
@@ -65,6 +65,7 @@ double ui_get_list_scroll(const UiState *u) {return u->scroll;}
 const MediaItem *ui_get_selected_item(const UiState *u) {
     return u->selected >= 0 && (size_t)u->selected < u->list.count ? &u->list.items[u->selected] : NULL;
 }
+void ui_set_filter(UiState *u,SearchFilter f) {u->filter=f;}
 void ui_set_search_text(UiState *u,const char *s) {snprintf(u->search,sizeof(u->search),"%s",s?s:"");}
 void ui_set_list(UiState *u,MediaList *l,bool append) {
     assert(!append);media_list_free(&u->list);u->list=*l;memset(l,0,sizeof(*l));
@@ -130,6 +131,16 @@ int main(void) {
     HistoryList persisted={0};assert(history_store_load(a.history_store,&persisted));
     assert(history_contains(&persisted,"one") && history_contains(&persisted,"other"));
     assert(!history_contains(&persisted,"two"));
+    MediaItem search_channel={.kind=ITEM_CHANNEL,.id="UCsearch",.title="Search"};
+    assert(media_list_append_copy(&u.list,&search_channel));
+    a.view_mode=MODE_SEARCH;
+    a.last_filter=(SearchFilter){SORT_UPLOAD_DATE,TYPE_VIDEO,true};
+    push_current_nav(&a);
+    a.last_filter=(SearchFilter){SORT_RELEVANCE,TYPE_ALL,false};
+    int before_back=submissions;
+    cb_navigate_back(&a);
+    assert(submissions==before_back);
+    assert(u.filter.sort==SORT_UPLOAD_DATE && u.filter.type==TYPE_VIDEO && u.filter.live_only);
     FavoriteItem favorite = {.kind=ITEM_CHANNEL, .id="UCfavorite", .title="Favorite"};
     FavoriteItem second = {.kind=ITEM_PLAYLIST, .id="PLsecond", .title="Second"};
     assert(favlist_add(&a.favs, &favorite) && favlist_add(&a.favs, &second));
