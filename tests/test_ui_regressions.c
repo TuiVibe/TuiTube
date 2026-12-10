@@ -55,11 +55,36 @@ void image_resolve_thumb_url(ItemKind kind,const char *id,const char *raw,char *
 }
 
 static int disabled;
+static int uosc_hides, uosc_restores;
+static bool uosc_unavailable, uosc_controls_hidden, overlay_input_enabled;
 int mpv_get_property(mpv_handle *m, const char *n, mpv_format f, void *o) {
     (void)m;(void)n;(void)f;(void)o;return -1;
 }
 int mpv_command(mpv_handle *m, const char **args) {
-    (void)m;if (!strcmp(args[0],"disable-section")) disabled++; return 0;
+    (void)m;
+    if (!strcmp(args[0],"script-message-to") && !strcmp(args[1],"uosc")) {
+        assert(!strcmp(args[2],"disable-elements") && !strcmp(args[3],"tuitube-overlay"));
+        if (uosc_unavailable) return -1;
+        uosc_controls_hidden=args[4][0]!=0;
+        if (uosc_controls_hidden) {
+            assert(strstr(args[4],"top_bar") && strstr(args[4],"timeline") &&
+                   strstr(args[4],"controls") && strstr(args[4],"volume"));
+            uosc_hides++;
+        } else {
+            assert(!overlay_input_enabled);
+            uosc_restores++;
+        }
+    } else if (!strcmp(args[0],"enable-section")) {
+        assert(uosc_unavailable || uosc_controls_hidden);
+        assert(!strcmp(args[1],"tuitube_overlay") && !strcmp(args[2],"exclusive"));
+        overlay_input_enabled=true;
+    } else if (!strcmp(args[0],"disable-section")) {
+        disabled++;overlay_input_enabled=false;
+    } else {
+        /* Settings input must never issue fullscreen, window, or quit commands. */
+        assert(!strcmp(args[0],"overlay-remove"));
+    }
+    return 0;
 }
 int mpv_observe_property(mpv_handle *m, uint64_t u, const char *n, mpv_format f) {
     (void)m;(void)u;(void)n;(void)f;return 0;
@@ -292,6 +317,50 @@ static void send_escape(WaylandApp *w) {
     const char *args[]={"key-binding","input","p","ESC",""};
     mpv_event_client_message msg={.num_args=5,.args=args};
     handle_client_message(w,&msg);
+}
+static void test_settings_overlay_controls(void) {
+    TuiTubeConfig cfg;config_init_defaults(&cfg);cfg.scale=1;
+    UiState ui={.cfg=&cfg,.font_family="Sans"};
+    PangoContext *context=pango_font_map_create_context(pango_cairo_font_map_get_default());
+    ui.measure_pl=pango_layout_new(context);g_object_unref(context);
+    AppState app={.ui=&ui};
+    WaylandApp w={.mpv=(mpv_handle *)1,.app=&app,.fb_fd=-1};ui.wl=&w;
+    const struct {int width,height;double hidpi;} sizes[]={
+        {1280,720,1},{1920,1080,1},{2560,1440,1},{3840,2160,2},{640,400,1}
+    };
+    for (int unavailable=0;unavailable<2;unavailable++) {
+        uosc_unavailable=unavailable;
+        for (size_t i=0;i<sizeof(sizes)/sizeof(sizes[0]);i++) {
+            w.osd_w=sizes[i].width;w.osd_h=sizes[i].height;w.hidpi_scale=sizes[i].hidpi;
+            int hides=uosc_hides,restores=uosc_restores;
+            mpv_overlay_set_visible(&w,true);
+            assert(w.visible && overlay_input_enabled);
+            assert(uosc_controls_hidden==!unavailable);
+            assert(uosc_hides==hides+!unavailable);
+            mpv_overlay_set_visible(&w,true);assert(uosc_hides==hides+!unavailable);
+            Layout layout;compute_layout(&ui,&layout);
+            w.mouse_phys_x=(layout.btn_settings.x+layout.btn_settings.w/2)*w.osd_w/w.logical_w;
+            w.mouse_phys_y=(layout.btn_settings.y+layout.btn_settings.h/2)*w.osd_h/w.logical_h;
+            const char *states[]={"d","u","p"};
+            for (size_t j=0;j<sizeof(states)/sizeof(states[0]);j++) {
+                if (j==2) {
+                    send_escape(&w);assert(ui.settings.mode==SETTINGS_CLOSED && w.visible);
+                }
+                const char *args[]={"key-binding","input",states[j],"MBTN_LEFT",""};
+                mpv_event_client_message msg={.num_args=5,.args=args};handle_client_message(&w,&msg);
+                assert(ui.settings.mode==SETTINGS_PREVIEW && w.visible);
+            }
+            send_escape(&w);assert(ui.settings.mode==SETTINGS_CLOSED && w.visible);
+            send_escape(&w);assert(!w.visible && !overlay_input_enabled && !uosc_controls_hidden);
+            assert(uosc_restores==restores+!unavailable);
+            mpv_overlay_set_visible(&w,false);assert(uosc_restores==restores+!unavailable);
+        }
+    }
+    uosc_unavailable=false;
+    mpv_overlay_set_visible(&w,true);int restores=uosc_restores;
+    w.quit=true;mpv_overlay_set_visible(&w,false);
+    assert(!w.visible && uosc_restores==restores); /* mpv is already shutting down. */
+    g_clear_object(&ui.measure_pl);config_free(&cfg);
 }
 static void test_settings_resize(void) {
     TuiTubeConfig cfg;config_init_defaults(&cfg);
@@ -533,8 +602,10 @@ static void test_filter_restore(void) {
 
 static void reset_hooks(void) {
     clipboard[0]=0;redraws=0;clipboard_fail=false;links_opened=activations=disabled=callbacks=0;
+    uosc_hides=uosc_restores=0;uosc_unavailable=uosc_controls_hidden=overlay_input_enabled=false;
 }
 int main(void) {
+    reset_hooks();test_settings_overlay_controls();
     reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
     reset_hooks();test_settings_resize();

@@ -281,6 +281,12 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
         }
 
         mpv_observe_property(wl->mpv, OBS_MOUSE, "mouse-pos", MPV_FORMAT_NODE);
+        /* uosc can enable mouse sections above our exclusive section on hover.
+         * Its fullscreen window buttons overlap our toolbar. Disable interactive
+         * elements only for this client; uosc preserves user/other-client disables. */
+        const char *uosc_cmd[] = {"script-message-to", "uosc", "disable-elements",
+                                  "tuitube-overlay", "top_bar,timeline,controls,volume", NULL};
+        (void)mpv_command(wl->mpv, uosc_cmd);
         const char *en_cmd[] = {"enable-section", "tuitube_overlay", "exclusive", NULL};
         mpv_command(wl->mpv, en_cmd);
         sync_host_ime(wl);
@@ -292,6 +298,9 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
         if (!wl->quit) {
             const char *dis_cmd[] = {"disable-section", "tuitube_overlay", NULL};
             mpv_command(wl->mpv, dis_cmd);
+            const char *uosc_cmd[] = {"script-message-to", "uosc", "disable-elements",
+                                      "tuitube-overlay", "", NULL};
+            (void)mpv_command(wl->mpv, uosc_cmd);
             mpv_unobserve_property(wl->mpv, OBS_MOUSE);
             sync_host_ime(wl);
 
