@@ -33,8 +33,10 @@ At startup, TuiTube resolves its active directory (`config_dir`) and loads `tuit
 Open **Settings** from the toolbar or press **Ctrl+,** when that shortcut is free.
 Each row shows the preference name and its configuration key. Click a value
 box or use **Tab** and **Enter** to open it. For dropdowns, click an option or use
-**Up** and **Down**, then press **Enter**. Type a number for **Font Size** (8–48)
-or **Thumbnail Size** (36–240), then press **Enter** or **Tab** to preview it.
+**Up** and **Down**, then press **Enter**. Type a number for **Font Size** (8–48),
+**Thumbnail Size** (36–240), or **Videos per Channel** (1–100), then press
+**Enter** or **Tab** to stage it. Invalid or empty numbers keep focus and block Save
+until corrected or dismissed with Escape.
 Use the wheel or **Page Up** and **Page Down** to scroll the panel.
 A history icon next to a value means it differs from the built-in default.
 Click the icon or press **Delete** while the row is focused to preview the
@@ -45,7 +47,9 @@ The panel follows the order in the [Settings option reference](#settings-options
 Theme, UI scale, font size, thumbnail height, watched-video dimming, and extra
 metadata preview immediately. Infinite Scroll and Single-Click to Open apply on
 the next relevant browsing gesture after you close Settings. Playback Quality,
-Video Codec, SponsorBlock, and Save History apply after a successful save.
+Video Codec, SponsorBlock, Save History, and the eight browsing/feed/playback
+preferences below apply only after a successful save. Cancel discards these staged
+values; Back from confirmation keeps them for further editing.
 
 UI Scale offers Auto and 0.5–3.0 in quarter steps. A hand-entered scale stays as
 written until you adjust the row. Theme offers **Dark**, **Light**, and **Yuuka**.
@@ -186,6 +190,37 @@ All configuration keys are optional. Omitted keys use built-in defaults.
 
 ### Settings options
 
+The 20 rows appear in this order: Theme, UI Scale, Font Size, Thumbnail Size,
+Playback Quality, Video Codec, Allow HDR, Reuse Player Window, SponsorBlock,
+Save History, Infinite Scroll, Dim Watched Videos, Hide Shorts, Hide Shorts in
+Feed, Feed Age Limit, Videos per Channel, Hide Members-Only Videos, Original
+Titles and Descriptions, Show Extra Metadata, Single-Click to Open.
+
+Feed Age Limit offers **1 day**, **1 week**, **2 weeks**, **1 month**, **3 months**,
+**6 months**, and **1 year**, in that order; the reset value is **1 month**.
+Any other loaded string, including `36 hours` or `30 days`, displays **Custom**.
+An unrelated save preserves that string exactly. Choosing a preset or resetting
+replaces it, with the full previous string shown in confirmation. There is no
+Unlimited preset. Videos per Channel resets to **15** and accepts **1–100**.
+
+Saved visibility policies apply to the next search, browse, recommendations,
+pagination, or Feed request; age and channel caps apply on the next Feed load.
+Saving does not reload lists or rewrite existing results, running requests, or
+Back snapshots. General and Feed Shorts policies are independent. Fast RSS feeds
+return at most 15 items per channel and lack members-only markers; raising the
+saved cap does not lift that source limit. Feed Shorts filtering selects InnerTube
+without changing `feed_use_rss`.
+
+Original Titles and Descriptions switches already-cached metadata immediately
+after saving, clearing stale text selection and link geometry. Originals remain
+best effort with localized fallback. Enabling does not start network lookups by
+itself; subsequent normal browsing/detail requests resolve missing originals.
+Allow HDR affects future shorthand format choices for playback and downloads;
+raw yt-dlp selectors remain unchanged. Reuse Player Window affects subsequent
+ordinary standalone mpv launches, leaving current playback running. Ordinary
+Play in the mpv overlay continues in its host. Other running TuiTube instances
+retain their loaded preferences.
+
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `theme` (**Theme**) | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
@@ -193,12 +228,18 @@ All configuration keys are optional. Omitted keys use built-in defaults.
 | `font_size` (**Font Size**) | `integer` | `13` | Clamped `[8, 48]` | Base UI font size in logical pixels. |
 | `thumb_size` (**Thumbnail Size**) | `integer` | `72` | Clamped `[36, 240]` | Thumbnail row height in logical pixels (16:9 width derived automatically). |
 | `video_format` (**Playback Quality and Video Codec**) | `string` | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"1080p60_avc"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | Both controls share this key. See the format combinations below. Standalone uses `"1080p60"` for an empty setting. The mpv plugin inherits the host format for an empty setting and applies an explicit format when given. |
+| `allow_hdr` (**Allow HDR**) | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
+| `reuse_player` (**Reuse Player Window**) | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
 | `sponsorblock` (**SponsorBlock**) | `string` | `"auto"` | `"manual"`, `"auto"`, `"off"` | A saved change applies to the next video. Manual shows a skip prompt in mpv. Auto skips sponsors on first encounter and lets you rewind to watch them. Off disables SponsorBlock lookups. Manual and auto send your IP address and a four-character hash prefix of the video ID to SponsorBlock. |
 | `save_history` (**Save History**) | `boolean` | `true` | `true` / `false` | Record future plays in `history.sqlite3`. Existing history stays available. |
 | `infinite_scroll` (**Infinite Scroll**) | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
 | `dim_watched_videos` (**Dim Watched Videos**) | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |
 | `hide_shorts` (**Hide Shorts**) | `boolean` | `false` | `true` / `false` | Hide items explicitly classified as Shorts in general discovery, including search, browse, recommendations and direct list results. Explicit video URLs and History remain accessible. |
 | `feed_hide_shorts` (**Hide Shorts in Feed**) | `boolean` | `false` | `true` / `false` | Independently hide classified Shorts from Subscription Feed. When enabled, Feed uses the InnerTube source even if `feed_use_rss` is `true`, because RSS entries do not carry reliable Shorts markers. |
+| `max_feed_age` (**Feed Age Limit**) | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. Settings offers seven presets and preserves Custom values until explicitly changed. |
+| `max_feed_videos_per_channel` (**Videos per Channel**) | `integer` | `15` | Settings accepts `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. Fast RSS feeds return at most 15 items per channel. |
+| `hide_members_only` (**Hide Members-Only Videos**) | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
+| `original_titles` (**Original Titles and Descriptions**) | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
 | `single_click_select` (**Single-Click to Open**) | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
 
@@ -259,20 +300,12 @@ TuiTube reads hand-edited settings at startup.
 | `mpv_auto_import` | `boolean` | `false` | JSON `true` / `false` | Plugin only; import external YouTube playback as Video and recommendations. Restart mpv after changing. History follows `save_history`; playback controls and queue are preserved. |
 | `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
-| `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
-| `hide_shorts` | `boolean` | `false` | `true` / `false` | General-discovery Shorts policy. This flag is independent from `feed_hide_shorts`; it does not hide Shorts returned by Feed. Unknown or unmarked items remain visible. |
-| `feed_hide_shorts` | `boolean` | `false` | `true` / `false` | Feed-only Shorts policy. With `true`, Feed overrides `feed_use_rss` and uses InnerTube so it can apply known Shorts markers before per-channel limits. This may be slower and may return fewer rows when a page contains hidden items. |
-| `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `language` | `string` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | `"auto"` detects OS locale (`GetUserDefaultLocaleName` on Windows; `LC_ALL` / `LC_MESSAGES` / `LANG` on POSIX, fallback `"en"` / `"US"`). Wired into InnerTube `context.client.hl` and `Accept-Language`. |
 | `region` | `string` | `""` | `""`, `"auto"`, or 2-letter ISO-3166 country code (e.g. `"US"`, `"VN"`, `"JP"`) | Overrides `context.client.gl`. When empty or `"auto"`, `gl` is derived from `language` or the OS locale. |
 | `playlist_width` | `integer` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels. Adjust it for the session with `Ctrl+]`, `Ctrl+[`, or the splitter. |
 | `player_path` | `string` | `"mpv"` | Executable name or path (e.g. `"mpv"`, `"mpv.exe"`, `"vlc"`, `"C:\\mpv\\mpv.exe"`) | Used for ordinary desktop playback and for the overlay’s **Open mpv in new window** action. The overlay uses its host for ordinary Play and resolves mpv for a new window if this setting points to VLC. |
-| `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
-| `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
 | `all_codecs` | `boolean` | `false` | `true` / `false` | When `false`, an explicit `_avc`, `_vp9` or `_av1` suffix prefers that codec and falls back to any codec. When `true`, yt-dlp ranks eligible codecs even with a suffix. |
 | `feed_use_rss` | `boolean` | `true` | `true` / `false` | `true` uses fast YouTube Atom RSS feeds (max 15 items/channel); `false` uses InnerTube `browse` (enables `hide_members_only` in Feed). `feed_hide_shorts=true` temporarily selects InnerTube for classification without changing this saved preference. |
-| `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
-| `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
 | `font` | `string` | `""` | Font family name or `.ttf`/`.otf`/`.ttc` file path | Empty uses the platform sans-serif font. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `theme_path` | `string` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative paths check `<config_dir>` then `<exe_dir>`. |
 | `key_bindings` | `array` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |

@@ -4552,6 +4552,128 @@ static void test_settings_promoted_fields(void) {
     test_rmdir(dir);
 }
 
+static void test_settings_browsing_fields(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_browsing_settings", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    char *lock = tt_asprintf("%s.lock", path);
+    const unsigned fields = ((1u << SETTING_COUNT) - 1) & ~((1u << SETTING_HIDE_SHORTS) - 1);
+    const char *raw = "{/*keep*/\"nested\":{\"a\":[1,]},\"video_format\":\"bv/b\",\"max_feed_age\":\"36 hours\"}";
+    assert(tt_write_file_atomic(path, raw, strlen(raw)));
+    TuiTubeConfig cfg;
+    assert(config_load_from(&cfg, dir, path));
+    ConfigPendingSettings p = {.hide_shorts=true, .feed_hide_shorts=true,
+        .hide_members_only=false, .original_titles=false, .allow_hdr=true,
+        .reuse_player=false, .max_feed_age="2 weeks", .max_feed_videos_per_channel=100};
+    ConfigSavePlan plan;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    char *old_age = cfg.max_feed_age, *old_format = cfg.video_format;
+    const char *invalid_ages[] = {NULL, "", "nonsense", "0 days"};
+    for (size_t i=0; i<sizeof(invalid_ages)/sizeof(*invalid_ages); i++) {
+        p.max_feed_age=invalid_ages[i];
+        assert(config_save_settings(&cfg, fields, &p, &plan, error, sizeof(error))==CONFIG_SAVE_ERROR);
+        assert(cfg.max_feed_age==old_age && cfg.video_format==old_format && !cfg.hide_shorts);
+        assert_settings_file(path, raw);
+    }
+    p.max_feed_age="2 weeks";
+    int invalid_limits[]={0,101,999};
+    for (size_t i=0;i<sizeof(invalid_limits)/sizeof(*invalid_limits);i++) {
+        p.max_feed_videos_per_channel=invalid_limits[i];
+        assert(config_save_settings(&cfg, fields, &p, &plan, error, sizeof(error))==CONFIG_SAVE_ERROR);
+        assert_settings_file(path, raw);
+    }
+    p.max_feed_videos_per_channel=100;
+    assert(config_save_settings(&cfg, fields, &p, &plan, error, sizeof(error))==CONFIG_SAVE_OK);
+    assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
+    assert(cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_videos_per_channel==100);
+    int64_t seconds;assert(tt_parse_age_seconds("2 weeks", &seconds));
+    assert(!strcmp(cfg.max_feed_age,"2 weeks") && cfg.max_feed_age_sec==seconds);
+    size_t len;char *saved=tt_read_file(path,&len);
+    assert(saved && strstr(saved,"/*keep*/\"nested\":{\"a\":[1,]},\"video_format\":\"bv/b\""));free(saved);
+    config_free(&cfg);assert(config_load(&cfg,dir));
+    assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
+    assert(cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_age_sec==seconds);
+    p=(ConfigPendingSettings){.hide_members_only=true,.original_titles=true,.reuse_player=true,
+        .max_feed_age="1 day",.max_feed_videos_per_channel=1};
+    assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+    assert(config_save_settings(&cfg,fields,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+    config_free(&cfg);assert(config_load(&cfg,dir));
+    assert(!cfg.hide_shorts && !cfg.feed_hide_shorts && cfg.hide_members_only && cfg.original_titles);
+    assert(!cfg.allow_hdr && cfg.reuse_player && cfg.max_feed_videos_per_channel==1);
+    config_free(&cfg);
+
+    assert(tt_write_file_atomic(path,"{}",2));assert(config_load(&cfg,dir));
+    p.hide_shorts=true;assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+    assert(config_save_settings(&cfg,1u<<SETTING_HIDE_SHORTS,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+    assert_settings_file(path,"{\"hide_shorts\": true}");
+    TuiTubeConfig stale;assert(config_load(&stale,dir));
+    p.hide_shorts=false;assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+    assert(config_save_settings(&cfg,1u<<SETTING_HIDE_SHORTS,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+    assert(config_settings_plan(&stale,&plan,error,sizeof(error)));
+    p.video_format="720p";p.max_feed_age="1 week";
+    old_age=stale.max_feed_age;old_format=stale.video_format;
+    assert(config_save_settings(&stale,fields|(1u<<SETTING_FORMAT),&p,&plan,error,sizeof(error))==CONFIG_SAVE_ERROR);
+    assert(stale.max_feed_age==old_age && stale.video_format==old_format && stale.hide_shorts);
+    config_free(&cfg);config_free(&stale);
+
+    assert(tt_write_file_atomic(path,raw,strlen(raw)));assert(config_load(&cfg,dir));
+    assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+    const char *external="{/*keep*/\"nested\":{\"a\":[1,]},\"video_format\":\"bv/b\",\"max_feed_age\":\"36 hours\",\"external\":7}";
+    assert(tt_write_file_atomic(path,external,strlen(external)));
+    cfg.font_size=20;
+    assert(config_save_settings(&cfg,1u<<SETTING_FONT,NULL,&plan,error,sizeof(error))==CONFIG_SAVE_CONFIRM);
+    assert(config_save_settings(&cfg,1u<<SETTING_FONT,NULL,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+    saved=tt_read_file(path,&len);assert(saved && strstr(saved,"\"external\":7") && strstr(saved,"\"max_feed_age\":\"36 hours\"") && strstr(saved,"\"video_format\":\"bv/b\""));free(saved);
+    config_free(&cfg);test_unlink_file(lock);test_unlink_file(path);free(lock);free(path);test_rmdir(dir);
+}
+
+static void test_settings_member_aliases(void) {
+    char dir[PATH_MAX],error[256];test_make_temp_dir("tuitube_alias_settings",dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json"),*lock=tt_asprintf("%s.lock",path);
+    const char *inputs[]={"{\"hide_members_only\":true}","{\"hide_member_videos\":true}",
+        "{\"hide_members_only\":true,\"hide_member_videos\":false}","{}",
+        "{\"hide_member_videos\":true,\"hide_member_vide\\u006fs\":true}",
+        "{\"hide_members_only\":true,\"hide_members_onl\\u0079\":true}"};
+    const char *outputs[]={"{\"hide_members_only\":false}","{\"hide_member_videos\":false}",
+        "{\"hide_members_only\":false,\"hide_member_videos\":false}","{\"hide_members_only\": false}"};
+    for(size_t i=0;i<sizeof(inputs)/sizeof(*inputs);i++) {
+        assert(tt_write_file_atomic(path,inputs[i],strlen(inputs[i])));
+        TuiTubeConfig cfg;assert(config_load(&cfg,dir));assert(cfg.hide_members_only);
+        ConfigPendingSettings p={.hide_members_only=false};ConfigSavePlan plan;
+        assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+        assert(config_save_settings(&cfg,1u<<SETTING_HIDE_MEMBERS_ONLY,&p,&plan,error,sizeof(error))==
+            (i<4?CONFIG_SAVE_OK:CONFIG_SAVE_ERROR));
+        assert_settings_file(path,i<4?outputs[i]:inputs[i]);
+        config_free(&cfg);
+    }
+    /* Add/remove/change either decoded spelling while the preview is open. */
+    for(size_t from=0;from<4;from++)for(size_t to=0;to<4;to++) {
+        if(from==to)continue;
+        assert(tt_write_file_atomic(path,inputs[from],strlen(inputs[from])));
+        TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+        assert(tt_write_file_atomic(path,inputs[to],strlen(inputs[to])));
+        ConfigSavePlan plan;assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+        ConfigPendingSettings p={.hide_members_only=false};
+        assert(config_save_settings(&cfg,1u<<SETTING_HIDE_MEMBERS_ONLY,&p,&plan,error,sizeof(error))==CONFIG_SAVE_ERROR);
+        assert(cfg.hide_members_only);assert_settings_file(path,inputs[to]);
+        cfg.font_size=21;
+        assert(config_save_settings(&cfg,1u<<SETTING_FONT,NULL,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+        config_free(&cfg);
+    }
+    const char *changed_values[]={"{\"hide_members_only\":false}","{\"hide_member_videos\":false}",
+        "{\"hide_members_only\":true,\"hide_member_videos\":true}"};
+    for(size_t i=0;i<3;i++) {
+        assert(tt_write_file_atomic(path,inputs[i],strlen(inputs[i])));
+        TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+        assert(tt_write_file_atomic(path,changed_values[i],strlen(changed_values[i])));
+        ConfigSavePlan plan;assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+        ConfigPendingSettings p={.hide_members_only=false};
+        assert(config_save_settings(&cfg,1u<<SETTING_HIDE_MEMBERS_ONLY,&p,&plan,error,sizeof(error))==CONFIG_SAVE_ERROR);
+        assert(cfg.hide_members_only);assert_settings_file(path,changed_values[i]);config_free(&cfg);
+    }
+    test_unlink_file(lock);test_unlink_file(path);free(lock);free(path);test_rmdir(dir);
+}
+
 static void test_settings_custom_theme_is_read_only(void) {
     char dir[PATH_MAX], error[256];
     test_make_temp_dir("tuitube_settings_custom", dir, sizeof(dir));
@@ -4754,6 +4876,8 @@ int main(void) {
     RUN_TEST(test_config_theme_and_keybindings);
     RUN_TEST(test_settings_documents);
     RUN_TEST(test_settings_promoted_fields);
+    RUN_TEST(test_settings_browsing_fields);
+    RUN_TEST(test_settings_member_aliases);
     RUN_TEST(test_settings_custom_theme_is_read_only);
     RUN_TEST(test_settings_destinations_and_conflicts);
 #ifndef _WIN32

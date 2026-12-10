@@ -97,17 +97,35 @@ int main(void){
     UiState u={0};AppState a={.ui=&u};
     FavoriteItem fav={.kind=ITEM_CHANNEL,.id="UCtest",.title="Channel"};
     assert(favlist_add(&a.favs,&fav));
+    char dir[PATH_MAX];regression_temp_dir(dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json"),*lock=tt_asprintf("%s.lock",path);
+    assert(tt_write_file_atomic(path,"{}",2));assert(config_load(&a.cfg,dir));
     for(int general=0;general<2;general++)for(int feed=0;feed<2;feed++) {
-        a.cfg.hide_shorts=general;a.cfg.feed_hide_shorts=feed;
-        a.cfg.feed_use_rss=true;a.cfg.max_feed_videos_per_channel=3;
+        ConfigPendingSettings p={.hide_shorts=general,.feed_hide_shorts=feed,
+            .hide_members_only=true,.max_feed_age="2 weeks",.max_feed_videos_per_channel=3};
+        ConfigSavePlan plan;char error[256];
+        unsigned fields=(1u<<SETTING_HIDE_SHORTS)|(1u<<SETTING_FEED_HIDE_SHORTS)|
+            (1u<<SETTING_HIDE_MEMBERS_ONLY)|(1u<<SETTING_FEED_AGE)|(1u<<SETTING_FEED_LIMIT);
+        assert(config_settings_plan(&a.cfg,&plan,error,sizeof(error)));
+        assert(config_save_settings(&a.cfg,fields,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+        a.cfg.feed_use_rss=true;
         run_feed_internal(&a,false);
         FeedJobReq *fr=submitted;
         assert(fr->hide_shorts==(bool)feed && fr->use_rss);
+        assert(fr->hide_members_only && fr->max_per_ch==3 && fr->max_age_sec==14*86400);
+        p.feed_hide_shorts=!feed;p.hide_members_only=false;
+        p.max_feed_age="1 day";p.max_feed_videos_per_channel=100;
+        assert(config_settings_plan(&a.cfg,&plan,error,sizeof(error)));
+        assert(config_save_settings(&a.cfg,fields,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
+        assert(fr->hide_shorts==(bool)feed && fr->hide_members_only && fr->max_per_ch==3 && fr->max_age_sec==14*86400);
         browse_calls=rss_calls=0;
         ListJobRes *res=run_feed_job(NULL,fr,1,NULL);assert(res->ok);
         assert(rss_calls==(feed?0:1) && browse_calls==(feed?2:0));
         if(feed)for(size_t i=0;i<res->list.count;i++)assert(!res->list.items[i].is_short);
         assert(a.cfg.feed_use_rss);free_list_res(res);free_submitted(submitted);submitted=NULL;
+        run_feed_internal(&a,false);fr=submitted;
+        assert(fr->hide_shorts==!(bool)feed && !fr->hide_members_only && fr->max_per_ch==100 && fr->max_age_sec==86400);
+        free_submitted(submitted);submitted=NULL;
         for(int continuation=0;continuation<2;continuation++) {
             SearchJobReq sr={.hide_shorts=general,.hide_members_only=true,.append=continuation,
                 .continuation=continuation?"next":NULL};
@@ -125,7 +143,8 @@ int main(void){
             free_next_res(next);
         }
         run_search_query(&a,"query",(SearchFilter){0},false);
-        assert(((SearchJobReq *)submitted)->hide_shorts==(bool)general);
+        assert(((SearchJobReq *)submitted)->hide_shorts==(bool)general &&
+               !((SearchJobReq *)submitted)->hide_members_only);
         free_submitted(submitted);submitted=NULL;
     }
     for(int playlist=0;playlist<2;playlist++) {
@@ -146,6 +165,8 @@ int main(void){
     assert(age.count==3);
     for(size_t i=0;i<age.count;i++)assert(strcmp(age.items[i].id,"old"));
     media_list_free(&age);
+    config_free(&a.cfg);assert(unlink(path)==0 && unlink(lock)==0);
+    free(path);free(lock);regression_remove_dir(dir);
     favlist_free(&a.favs);free(a.last_query);free(a.last_heading);
     free(a.last_browse_id);free(a.last_browse_params);free(a.last_next_video_id);
     return 0;

@@ -362,6 +362,155 @@ static void test_settings_overlay_controls(void) {
     assert(!w.visible && uosc_restores==restores); /* mpv is already shutting down. */
     g_clear_object(&ui.measure_pl);config_free(&cfg);
 }
+static void test_settings_pending_preferences(void) {
+    char dir[PATH_MAX];regression_temp_dir(dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json"),*lock=tt_asprintf("%s.lock",path);
+    const char *raw="{\"max_feed_age\":\"36 hours\",\"max_feed_videos_per_channel\":42,\"video_format\":\"bv/b\",\"all_codecs\":true}";
+    assert(tt_write_file_atomic(path,raw,strlen(raw)));
+    TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+    UiState u={.cfg=&cfg,.font_family="Sans",.win_w=640,.win_h=400};
+    PangoContext *ctx=pango_font_map_create_context(pango_cairo_font_map_get_default());
+    u.measure_pl=pango_layout_new(ctx);g_object_unref(ctx);
+    AppState app={.ui=&u};WaylandApp w={.app=&app,.visible=true,.hidpi_scale=1};u.wl=&w;
+    const int rows[]={ROW_HIDE_SHORTS,ROW_FEED_HIDE_SHORTS,ROW_HIDE_MEMBERS_ONLY,
+        ROW_ORIGINAL_TITLES,ROW_ALLOW_HDR,ROW_REUSE_PLAYER,ROW_FEED_AGE,ROW_FEED_LIMIT};
+    settings_open(&u);assert(ROW_COUNT==20 && u.settings.pending[ROW_FEED_AGE]==-1);
+    SettingsValues original=settings_values(&u);
+    for(size_t i=0;i<sizeof(rows)/sizeof(*rows);i++) {
+        SettingsValues next=settings_values(&u);int row=rows[i];
+        next.options[row]=row==ROW_FEED_AGE?0:row==ROW_FEED_LIMIT?100:!next.options[row];
+        settings_apply(&u,row,next);assert(settings_changed(&u)&(1u<<row));
+        settings_reset(&u,row);
+        settings_apply(&u,row,original);
+        assert(!settings_changed(&u));
+    }
+    assert(!cfg.hide_shorts && !cfg.feed_hide_shorts && cfg.hide_members_only && cfg.original_titles);
+    assert(!cfg.allow_hdr && cfg.reuse_player && cfg.max_feed_videos_per_channel==42 && !strcmp(cfg.max_feed_age,"36 hours"));
+    settings_apply(&u,ROW_HIDE_SHORTS,(SettingsValues){.options={[ROW_HIDE_SHORTS]=1}});
+    settings_key(&u,0,XKB_KEY_Escape,"",true);assert(u.settings.mode==SETTINGS_CLOSED && !cfg.hide_shorts);
+    settings_open(&u);
+    int limits[]={1,100,0,101,-1};
+    const char *numbers[]={"1","100","0","101",""};
+    for(size_t i=0;i<sizeof(limits)/sizeof(*limits);i++) {
+        u.settings.focus=ROW_FEED_LIMIT;settings_begin_number(&u);
+        strcpy(u.settings.number,numbers[i]);
+        bool valid=limits[i]>=1 && limits[i]<=100;
+        assert(settings_finish_number(&u)==valid);
+        if(!valid) {
+            settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_PREVIEW);
+            assert(u.settings.focus==ROW_FEED_LIMIT && u.settings.invalid_number);
+            settings_key(&u,0,XKB_KEY_Escape,"",true);
+        }
+        assert(cfg.max_feed_videos_per_channel==42);
+    }
+    u.settings.focus=ROW_FEED_LIMIT;settings_begin_number(&u);strcpy(u.settings.number,"42");
+    settings_key(&u,0,XKB_KEY_Tab,"",true);assert(!u.settings.editing_number);
+    assert(!settings_changed(&u));
+    for(int row=ROW_FONT;row<=ROW_THUMB;row++) {
+        u.settings.focus=row;settings_begin_number(&u);strcpy(u.settings.number,row==ROW_FONT?"49":"241");
+        assert(!settings_finish_number(&u));settings_key(&u,0,XKB_KEY_Escape,"",true);
+    }
+    /* Unrelated save preserves custom age, raw selector and codec lock. */
+    settings_apply(&u,ROW_ALLOW_HDR,(SettingsValues){.options={[ROW_ALLOW_HDR]=1}});
+    settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && !cfg.allow_hdr);
+    settings_back(&u);assert(u.settings.pending[ROW_ALLOW_HDR] && !cfg.allow_hdr);
+    settings_activate(&u,ROW_COUNT+1);settings_activate(&u,ROW_COUNT+1);
+    assert(u.settings.mode==SETTINGS_SAVED && cfg.allow_hdr && cfg.all_codecs);
+    assert(!strcmp(cfg.max_feed_age,"36 hours") && !strcmp(cfg.video_format,"bv/b"));
+    settings_back(&u);settings_open(&u);assert(u.settings.pending[ROW_ALLOW_HDR]);
+    /* Reach every row and footer with keyboard and render focus reveal. */
+    cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,640,400);
+    cairo_t *cr=cairo_create(surface);
+    for(int i=0;i<ROW_COUNT+2;i++) {
+        u.settings.focus=i;u.settings.reveal=true;render_settings(&u,cr);
+        SettingsLayout l;settings_layout(&u,&l);
+        Rect r=i<ROW_COUNT?settings_row_control(&l,l.body.y+i*l.row-u.settings.scroll):i==ROW_COUNT?l.back:l.save;
+        if(i!=ROW_CODEC && i!=ROW_COUNT+1)assert(settings_hit(&u,r.x+r.w/2,r.y+r.h/2)==i);
+        settings_key(&u,0,XKB_KEY_Tab,"",true);
+        settings_key(&u,TT_MOD_SHIFT,XKB_KEY_Tab,"",true);
+        settings_key(&u,0,XKB_KEY_Down,"",true);settings_key(&u,0,XKB_KEY_Up,"",true);
+    }
+    u.settings.focus=ROW_FEED_AGE;settings_open_dropdown(&u);
+    assert(settings_option_count(&u.settings,ROW_FEED_AGE)==7);
+    settings_key(&u,0,XKB_KEY_End,"",true);settings_key(&u,0,XKB_KEY_Return,"",true);
+    assert(u.settings.pending[ROW_FEED_AGE]==6);
+    /* Mouse reset uses the same scrolling geometry as rendering. */
+    u.settings.reveal=true;render_settings(&u,cr);SettingsLayout l;settings_layout(&u,&l);
+    Rect reset=settings_reset_rect(&l,settings_row_control(&l,l.body.y+ROW_FEED_AGE*l.row-u.settings.scroll));
+    settings_pointer(&u,true,false,reset.x+reset.w/2,reset.y+reset.h/2);
+    settings_pointer(&u,false,false,reset.x+reset.w/2,reset.y+reset.h/2);
+    assert(u.settings.pending[ROW_FEED_AGE]==3);
+    cairo_destroy(cr);cairo_surface_destroy(surface);
+    for(size_t i=0;i<sizeof(rows)/sizeof(*rows);i++) {
+        int row=rows[i];SettingsValues next=settings_values(&u);
+        next.options[row]=row==ROW_FEED_AGE?0:row==ROW_FEED_LIMIT?100:!u.settings.original.options[row];
+        settings_apply(&u,row,next);
+    }
+    u.detail_item=(MediaItem){.kind=ITEM_VIDEO,.id="metadata",
+        .title=tt_strdup("localized"),.original_title=tt_strdup("original"),
+        .description=tt_strdup("https://example.com/local"),.original_description=tt_strdup("original description")};
+    set_selection(&u,TEXT_SELECTION_TITLE,0,2);
+    u.has_detail_item=true;
+    surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,640,400);cr=cairo_create(surface);
+    Layout detail;compute_layout(&u,&detail);render_right_pane(&u,cr,&detail);
+    /* With originals enabled, use an original description containing a real link. */
+    free(u.detail_item.original_description);
+    u.detail_item.original_description=tt_strdup("https://example.com/original");
+    detail_layout_cache_clear(&u);render_right_pane(&u,cr,&detail);
+    assert(u.desc_link_rect_count>0);
+    cairo_destroy(cr);cairo_surface_destroy(surface);
+    settings_activate(&u,ROW_COUNT+1);
+    assert(strstr(u.settings.message.data,"Previous max_feed_age\n36 hours"));
+    assert(cfg.original_titles && cfg.reuse_player && !cfg.hide_shorts);
+    /* A conflicting external edit leaves pending and live values intact. */
+    const char *external="{\"hide_shorts\":true}";assert(tt_write_file_atomic(path,external,strlen(external)));
+    settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && cfg.original_titles);
+    settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && cfg.original_titles);
+    assert(u.settings.pending[ROW_HIDE_SHORTS] && u.settings.pending[ROW_FEED_LIMIT]==100);
+    /* Restore the original field baseline; unrelated external additions survive. */
+    const char *retry="{\"max_feed_age\":\"36 hours\",\"max_feed_videos_per_channel\":42,\"video_format\":\"bv/b\",\"all_codecs\":true,\"allow_hdr\":true,\"external\":1}";
+    assert(tt_write_file_atomic(path,retry,strlen(retry)));
+    settings_activate(&u,ROW_COUNT+1);settings_activate(&u,ROW_COUNT+1);
+    assert(u.settings.mode==SETTINGS_SAVED);
+    assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
+    assert(!cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_videos_per_channel==100);
+    assert(!strcmp(cfg.max_feed_age,"1 day") && cfg.max_feed_age_sec==86400);
+    assert(u.text_selection_field==TEXT_SELECTION_NONE && !u.desc_link_rect_count && !u.has_last_layout);
+    assert(!strcmp(media_item_display_title_for(&u.detail_item,cfg.original_titles),"localized"));
+    settings_back(&u);settings_open(&u);
+    assert(u.settings.pending[ROW_FEED_AGE]==0 && u.settings.pending[ROW_FEED_LIMIT]==100);
+    settings_close(&u,true);
+    /* Unknown, empty, and long Custom strings are owned and shown without truncation. */
+    for(int custom=0;custom<3;custom++) {
+        free(cfg.max_feed_age);
+        cfg.max_feed_age=custom==0?tt_strdup(""):custom==1?tt_strdup("30 days"):malloc(2048);
+        assert(cfg.max_feed_age);
+        if(custom==2) {memset(cfg.max_feed_age,'x',2047);cfg.max_feed_age[2047]=0;}
+        settings_open(&u);assert(u.settings.pending[ROW_FEED_AGE]==-1);
+        settings_reset(&u,ROW_FEED_AGE);
+        settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM);
+        assert(strstr(u.settings.message.data,"Previous max_feed_age\n"));
+        assert(strstr(u.settings.message.data,cfg.max_feed_age));
+        settings_back(&u);settings_back(&u);
+    }
+    /* Opening from nondefault booleans reflects cfg without changing it on Cancel. */
+    cfg.hide_shorts=cfg.feed_hide_shorts=cfg.allow_hdr=true;
+    cfg.hide_members_only=cfg.original_titles=cfg.reuse_player=false;
+    settings_open(&u);SettingsValues loaded=settings_values(&u);
+    assert(loaded.options[ROW_HIDE_SHORTS] && loaded.options[ROW_FEED_HIDE_SHORTS] && loaded.options[ROW_ALLOW_HDR]);
+    assert(!loaded.options[ROW_HIDE_MEMBERS_ONLY] && !loaded.options[ROW_ORIGINAL_TITLES] && !loaded.options[ROW_REUSE_PLAYER]);
+    for(size_t i=0;i<sizeof(rows)/sizeof(*rows);i++)settings_reset(&u,rows[i]);
+    settings_close(&u,true);
+    assert(cfg.hide_shorts && cfg.feed_hide_shorts && cfg.allow_hdr && !cfg.original_titles && !cfg.reuse_player);
+    media_item_free_fields(&u.detail_item);
+    detail_layout_cache_clear(&u);desc_links_reset(&u);g_clear_object(&u.measure_pl);
+    UiState *owned=calloc(1,sizeof(*owned));assert(owned);
+    owned->cfg=&cfg;owned->wl=&w;settings_open(owned);
+    assert(owned->settings.original_age);ui_destroy(owned);
+    config_free(&cfg);
+    assert(unlink(path)==0 && unlink(lock)==0);free(path);free(lock);regression_remove_dir(dir);
+}
+
 static void test_settings_resize(void) {
     TuiTubeConfig cfg;config_init_defaults(&cfg);
     UiState u={.cfg=&cfg,.font_family="Sans",.win_w=1100,.win_h=850};
@@ -372,7 +521,7 @@ static void test_settings_resize(void) {
     for(int dropdown=0;dropdown<2;dropdown++) {
         settings_open(&u);
         int original=cfg.font_size;cfg.font_size++;
-        u.settings.dropdown=dropdown;u.settings.focus=ROW_QUALITY;
+        u.settings.dropdown=dropdown;u.settings.focus=ROW_FEED_AGE;
         ui_on_resize(&u,320,200);
         assert(u.settings.max_scroll>0);
         settings_scroll(&u,100000);assert(u.settings.scroll==u.settings.max_scroll);
@@ -609,6 +758,7 @@ int main(void) {
     reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
     reset_hooks();test_settings_resize();
+    reset_hooks();test_settings_pending_preferences();
     reset_hooks();test_input_overlay();
     reset_hooks();test_history_menus();
     pango_cairo_font_map_set_default(NULL);FcFini();return 0;

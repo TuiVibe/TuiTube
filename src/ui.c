@@ -180,9 +180,12 @@ typedef enum { SETTINGS_CLOSED, SETTINGS_PREVIEW, SETTINGS_CONFIRM, SETTINGS_SAV
 
 typedef enum {
     ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_QUALITY, ROW_CODEC,
-    ROW_SPONSOR, ROW_HISTORY, ROW_INFINITE, ROW_DIM, ROW_METADATA,
+    ROW_ALLOW_HDR, ROW_REUSE_PLAYER, ROW_SPONSOR, ROW_HISTORY, ROW_INFINITE, ROW_DIM,
+    ROW_HIDE_SHORTS, ROW_FEED_HIDE_SHORTS, ROW_FEED_AGE, ROW_FEED_LIMIT,
+    ROW_HIDE_MEMBERS_ONLY, ROW_ORIGINAL_TITLES, ROW_METADATA,
     ROW_SINGLE_CLICK, ROW_COUNT
 } SettingsRow;
+_Static_assert(ROW_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings row mask overflow");
 
 typedef struct {
     double scale;
@@ -196,7 +199,8 @@ typedef struct {
     SettingsValues original;
     int pending_quality, pending_codec, pending_sponsor, original_codec;
     bool pending_history, codec_locked;
-    char *original_format;
+    char *original_format, *original_age;
+    int pending[ROW_COUNT];
     Theme palette;
     double list_scroll, desc_scroll;
     double scroll, max_scroll;
@@ -1148,6 +1152,7 @@ void ui_destroy(UiState *ui) {
     free(ui->font_family);
     free(ui->settings.original.theme);
     free(ui->settings.original_format);
+    free(ui->settings.original_age);
     sb_free(&ui->settings.message);
     g_clear_object(&ui->settings.message_layout);
     desc_links_reset(ui);
@@ -2823,6 +2828,14 @@ static const struct {
     [ROW_THUMB] = {"Thumbnail Size", "thumb_size", SETTING_THUMB},
     [ROW_QUALITY] = {"Playback Quality", "video_format", SETTING_FORMAT},
     [ROW_CODEC] = {"Video Codec", "video_format suffix", SETTING_FORMAT},
+    [ROW_HIDE_SHORTS] = {"Hide Shorts", "hide_shorts", SETTING_HIDE_SHORTS},
+    [ROW_FEED_HIDE_SHORTS] = {"Hide Shorts in Feed", "feed_hide_shorts", SETTING_FEED_HIDE_SHORTS},
+    [ROW_HIDE_MEMBERS_ONLY] = {"Hide Members-Only Videos", "hide_members_only", SETTING_HIDE_MEMBERS_ONLY},
+    [ROW_ORIGINAL_TITLES] = {"Original Titles and Descriptions", "original_titles", SETTING_ORIGINAL_TITLES},
+    [ROW_ALLOW_HDR] = {"Allow HDR", "allow_hdr", SETTING_ALLOW_HDR},
+    [ROW_REUSE_PLAYER] = {"Reuse Player Window", "reuse_player", SETTING_REUSE_PLAYER},
+    [ROW_FEED_AGE] = {"Feed Age Limit", "max_feed_age", SETTING_FEED_AGE},
+    [ROW_FEED_LIMIT] = {"Videos per Channel", "max_feed_videos_per_channel", SETTING_FEED_LIMIT},
     [ROW_SPONSOR] = {"SponsorBlock", "sponsorblock", SETTING_SPONSOR},
     [ROW_HISTORY] = {"Save History", "save_history", SETTING_HISTORY},
     [ROW_INFINITE] = {"Infinite Scroll", "infinite_scroll", SETTING_INFINITE},
@@ -2843,8 +2856,19 @@ static const char *const settings_sponsor[] = {
     [SPONSORBLOCK_OFF] = "Off", [SPONSORBLOCK_MANUAL] = "Manual", [SPONSORBLOCK_AUTO] = "Auto"
 };
 
+enum { SETTINGS_AGE_DEFAULT = 3 };
+static const char *const settings_ages[] = {
+    "1 day", "1 week", "2 weeks", [SETTINGS_AGE_DEFAULT] = CONFIG_DEFAULT_FEED_AGE,
+    "3 months", "6 months", "1 year"
+};
+
+static int settings_age_index(const char *age) {
+    for (int i = 0; age && i < 7; i++) if (!strcmp(age, settings_ages[i])) return i;
+    return -1;
+}
+
 static bool settings_numeric(int row) {
-    return row == ROW_FONT || row == ROW_THUMB;
+    return row == ROW_FONT || row == ROW_THUMB || row == ROW_FEED_LIMIT;
 }
 
 static bool settings_row_locked(const SettingsPanel *s, int row) {
@@ -2854,12 +2878,15 @@ static bool settings_row_locked(const SettingsPanel *s, int row) {
 static int settings_option_count(const SettingsPanel *s, int row) {
     if (settings_row_locked(s, row)) return 0;
     switch (row) {
+        case ROW_FEED_AGE: return 7;
         case ROW_SCALE: return 12;
         case ROW_THEME: return 3;
         case ROW_QUALITY: return SETTINGS_QUALITY_COUNT;
         case ROW_CODEC: return 4;
         case ROW_SPONSOR: return 3;
         case ROW_HISTORY: case ROW_INFINITE: case ROW_DIM: case ROW_METADATA:
+        case ROW_HIDE_SHORTS: case ROW_FEED_HIDE_SHORTS: case ROW_HIDE_MEMBERS_ONLY:
+        case ROW_ORIGINAL_TITLES: case ROW_ALLOW_HDR: case ROW_REUSE_PLAYER:
         case ROW_SINGLE_CLICK: return 2;
         default: return 0;
     }
@@ -2905,6 +2932,14 @@ static SettingsValues settings_values(const UiState *ui) {
         .scale = cfg->scale, .font = cfg->font_size, .thumb = cfg->thumb_size,
         .theme = cfg->theme_name,
         .options = {
+            [ROW_HIDE_SHORTS] = s->pending[ROW_HIDE_SHORTS],
+            [ROW_FEED_HIDE_SHORTS] = s->pending[ROW_FEED_HIDE_SHORTS],
+            [ROW_HIDE_MEMBERS_ONLY] = s->pending[ROW_HIDE_MEMBERS_ONLY],
+            [ROW_ORIGINAL_TITLES] = s->pending[ROW_ORIGINAL_TITLES],
+            [ROW_ALLOW_HDR] = s->pending[ROW_ALLOW_HDR],
+            [ROW_REUSE_PLAYER] = s->pending[ROW_REUSE_PLAYER],
+            [ROW_FEED_AGE] = s->pending[ROW_FEED_AGE],
+            [ROW_FEED_LIMIT] = s->pending[ROW_FEED_LIMIT],
             [ROW_QUALITY] = s->pending_quality,
             [ROW_CODEC] = s->codec_locked && s->pending_codec >= 0 ? 0 : s->pending_codec,
             [ROW_SPONSOR] = s->pending_sponsor, [ROW_HISTORY] = s->pending_history,
@@ -2918,6 +2953,14 @@ static const SettingsValues settings_defaults = {
     .scale = CONFIG_DEFAULT_SCALE, .font = CONFIG_DEFAULT_FONT_SIZE,
     .thumb = CONFIG_DEFAULT_THUMB_SIZE, .theme = CONFIG_DEFAULT_THEME,
     .options = {
+        [ROW_HIDE_SHORTS] = CONFIG_DEFAULT_HIDE_SHORTS,
+        [ROW_FEED_HIDE_SHORTS] = CONFIG_DEFAULT_FEED_HIDE_SHORTS,
+        [ROW_HIDE_MEMBERS_ONLY] = CONFIG_DEFAULT_HIDE_MEMBERS_ONLY,
+        [ROW_ORIGINAL_TITLES] = CONFIG_DEFAULT_ORIGINAL_TITLES,
+        [ROW_ALLOW_HDR] = CONFIG_DEFAULT_ALLOW_HDR,
+        [ROW_REUSE_PLAYER] = CONFIG_DEFAULT_REUSE_PLAYER,
+        [ROW_FEED_AGE] = SETTINGS_AGE_DEFAULT,
+        [ROW_FEED_LIMIT] = CONFIG_DEFAULT_FEED_LIMIT,
         [ROW_SPONSOR] = CONFIG_DEFAULT_SPONSORBLOCK, [ROW_HISTORY] = CONFIG_DEFAULT_SAVE_HISTORY,
         [ROW_INFINITE] = CONFIG_DEFAULT_INFINITE_SCROLL, [ROW_DIM] = CONFIG_DEFAULT_DIM_WATCHED,
         [ROW_METADATA] = CONFIG_DEFAULT_EXTRA_METADATA, [ROW_SINGLE_CLICK] = CONFIG_DEFAULT_SINGLE_CLICK,
@@ -2968,6 +3011,8 @@ static void settings_value_text(SettingsValues v, int row, char *out, size_t cap
         case ROW_CODEC:
             snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_codec[option]);
             break;
+        case ROW_FEED_AGE: snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_ages[option]); break;
+        case ROW_FEED_LIMIT: snprintf(out, cap, "%d", option); break;
         case ROW_SPONSOR: snprintf(out, cap, "%s", settings_sponsor[option]); break;
         default: snprintf(out, cap, "%s", option ? "On" : "Off"); break;
     }
@@ -3233,7 +3278,7 @@ static void render_settings(UiState *ui, cairo_t *cr) {
                 } else if (focus && s->editing_number) {
                     if (s->invalid_number) {
                         snprintf(caption, sizeof(caption), "%s  ·  %s", s->number,
-                                 i == ROW_FONT ? "8–48" : "36–240");
+                                 i == ROW_FONT ? "8–48" : i == ROW_THUMB ? "36–240" : "1–100");
                     } else {
                         snprintf(caption, sizeof(caption), "%s%s", s->number,
                                  s->select_number ? "" : "│");
@@ -4501,7 +4546,9 @@ static void settings_open(UiState *ui) {
     TuiTubeConfig *cfg = ui->cfg;
     char *theme = tt_strdup(cfg->theme_name ? cfg->theme_name : "");
     char *format = tt_strdup(cfg->has_video_format && cfg->video_format ? cfg->video_format : "");
-    if (!theme || !format) {
+    char *age = tt_strdup(cfg->max_feed_age ? cfg->max_feed_age : "");
+    if (!theme || !format || !age) {
+        free(age);
         free(theme);
         free(format);
         return;
@@ -4512,7 +4559,17 @@ static void settings_open(UiState *ui) {
         .list_scroll = ui->list_scroll_y, .desc_scroll = ui->desc_scroll_y,
         .theme_locked = theme_locked, .focus = theme_locked ? ROW_SCALE : ROW_THEME,
         .pressed = -1, .pending_sponsor = cfg->sponsorblock, .pending_history = cfg->save_history,
-        .codec_locked = cfg->all_codecs, .original_format = format,
+        .codec_locked = cfg->all_codecs, .original_format = format, .original_age = age,
+        .pending = {
+            [ROW_HIDE_SHORTS] = cfg->hide_shorts,
+            [ROW_FEED_HIDE_SHORTS] = cfg->feed_hide_shorts,
+            [ROW_HIDE_MEMBERS_ONLY] = cfg->hide_members_only,
+            [ROW_ORIGINAL_TITLES] = cfg->original_titles,
+            [ROW_ALLOW_HDR] = cfg->allow_hdr,
+            [ROW_REUSE_PLAYER] = cfg->reuse_player,
+            [ROW_FEED_AGE] = settings_age_index(age),
+            [ROW_FEED_LIMIT] = cfg->max_feed_videos_per_channel,
+        },
     };
     settings_read_format(&ui->settings, format);
     ui->settings.original_codec = ui->settings.pending_codec;
@@ -4550,6 +4607,7 @@ static void settings_close(UiState *ui, bool restore) {
     }
     free(s->original.theme);
     free(s->original_format);
+    free(s->original_age);
     sb_free(&s->message);
     g_clear_object(&s->message_layout);
     *s = (SettingsPanel){0};
@@ -4587,6 +4645,16 @@ static void settings_show_summary(UiState *ui, const char *notice) {
         s->original.options[ROW_QUALITY] < 0) {
         sb_appendf(&s->message, "\n\nPrevious video_format\n%s", s->original_format);
     }
+    if ((changed & (1u << ROW_FEED_AGE)) && s->original.options[ROW_FEED_AGE] < 0) {
+        sb_appendf(&s->message, "\n\nPrevious max_feed_age\n%s", s->original_age);
+    }
+    if (changed & ((1u << ROW_HIDE_SHORTS) | (1u << ROW_FEED_HIDE_SHORTS) |
+                   (1u << ROW_HIDE_MEMBERS_ONLY) | (1u << ROW_FEED_AGE) | (1u << ROW_FEED_LIMIT))) {
+        sb_append(&s->message, "\n\nFiltering and feed limits apply to subsequent requests.");
+    }
+    if (changed & ((1u << ROW_ALLOW_HDR) | (1u << ROW_REUSE_PLAYER))) {
+        sb_append(&s->message, "\n\nPlayback preferences apply to future launches/downloads; reuse is standalone mpv only.");
+    }
     s->scroll = 0;
     s->focus = -1;
 }
@@ -4604,6 +4672,15 @@ static void settings_apply(UiState *ui, int field, SettingsValues value) {
             case ROW_INFINITE: cfg->infinite_scroll = value.options[field]; break;
             case ROW_METADATA: cfg->show_extra_metadata = value.options[field]; break;
             case ROW_SINGLE_CLICK: cfg->single_click_select = value.options[field]; break;
+            case ROW_HIDE_SHORTS:
+            case ROW_FEED_HIDE_SHORTS:
+            case ROW_HIDE_MEMBERS_ONLY:
+            case ROW_ORIGINAL_TITLES:
+            case ROW_ALLOW_HDR:
+            case ROW_REUSE_PLAYER:
+            case ROW_FEED_AGE:
+            case ROW_FEED_LIMIT:
+                s->pending[field] = value.options[field]; break;
             case ROW_HISTORY: s->pending_history = value.options[field]; break;
             case ROW_SPONSOR: s->pending_sponsor = value.options[field]; break;
             case ROW_QUALITY:
@@ -4621,7 +4698,7 @@ static void settings_apply(UiState *ui, int field, SettingsValues value) {
                 }
                 break;
         }
-        if (field == ROW_SCALE || field == ROW_METADATA || settings_numeric(field)) settings_refresh_geometry(ui);
+        if (field == ROW_SCALE || field == ROW_METADATA || field == ROW_FONT || field == ROW_THUMB) settings_refresh_geometry(ui);
     }
     settings_clear_message(s);
     s->reveal = true;
@@ -4677,8 +4754,8 @@ static bool settings_finish_number(UiState *ui) {
     SettingsPanel *s = &ui->settings;
     if (!s->editing_number) return true;
     bool font = s->focus == ROW_FONT;
-    int min = font ? 8 : 36;
-    int max = font ? 48 : 240;
+    int min = font ? 8 : s->focus == ROW_THUMB ? 36 : 1;
+    int max = font ? 48 : s->focus == ROW_THUMB ? 240 : 100;
     int value = atoi(s->number);
     s->invalid_number = value < min || value > max;
     if (s->invalid_number) {
@@ -4690,7 +4767,8 @@ static bool settings_finish_number(UiState *ui) {
     s->editing_number = false;
     SettingsValues next = settings_values(ui);
     if (font) next.font = value;
-    else next.thumb = value;
+    else if (s->focus == ROW_THUMB) next.thumb = value;
+    else next.options[ROW_FEED_LIMIT] = value;
     settings_apply(ui, s->focus, next);
     return true;
 }
@@ -4715,6 +4793,7 @@ static void settings_activate(UiState *ui, int control) {
         return;
     }
     if (control != ROW_COUNT + 1 || s->mode == SETTINGS_SAVED) return;
+    if (!settings_finish_number(ui)) return;
 
     char error[PATH_MAX + 128];
     if (s->mode == SETTINGS_PREVIEW) {
@@ -4741,11 +4820,23 @@ static void settings_activate(UiState *ui, int control) {
             settings_format_text(s->pending_quality, s->pending_codec, format, sizeof(format));
         }
         ConfigPendingSettings pending = {
+            .hide_shorts = s->pending[ROW_HIDE_SHORTS],
+            .feed_hide_shorts = s->pending[ROW_FEED_HIDE_SHORTS],
+            .hide_members_only = s->pending[ROW_HIDE_MEMBERS_ONLY],
+            .original_titles = s->pending[ROW_ORIGINAL_TITLES],
+            .allow_hdr = s->pending[ROW_ALLOW_HDR],
+            .reuse_player = s->pending[ROW_REUSE_PLAYER],
+            .max_feed_age = (s->pending[ROW_FEED_AGE] < 0 ? s->original_age : settings_ages[s->pending[ROW_FEED_AGE]]),
+            .max_feed_videos_per_channel = s->pending[ROW_FEED_LIMIT],
             .video_format = format, .sponsorblock = s->pending_sponsor, .save_history = s->pending_history
         };
         ConfigSaveResult result = config_save_settings(ui->cfg, fields, &pending,
                                                        &s->plan, error, sizeof(error));
         if (result == CONFIG_SAVE_OK) {
+            if (fields & (1u << SETTING_ORIGINAL_TITLES)) {
+                ui_clear_text_selection(ui);
+                settings_refresh_geometry(ui);
+            }
             s->mode = SETTINGS_SAVED;
             s->scroll = 0;
             s->focus = ROW_COUNT;

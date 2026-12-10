@@ -463,7 +463,7 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->thumb_size = CONFIG_DEFAULT_THUMB_SIZE;
     cfg->playlist_width = 380;
     cfg->player_path = tt_strdup("mpv");
-    cfg->reuse_player = true;
+    cfg->reuse_player = CONFIG_DEFAULT_REUSE_PLAYER;
     cfg->autoplay = false;
     cfg->mpv_auto_import = false;
     cfg->sponsorblock = CONFIG_DEFAULT_SPONSORBLOCK;
@@ -482,15 +482,15 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->save_history = CONFIG_DEFAULT_SAVE_HISTORY;
     cfg->dim_watched_videos = CONFIG_DEFAULT_DIM_WATCHED;
     cfg->feed_use_rss = true;
-    cfg->max_feed_videos_per_channel = 15;
-    cfg->max_feed_age = tt_strdup("1 month");
+    cfg->max_feed_videos_per_channel = CONFIG_DEFAULT_FEED_LIMIT;
+    cfg->max_feed_age = tt_strdup(CONFIG_DEFAULT_FEED_AGE);
     tt_parse_age_seconds(cfg->max_feed_age, &cfg->max_feed_age_sec);
-    cfg->allow_hdr = false;
+    cfg->allow_hdr = CONFIG_DEFAULT_ALLOW_HDR;
     cfg->all_codecs = false;
-    cfg->hide_members_only = true;
-    cfg->hide_shorts = false;
-    cfg->feed_hide_shorts = false;
-    cfg->original_titles = true;
+    cfg->hide_members_only = CONFIG_DEFAULT_HIDE_MEMBERS_ONLY;
+    cfg->hide_shorts = CONFIG_DEFAULT_HIDE_SHORTS;
+    cfg->feed_hide_shorts = CONFIG_DEFAULT_FEED_HIDE_SHORTS;
+    cfg->original_titles = CONFIG_DEFAULT_ORIGINAL_TITLES;
     cfg->download_dir = tt_strdup("");
     add_default_keybindings(cfg);
     theme_init_builtin(&cfg->theme, CONFIG_DEFAULT_THEME);
@@ -711,7 +711,15 @@ static const char *const setting_keys[SETTING_COUNT] = {
     [SETTING_FORMAT] = "video_format", [SETTING_SPONSOR] = "sponsorblock",
     [SETTING_HISTORY] = "save_history", [SETTING_INFINITE] = "infinite_scroll",
     [SETTING_DIM] = "dim_watched_videos", [SETTING_METADATA] = "show_extra_metadata",
-    [SETTING_SINGLE_CLICK] = "single_click_select"
+    [SETTING_SINGLE_CLICK] = "single_click_select",
+    [SETTING_HIDE_SHORTS] = "hide_shorts",
+    [SETTING_FEED_HIDE_SHORTS] = "feed_hide_shorts",
+    [SETTING_HIDE_MEMBERS_ONLY] = "hide_members_only",
+    [SETTING_ORIGINAL_TITLES] = "original_titles",
+    [SETTING_ALLOW_HDR] = "allow_hdr",
+    [SETTING_REUSE_PLAYER] = "reuse_player",
+    [SETTING_FEED_AGE] = "max_feed_age",
+    [SETTING_FEED_LIMIT] = "max_feed_videos_per_channel"
 };
 
 static yyjson_doc *copy_settings_baseline(yyjson_val *root) {
@@ -725,8 +733,9 @@ static yyjson_doc *copy_settings_baseline(yyjson_val *root) {
         bool ok = true;
         while (ok && (key = yyjson_obj_iter_next(&iter))) {
             for (int i = 0; i < SETTING_COUNT; i++) {
-                if (!yyjson_equals_str(key, setting_keys[i])) continue;
-                ok = yyjson_mut_obj_add(object, yyjson_mut_str(doc, setting_keys[i]),
+                if (!yyjson_equals_str(key, setting_keys[i]) &&
+                    !(i == SETTING_HIDE_MEMBERS_ONLY && yyjson_equals_str(key, "hide_member_videos"))) continue;
+                ok = yyjson_mut_obj_add(object, yyjson_val_mut_copy(doc, key),
                                       yyjson_val_mut_copy(doc, yyjson_obj_iter_get_val(key)));
                 break;
             }
@@ -994,6 +1003,14 @@ static yyjson_mut_val *setting_value(yyjson_mut_doc *doc, const TuiTubeConfig *c
         case SETTING_INFINITE: return yyjson_mut_bool(doc, cfg->infinite_scroll);
         case SETTING_METADATA: return yyjson_mut_bool(doc, cfg->show_extra_metadata);
         case SETTING_SINGLE_CLICK: return yyjson_mut_bool(doc, cfg->single_click_select);
+        case SETTING_HIDE_SHORTS: return yyjson_mut_bool(doc, cfg->hide_shorts);
+        case SETTING_FEED_HIDE_SHORTS: return yyjson_mut_bool(doc, cfg->feed_hide_shorts);
+        case SETTING_HIDE_MEMBERS_ONLY: return yyjson_mut_bool(doc, cfg->hide_members_only);
+        case SETTING_ORIGINAL_TITLES: return yyjson_mut_bool(doc, cfg->original_titles);
+        case SETTING_ALLOW_HDR: return yyjson_mut_bool(doc, cfg->allow_hdr);
+        case SETTING_REUSE_PLAYER: return yyjson_mut_bool(doc, cfg->reuse_player);
+        case SETTING_FEED_AGE: return yyjson_mut_str(doc, cfg->max_feed_age);
+        case SETTING_FEED_LIMIT: return yyjson_mut_int(doc, cfg->max_feed_videos_per_channel);
         default: return NULL;
     }
 }
@@ -1032,6 +1049,8 @@ bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
     yyjson_val *baseline = cfg->settings_baseline ? yyjson_doc_get_root(cfg->settings_baseline) : NULL;
     yyjson_mut_doc *values = yyjson_mut_doc_new(NULL);
     char *tokens[SETTING_COUNT] = {0};
+    const char *effective_keys[SETTING_COUNT];
+    memcpy(effective_keys, setting_keys, sizeof(effective_keys));
     bool ok = false;
     settings_error(error, cap, "Could not prepare or verify the settings edit.");
     if (!values) goto done;
@@ -1054,6 +1073,23 @@ bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
             snprintf(error, cap, "'%s' changed on disk. Restart TuiTube to reload it.", setting_keys[i]);
             goto done;
         }
+        if (i == SETTING_HIDE_MEMBERS_ONLY) {
+            yyjson_val *old_alias, *current_alias;
+            unsigned old_alias_count = count_setting(baseline, "hide_member_videos", &old_alias);
+            unsigned alias_count = count_setting(root, "hide_member_videos", &current_alias);
+            if (old_alias_count > 1 || alias_count > 1) {
+                settings_error(error, cap, "Remove duplicate 'hide_member_videos' entries and reload.");
+                goto done;
+            }
+            if (old_alias_count != alias_count || (old_alias && !yyjson_equals(old_alias, current_alias))) {
+                settings_error(error, cap, "'hide_member_videos' changed on disk. Restart TuiTube to reload it.");
+                goto done;
+            }
+            if (!current_count && alias_count) {
+                effective_keys[i] = "hide_member_videos";
+                current_count = alias_count;
+            }
+        }
         if (!current_count) missing |= 1u << i;
         tokens[i] = yyjson_mut_val_write(setting_value(values, cfg, i), 0, NULL);
         if (!tokens[i]) goto done;
@@ -1073,7 +1109,7 @@ bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
         p = skip_json_value(start, end);
         if (p <= start || p >= end) goto done;
         for (int i = 0; i < SETTING_COUNT; i++) {
-            if (tokens[i] && yyjson_equals_str(key, setting_keys[i])) {
+            if (tokens[i] && yyjson_equals_str(key, effective_keys[i])) {
                 if (!sb_append_n(out, copied, (size_t)(start - copied)) ||
                     !sb_append(out, tokens[i])) goto done;
                 copied = p;
@@ -1103,7 +1139,7 @@ bool config_edit_settings(const TuiTubeConfig *cfg, unsigned changed,
     for (int i = 0; i < SETTING_COUNT && ok; i++) {
         if (!tokens[i]) continue;
         yyjson_doc *value = yyjson_read(tokens[i], strlen(tokens[i]), 0);
-        yyjson_val *actual = yyjson_obj_get(yyjson_doc_get_root(verified), setting_keys[i]);
+        yyjson_val *actual = yyjson_obj_get(yyjson_doc_get_root(verified), effective_keys[i]);
         ok = value && yyjson_equals(actual, yyjson_doc_get_root(value));
         yyjson_doc_free(value);
     }
@@ -1162,7 +1198,7 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
     ConfigSaveResult result = CONFIG_SAVE_ERROR;
     StrBuf edited;
     sb_init(&edited);
-    char *raw = NULL, *source = NULL, *format = NULL;
+    char *raw = NULL, *source = NULL, *format = NULL, *age = NULL;
     yyjson_doc *baseline = NULL;
     size_t len = 2;
     if (!config_settings_plan(cfg, &latest, error, cap)) goto done;
@@ -1193,6 +1229,32 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
         }
         if (changed & (1u << SETTING_HISTORY)) values.save_history = pending->save_history;
         if (changed & (1u << SETTING_SPONSOR)) values.sponsorblock = pending->sponsorblock;
+    }
+    if (pending && (changed & (1u << SETTING_HIDE_SHORTS))) values.hide_shorts = pending->hide_shorts;
+    if (pending && (changed & (1u << SETTING_FEED_HIDE_SHORTS))) values.feed_hide_shorts = pending->feed_hide_shorts;
+    if (pending && (changed & (1u << SETTING_HIDE_MEMBERS_ONLY))) values.hide_members_only = pending->hide_members_only;
+    if (pending && (changed & (1u << SETTING_ORIGINAL_TITLES))) values.original_titles = pending->original_titles;
+    if (pending && (changed & (1u << SETTING_ALLOW_HDR))) values.allow_hdr = pending->allow_hdr;
+    if (pending && (changed & (1u << SETTING_REUSE_PLAYER))) values.reuse_player = pending->reuse_player;
+    if (changed & (1u << SETTING_FEED_LIMIT)) {
+        if (pending) values.max_feed_videos_per_channel = pending->max_feed_videos_per_channel;
+        if (values.max_feed_videos_per_channel < 1 || values.max_feed_videos_per_channel > 100) {
+            settings_error(error, cap, "Videos per Channel must be between 1 and 100.");
+            goto done;
+        }
+    }
+    if (changed & (1u << SETTING_FEED_AGE)) {
+        const char *input = pending ? pending->max_feed_age : cfg->max_feed_age;
+        if (!input || !tt_parse_age_seconds(input, &values.max_feed_age_sec)) {
+            settings_error(error, cap, "Feed Age Limit must be a positive duration.");
+            goto done;
+        }
+        age = tt_strdup(input);
+        if (!age) {
+            settings_error(error, cap, "Could not prepare the feed age.");
+            goto done;
+        }
+        values.max_feed_age = age;
     }
     if (!config_edit_settings(&values, changed, raw ? raw : "{}", len, &edited, error, cap)) goto done;
     yyjson_doc *saved = read_config_object(edited.data, edited.len);
@@ -1229,6 +1291,19 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
         cfg->has_video_format = values.has_video_format;
         format = NULL;
     }
+    if (age) {
+        free(cfg->max_feed_age);
+        cfg->max_feed_age = age;
+        cfg->max_feed_age_sec = values.max_feed_age_sec;
+        age = NULL;
+    }
+    cfg->hide_shorts = values.hide_shorts;
+    cfg->feed_hide_shorts = values.feed_hide_shorts;
+    cfg->hide_members_only = values.hide_members_only;
+    cfg->original_titles = values.original_titles;
+    cfg->allow_hdr = values.allow_hdr;
+    cfg->reuse_player = values.reuse_player;
+    cfg->max_feed_videos_per_channel = values.max_feed_videos_per_channel;
     cfg->save_history = values.save_history;
     cfg->sponsorblock = values.sponsorblock;
     free(cfg->source_path);
@@ -1243,6 +1318,7 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
     baseline = NULL;
     result = CONFIG_SAVE_OK;
 done:
+    free(age);
     free(format);
     yyjson_doc_free(baseline);
     free(source);

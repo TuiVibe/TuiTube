@@ -106,12 +106,25 @@ typedef enum {
 #define CONFIG_DEFAULT_SAVE_HISTORY true
 #define CONFIG_DEFAULT_SPONSORBLOCK SPONSORBLOCK_AUTO
 
+#define CONFIG_DEFAULT_HIDE_SHORTS false
+#define CONFIG_DEFAULT_FEED_HIDE_SHORTS false
+#define CONFIG_DEFAULT_HIDE_MEMBERS_ONLY true
+#define CONFIG_DEFAULT_ORIGINAL_TITLES true
+#define CONFIG_DEFAULT_ALLOW_HDR false
+#define CONFIG_DEFAULT_REUSE_PLAYER true
+#define CONFIG_DEFAULT_FEED_AGE "1 month"
+#define CONFIG_DEFAULT_FEED_LIMIT 15
+
 typedef enum {
     SETTING_THEME, SETTING_SCALE, SETTING_FONT, SETTING_THUMB, SETTING_FORMAT,
     SETTING_SPONSOR, SETTING_HISTORY, SETTING_INFINITE, SETTING_DIM,
     SETTING_METADATA, SETTING_SINGLE_CLICK,
+    SETTING_HIDE_SHORTS, SETTING_FEED_HIDE_SHORTS, SETTING_HIDE_MEMBERS_ONLY,
+    SETTING_ORIGINAL_TITLES, SETTING_ALLOW_HDR, SETTING_REUSE_PLAYER,
+    SETTING_FEED_AGE, SETTING_FEED_LIMIT,
     SETTING_COUNT
 } SettingField;
+_Static_assert(SETTING_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings field mask overflow");
 
 typedef struct {
     const char *source, *destination;
@@ -120,6 +133,11 @@ typedef struct {
 } ConfigSavePlan;
 
 typedef struct {
+    /* Borrowed inputs, consumed synchronously only for changed fields.
+     * Owned committed strings are copied before replacing the file. */
+    const char *max_feed_age;
+    int max_feed_videos_per_channel;
+    bool hide_shorts, feed_hide_shorts, hide_members_only, original_titles, allow_hdr, reuse_player;
     const char *video_format;
     SponsorBlockMode sponsorblock;
     bool save_history;
