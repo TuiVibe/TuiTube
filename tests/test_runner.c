@@ -2024,6 +2024,14 @@ static void test_ttf_family_name_parser(void) {
     assert(strcmp(fam, "\xF0\x9F\x8E\xB5" "A") == 0);
 }
 
+static bool binding_line_matches(const char *buffer, const char *line) {
+    size_t len = strlen(line);
+    assert(len && line[len - 1] == '\n');
+    for (const char *p = buffer; (p = strstr(p, line)) != NULL; p++)
+        if (p == buffer || p[-1] == '\n') return true;
+    return false;
+}
+
 static void test_mpv_overlay_section_close_win_and_bindings(void) {
     TuiTubeConfig cfg;
     config_init_defaults(&cfg);
@@ -2036,6 +2044,21 @@ static void test_mpv_overlay_section_close_win_and_bindings(void) {
     assert(sb.data != NULL);
     assert(strncmp(sb.data, "CLOSE_WIN quit\n", 15) == 0 ||
            strstr(sb.data, "\nCLOSE_WIN quit\n") != NULL);
+
+    const char *navigation[]={"Shift+F10", "F6", "Shift+F6", "TAB", "Shift+TAB", "UP", "DOWN", "HOME", "END"};
+    for(size_t i=0;i<sizeof(navigation)/sizeof(*navigation);i++) {
+        char line[128];
+        snprintf(line,sizeof(line),"%s%s script-binding tuitube/input\n",navigation[i],
+            (!strcmp(navigation[i],"UP") || !strcmp(navigation[i],"DOWN")) ? " repeatable" : "");
+        assert(binding_line_matches(sb.data,line));
+    }
+
+    const char *modified = "Shift+F6 script-binding tuitube/input\nShift+TAB script-binding tuitube/input\n";
+    assert(!binding_line_matches(modified, "F6 script-binding tuitube/input\n"));
+    assert(!binding_line_matches(modified, "TAB script-binding tuitube/input\n"));
+    assert(binding_line_matches(modified, "Shift+F6 script-binding tuitube/input\n"));
+    assert(binding_line_matches(modified, "Shift+TAB script-binding tuitube/input\n"));
+    assert(!binding_line_matches("UP script-binding tuitube/input\n", "UP repeatable script-binding tuitube/input\n"));
 
     /* Sanitization fallbacks */
     static const char *const invalid_cmds[] = {

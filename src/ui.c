@@ -153,6 +153,7 @@ typedef struct {
     Rect box;
     size_t count;
     ssize_t hover_idx;
+    size_t keyboard_idx;
 } CtxMenu;
 
 typedef struct {
@@ -254,6 +255,16 @@ struct UiState {
     int32_t ime_cursor_end;
 
     FocusZone focus_zone;
+    HitId focus_id;
+    ssize_t focus_link;
+    char focus_item_id[sizeof(((MediaItem *)0)->id)];
+    bool focus_invalidated;
+    bool restore_focus_pending;
+    bool keyboard_hints;
+    FocusZone modal_zone;
+    HitId modal_focus;
+    ssize_t modal_link;
+    char modal_item_id[sizeof(((MediaItem *)0)->id)];
     bool show_filters;
     SearchFilter filter;
 
@@ -326,6 +337,11 @@ struct UiState {
     size_t failed_count;
     size_t failed_cap;
 };
+
+static bool validate_focus(UiState *ui);
+static bool rect_inside(Rect r, Rect clip);
+static bool control_enabled(const UiState *ui, HitId id);
+static bool desc_link_visible(const UiState *ui, ssize_t link);
 
 static void detail_layout_cache_clear(UiState *ui) {
     if (!ui) return;
@@ -669,10 +685,53 @@ static void draw_download_progress_button(cairo_t *cr, const UiState *ui, Rect r
                    tp.fg, 1.0, 0.92, true, PANGO_ALIGN_LEFT, true);
 }
 
+static ColorRGBA opaque_over(ColorRGBA fg, ColorRGBA bg) {
+    double a = fg.a / 255.0;
+    ColorRGBA c = mix_color(bg, fg, a);
+    c.a = 255;
+    return c;
+}
+
+static double luminance(ColorRGBA c) {
+    double v[3] = {c.r / 255.0, c.g / 255.0, c.b / 255.0};
+    for (int i = 0; i < 3; i++) v[i] = v[i] <= 0.04045 ? v[i] / 12.92 : pow((v[i] + 0.055) / 1.055, 2.4);
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+
+static double color_contrast(ColorRGBA a, ColorRGBA b) {
+    double x = luminance(a), y = luminance(b);
+    return (fmax(x, y) + 0.05) / (fmin(x, y) + 0.05);
+}
+
+static ColorRGBA readable_color(const Theme *t, ColorRGBA accent, ColorRGBA surface, double ratio) {
+    ColorRGBA base = opaque_over(t->base.bg, (ColorRGBA){0, 0, 0, 255});
+    surface = opaque_over(surface, base);
+    for (int i = 0; i <= 32; i++) {
+        ColorRGBA c = mix_color(accent, t->text_normal.fg, i / 32.0);
+        c.a = 255;
+        if (color_contrast(c, surface) >= ratio) return c;
+    }
+    ColorRGBA black = {0, 0, 0, 255}, white = {255, 255, 255, 255};
+    return color_contrast(black, surface) > color_contrast(white, surface) ? black : white;
+}
+
+static void focus_outline(cairo_t *cr, const UiState *ui, Rect r, ColorRGBA bg) {
+    if (r.w <= 2 || r.h <= 2 || ui->show_help || ui->settings.mode != SETTINGS_CLOSED) return;
+    double x1, y1, x2, y2;
+    cairo_clip_extents(cr, &x1, &y1, &x2, &y2);
+    if (!rect_inside(r, (Rect){x1, y1, x2 - x1, y2 - y1})) return;
+    ColorRGBA color = readable_color(&ui->cfg->theme, ui->cfg->theme.text_normal.fg, bg, 3.0);
+    set_cairo_color(cr, color, 1.0);
+    cairo_set_line_width(cr, 2.0);
+    cairo_rectangle(cr, r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+    cairo_stroke(cr);
+}
+
 static void draw_button_ex(cairo_t *cr, const UiState *ui, Rect r,
                            UiIcon icon, const char *label, HitId id,
                            bool active, bool enabled, bool primary_cta) {
     if (r.w <= 1.0 || r.h <= 1.0) return;
+    enabled = enabled && control_enabled(ui, id);
     const Theme *t = &ui->cfg->theme;
     ThemePair tp = t->elem_normal;
     if (primary_cta) {
@@ -720,6 +779,10 @@ static void draw_button_ex(cairo_t *cr, const UiState *ui, Rect r,
         draw_text_line(cr, ui, label, r.x + 6.0, r.y, r.w - 12.0, r.h,
                        tp.fg, alpha, 0.92, active || primary_cta, PANGO_ALIGN_CENTER, true);
     }
+    const MediaItem *focused_item = ui_get_detail_item(ui);
+    bool same_item = id < HIT_ACT_PLAY || !ui->focus_item_id[0] ||
+                     (focused_item && !strcmp(focused_item->id, ui->focus_item_id));
+    if (same_item && ui->focus_id == id) focus_outline(cr, ui, r, tp.bg);
 }
 
 static double row_height(const UiState *ui) {
@@ -1071,6 +1134,10 @@ static void ime_sync_surrounding(UiState *ui, bool external_change) {
 
 static void set_focus_zone(UiState *ui, FocusZone zone) {
     if (!ui) return;
+    ui->focus_invalidated = false;
+    ui->focus_id = zone == FOCUS_SEARCH ? HIT_SEARCH_BOX :
+                   zone == FOCUS_LIST ? HIT_LIST_AREA : HIT_DETAIL_DESCRIPTION;
+    ui->focus_link = -1;
     FocusZone prev = ui->focus_zone;
     if (zone != FOCUS_DETAIL && ui->text_selection_field != TEXT_SELECTION_NONE)
         detail_selection_clear_state(ui);
@@ -1110,6 +1177,8 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
         return NULL;
     }
     ui->focus_zone = FOCUS_SEARCH;
+    ui->focus_id = HIT_SEARCH_BOX;
+    ui->focus_link = -1;
     media_list_init(&ui->list);
     snprintf(ui->status_text, sizeof(ui->status_text), "Ready");
 
@@ -1129,6 +1198,16 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
 
 static void desc_links_reset(UiState *ui) {
     if (!ui) return;
+    if (ui->modal_focus == HIT_DESC_LINK) {
+        ui->modal_link = -1;
+        ui->modal_focus = HIT_SEARCH_BOX;
+        ui->modal_zone = FOCUS_SEARCH;
+    }
+    ui->focus_link = -1;
+    if (ui->focus_id == HIT_DESC_LINK) {
+        ui->focus_id = HIT_DETAIL_DESCRIPTION;
+        ui->focus_invalidated = true;
+    }
     ui->desc_link_count = 0;
     ui->desc_link_rect_count = 0;
     ui->desc_link_cache_w = 0.0;
@@ -1230,6 +1309,7 @@ void ui_set_status(UiState *ui, const char *fmt, ...) {
 }
 
 static void sync_detail_from_selection(UiState *ui) {
+    ui->has_last_layout = false;
     detail_layout_cache_clear(ui);
     detail_selection_clear_state(ui);
     desc_links_reset(ui);
@@ -1298,6 +1378,7 @@ void ui_set_detail_item(UiState *ui, const MediaItem *detail) {
         return;
     }
 
+    ui->has_last_layout = false;
     detail_layout_cache_clear(ui);
     detail_selection_clear_state(ui);
     desc_links_reset(ui);
@@ -1457,6 +1538,16 @@ static void clamp_list_scroll(UiState *ui, const Layout *L) {
 
 void ui_restore_list_state(UiState *ui, MediaList *restored, ssize_t selected_idx, double scroll_y) {
     if (!ui || !restored) return;
+    if (ui->modal_focus == HIT_DESC_LINK) {
+        ui->modal_link = -1;
+        ui->modal_focus = HIT_SEARCH_BOX;
+        ui->modal_zone = FOCUS_SEARCH;
+    }
+    ui->focus_link = -1;
+    if (ui->focus_id == HIT_DESC_LINK) {
+        ui->focus_id = HIT_DETAIL_DESCRIPTION;
+        ui->focus_invalidated = true;
+    }
     ui->desc_link_count = 0;
     ui->desc_link_rect_count = 0;
     free(ui->desc_link_cache_text);
@@ -1532,6 +1623,19 @@ static const char *autoplay_label(const UiState *ui) {
     return ui->cfg->autoplay ? "Autoplay: On" : "Autoplay: Off";
 }
 
+static const char *primary_label(const MediaItem *item) {
+    return item->kind == ITEM_VIDEO ? "Play" :
+           item->kind == ITEM_CHANNEL ? "Open channel" : "Open playlist";
+}
+
+static const char *favorite_label(const UiState *ui, const MediaItem *item) {
+    const char *id = item->kind == ITEM_VIDEO ? item->author_id : item->id;
+    bool saved = id && favlist_contains(ui->favs, id);
+    return item->kind == ITEM_PLAYLIST ?
+        (saved ? "Unfavorite playlist" : "Favorite playlist") :
+        (saved ? "Unfavorite channel" : "Favorite channel");
+}
+
 static void compute_right_action_rects(const UiState *ui, const Layout *L, const MediaItem *item,
                                        double top_y, Rect *play_r, Rect *autoplay_r,
                                        Rect *playlist_r, Rect *dl_r,
@@ -1544,7 +1648,7 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
     double x = rx;
     double gap = SP_SM;
 
-    const char *play_lbl = (item->kind == ITEM_VIDEO) ? "Play" : "Open";
+    const char *play_lbl = primary_label(item);
     double w_play = measure_btn_width(ui, true, play_lbl, 76.0);
     *play_r = (Rect){x, y, w_play, bh};
     x += w_play + gap;
@@ -1563,7 +1667,7 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
     }
 
     if (item->kind == ITEM_PLAYLIST) {
-        double w_pll = measure_btn_width(ui, true, "Play", 76.0);
+        double w_pll = measure_btn_width(ui, true, "Play playlist", 76.0);
         if (x + w_pll > rx + rw) { x = rx; y += bh + gap; }
         *playlist_r = (Rect){x, y, w_pll, bh};
         x += w_pll + gap;
@@ -1611,9 +1715,7 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
 
     if (item->kind == ITEM_CHANNEL || item->kind == ITEM_PLAYLIST ||
         (item->author_id && item->author_id[0])) {
-        const char *fid = (item->kind == ITEM_VIDEO) ? item->author_id : item->id;
-        bool is_fav = fid && favlist_contains(ui->favs, fid);
-        const char *flbl = is_fav ? "Favorited" : "Fav";
+        const char *flbl = favorite_label(ui, item);
         double w_fav = measure_btn_width(ui, true, flbl, 76.0);
         if (x + w_fav > rx + rw) { x = rx; y += bh + gap; }
         *fav_r = (Rect){x, y, w_fav, bh};
@@ -1652,6 +1754,16 @@ static void desc_links_sync(UiState *ui, const char *desc) {
     if (!ui) return;
     if (!desc) desc = "";
     if (ui->desc_link_cache_text && strcmp(ui->desc_link_cache_text, desc) == 0) return;
+    if (ui->modal_focus == HIT_DESC_LINK) {
+        ui->modal_link = -1;
+        ui->modal_focus = HIT_SEARCH_BOX;
+        ui->modal_zone = FOCUS_SEARCH;
+    }
+    ui->focus_link = -1;
+    if (ui->focus_id == HIT_DESC_LINK) {
+        ui->focus_id = HIT_DETAIL_DESCRIPTION;
+        ui->focus_invalidated = true;
+    }
     free(ui->desc_link_cache_text);
     ui->desc_link_cache_text = tt_strdup(desc);
     ui->desc_link_count = tt_find_url_spans(desc, ui->desc_link_spans,
@@ -1666,7 +1778,8 @@ static PangoAttrList *desc_links_attrs(const UiState *ui) {
     if (!ui || ui->desc_link_count == 0) return NULL;
     PangoAttrList *attrs = pango_attr_list_new();
     if (!attrs) return NULL;
-    ColorRGBA accent = ui->cfg->theme.elem_selected.bg;
+    ColorRGBA accent = readable_color(&ui->cfg->theme, ui->cfg->theme.elem_selected.bg,
+                                      ui->cfg->theme.text_normal.bg, 4.5);
     for (size_t i = 0; i < ui->desc_link_count; i++) {
         TtTextSpan span = ui->desc_link_spans[i];
         PangoAttribute *u = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
@@ -2237,14 +2350,14 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
                                &L->act_fav, &L->act_copy, &desc_y);
 
     draw_button_ex(cr, ui, L->act_play, ICON_PLAY,
-                   item->kind == ITEM_VIDEO ? "Play" : "Open",
+                   primary_label(item),
                    HIT_ACT_PLAY, false, true, true);
     if (L->act_autoplay.w > 0) {
         draw_button_ex(cr, ui, L->act_autoplay, ICON_NONE, autoplay_label(ui),
                        HIT_ACT_AUTOPLAY, ui->cfg->autoplay, true, false);
     }
     if (L->act_playlist.w > 0) {
-        draw_button_ex(cr, ui, L->act_playlist, ICON_PLAYLIST, "Play",
+        draw_button_ex(cr, ui, L->act_playlist, ICON_PLAYLIST, "Play playlist",
                        HIT_ACT_PLAYLIST, false, true, false);
     }
     if (L->act_download.w > 0) {
@@ -2261,6 +2374,9 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
                 snprintf(dl_lbl, sizeof(dl_lbl), "Downloading...");
             }
             draw_download_progress_button(cr, ui, L->act_download, dl_lbl, dl_prog);
+            if (ui->focus_id == HIT_ACT_DOWNLOAD &&
+                (!ui->focus_item_id[0] || !strcmp(ui->focus_item_id, item->id)))
+                focus_outline(cr, ui, L->act_download, t->elem_normal.bg);
         } else {
             draw_button_ex(cr, ui, L->act_download, ICON_DOWNLOAD,
                            "Download", HIT_ACT_DOWNLOAD, false, true, false);
@@ -2279,7 +2395,7 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
         bool is_fav = fid && favlist_contains(ui->favs, fid);
         draw_button_ex(cr, ui, L->act_fav,
                        is_fav ? ICON_STAR_FILLED : ICON_STAR,
-                       is_fav ? "Favorited" : "Fav",
+                       favorite_label(ui, item),
                        HIT_ACT_FAVORITE, is_fav, true, false);
     }
     draw_button_ex(cr, ui, L->act_copy, ICON_COPY, "Copy URL",
@@ -2289,10 +2405,10 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     double desc_h = (rp.y + rp.h - SP_SM) - desc_y;
     L->desc_area = (Rect){rp.x + pad, desc_y, cw, desc_h > 0 ? desc_h : 0};
     if (desc_h > 10.0) {
-        if (ui->focus_zone == FOCUS_DETAIL) {
+        if (ui->focus_zone == FOCUS_DETAIL && (ui->focus_id == HIT_DETAIL_DESCRIPTION || ui->focus_id == HIT_NONE)) {
             Rect fr = {L->desc_area.x - 4.0, L->desc_area.y - 2.0, L->desc_area.w + 8.0, L->desc_area.h + 4.0};
             draw_rounded_rect(cr, fr, 6.0);
-            set_cairo_color(cr, t->elem_selected.bg, 0.9);
+            set_cairo_color(cr, readable_color(t, t->text_normal.fg, t->text_normal.bg, 3), 1.0);
             cairo_set_line_width(cr, 2.0);
             cairo_stroke(cr);
         }
@@ -2315,6 +2431,14 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
             cairo_move_to(cr, L->desc_area.x, L->desc_area.y - ui->desc_scroll_y);
             pango_cairo_show_layout(cr, dl);
             cairo_new_path(cr);
+            if (ui->focus_id == HIT_DESC_LINK && ui->focus_link >= 0) {
+                for (size_t j = 0; j < ui->desc_link_rect_count; j++) {
+                    TtLinkRect r = ui->desc_link_rects[j];
+                    if (r.link == (size_t)ui->focus_link)
+                        focus_outline(cr, ui, (Rect){L->desc_area.x + r.rect.x,
+                            L->desc_area.y + r.rect.y - ui->desc_scroll_y, r.rect.w, r.rect.h}, t->text_normal.bg);
+                }
+            }
             cairo_restore(cr);
 
             if (ui->desc_max_scroll > 0.0) {
@@ -2351,7 +2475,7 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     draw_rounded_rect(cr, sb, 6.0);
     set_cairo_color(cr, t->text_normal.bg, 1.0);
     cairo_fill_preserve(cr);
-    set_cairo_color(cr, focused ? t->elem_selected.bg : t->base.fg, focused ? 1.0 : 0.35);
+    set_cairo_color(cr, focused ? readable_color(t, t->text_normal.fg, t->text_normal.bg, 3) : t->base.fg, focused ? 1.0 : 0.35);
     cairo_set_line_width(cr, focused ? 2.0 : 1.0);
     cairo_stroke(cr);
 
@@ -2515,6 +2639,9 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
         draw_icon(cr, ICON_CLEAR,
                   (Rect){cr_btn.x + (cr_btn.w - csz) * 0.5, cr_btn.y + (cr_btn.h - csz) * 0.5, csz, csz},
                   hot ? t->elem_hover.fg : t->base.fg, hot ? 1.0 : 0.75);
+        if (ui->focus_id == HIT_BTN_SEARCH_CLEAR)
+            focus_outline(cr, ui, cr_btn, hot ? (ui->pressed_id == HIT_BTN_SEARCH_CLEAR ?
+                t->elem_pressed.bg : t->elem_hover.bg) : t->text_normal.bg);
     }
 }
 
@@ -2560,18 +2687,19 @@ static void render_empty_or_error_list(UiState *ui, cairo_t *cr, const Layout *L
     char tip1[96] = {0}, tip2[96] = {0}, tip3[96] = {0}, tip4[96] = {0};
 
     if (ui->view_kind == UI_VIEW_FAVORITES) {
-        title = "No Favorites Yet";
-        sub = "Select a channel or video and click Fav to bookmark it here.";
+        title = "No favorite channels or playlists";
+        sub = "Select an item and favorite its channel or playlist.";
     } else if (ui->view_kind == UI_VIEW_HISTORY) {
         title = ui->search_len ? "No Matching History" : "Watch History is Empty";
         sub = ui->search_len ? "Try a different title or channel."
-                             : "Videos you play will be recorded here automatically.";
+                             : ui->cfg->save_history ? "Videos you play will be recorded here automatically."
+                             : "Saving history is off. Enable it in Settings.";
     } else if (ui->view_kind == UI_VIEW_SEARCH) {
         title = "No Results Found";
         sub = "Try different keywords or adjust your Search Filters.";
     } else if (ui->view_kind == UI_VIEW_FEED) {
         title = "No Recent Feed Videos";
-        sub = "Add favorite channels or check max_feed_age in config.";
+        sub = "Feed uses favorite channels/playlists. Adjust Feed Age Limit in Settings.";
     } else {
         char k_search[24], k_feed[24], k_fav[24], k_help[24];
         if (!config_format_action_shortcut(ui->cfg, ACT_FOCUS_SEARCH_INPUT, k_search, sizeof(k_search)))
@@ -2762,6 +2890,70 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
     m->open = true;
 }
 
+static void region_shortcuts(const UiState *ui, char *out, size_t cap) {
+    bool forward = config_match_keybinding(ui->cfg, 0, XKB_KEY_F6) == ACT_NONE;
+    bool reverse = config_match_keybinding(ui->cfg, TT_MOD_SHIFT, XKB_KEY_F6) == ACT_NONE;
+    snprintf(out, cap, "%s%s%s", forward ? "F6" : "", forward && reverse ? " / " : "",
+             reverse ? "Shift+F6" : "");
+}
+
+static void menu_shortcuts(const UiState *ui, char *out, size_t cap) {
+    snprintf(out, cap, "Right-Click%s", config_match_keybinding(ui->cfg, TT_MOD_SHIFT,
+        XKB_KEY_F10) == ACT_NONE ? " / Shift+F10" : "");
+}
+
+static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) {
+    *action = ACT_NONE;
+    switch (id) {
+        case HIT_BTN_BACK: *action = ACT_NAV_BACK; return "Back";
+        case HIT_SEARCH_BOX: *action = ACT_FOCUS_SEARCH_INPUT; return "Search input";
+        case HIT_BTN_SEARCH_CLEAR: return "Clear search";
+        case HIT_BTN_GO: return ui->view_kind == UI_VIEW_HISTORY ? "Search YouTube" : "Search";
+        case HIT_BTN_FILTERS: return "Search filters";
+        case HIT_BTN_FEED: *action = ACT_SHOW_FEED; return "Feed";
+        case HIT_BTN_FAVS: *action = ACT_SHOW_FAVORITES; return "Favorites — channels and playlists";
+        case HIT_BTN_HISTORY: *action = ACT_SHOW_HISTORY; return "Watch history";
+        case HIT_BTN_HELP: *action = ACT_TOGGLE_HELP; return "Help";
+        case HIT_BTN_SETTINGS: return "Settings";
+        case HIT_BTN_SORT: return "Sort results";
+        case HIT_BTN_TYPE: return "Result type";
+        case HIT_BTN_LIVE: return "Live filter";
+        case HIT_BTN_CHAN_VIDEOS: return "Channel videos";
+        case HIT_BTN_CHAN_LIVE: return "Channel live streams";
+        case HIT_BTN_NEXT_PAGE: *action = ACT_NEXT_PAGE; return "Next page";
+        case HIT_BTN_RETRY: return "Retry";
+        case HIT_LIST_AREA: {
+            static char hint[160];
+            char regions[48], menu[48];
+            region_shortcuts(ui, regions, sizeof(regions));
+            menu_shortcuts(ui, menu, sizeof(menu));
+            snprintf(hint, sizeof(hint), "Results%s%s — %s menu", regions[0] ? " — " : "",
+                     regions, menu);
+            return hint;
+        }
+        case HIT_DETAIL_DESCRIPTION: return "Description — arrows scroll";
+        case HIT_DESC_LINK: return "Open description URL";
+        case HIT_ACT_AUTOPLAY: return "Autoplay";
+        case HIT_ACT_PLAYLIST: *action = ACT_PLAY_PLAYLIST; return "Play playlist";
+        case HIT_ACT_DOWNLOAD: *action = ACT_DOWNLOAD_VIDEO; return "Download";
+        case HIT_ACT_CHANNEL: *action = ACT_VIEW_USER_VIDEOS; return "Channel";
+        case HIT_ACT_RECOMMENDED: *action = ACT_VIEW_RECOMMENDED_VIDEOS; return "Recommended";
+        case HIT_ACT_COPY_URL: *action = ACT_COPY_VIDEO_URL; return "Copy URL";
+        case HIT_ACT_PLAY: { *action = ACT_PLAY_VIDEO; const MediaItem *it = ui_get_detail_item(ui); return it ? primary_label(it) : NULL; }
+        case HIT_ACT_FAVORITE: {
+            *action = ACT_ADD_FAVORITES;
+            const MediaItem *it = ui_get_detail_item(ui);
+            return it ? favorite_label(ui, it) : NULL;
+        }
+        default: return NULL;
+    }
+}
+
+static const char *current_control_hint(const UiState *ui, KeyAction *action) {
+    const char *hint = control_hint(ui, ui->keyboard_hints ? ui->focus_id : ui->hover_id, action);
+    return hint ? hint : control_hint(ui, ui->focus_id, action);
+}
+
 static void render_ctx_menu(const UiState *ui, cairo_t *cr) {
     const CtxMenu *m = &ui->ctx_menu;
     if (!m->open || m->count == 0) return;
@@ -2790,13 +2982,14 @@ static void render_ctx_menu(const UiState *ui, cairo_t *cr) {
             cairo_stroke(cr);
         }
         Rect r = m->item_rects[i];
-        bool hot = ((ssize_t)i == m->hover_idx);
+        bool hot = ((ssize_t)i == m->hover_idx || i == m->keyboard_idx);
         ThemePair tp = hot ? t->elem_hover : t->elem_normal;
         if (hot) {
             draw_rounded_rect(cr, r, 5.0);
             set_cairo_color(cr, tp.bg, 1.0);
             cairo_fill(cr);
         }
+        if (i == m->keyboard_idx) focus_outline(cr, ui, r, tp.bg);
         draw_icon(cr, m->icons[i],
                   (Rect){r.x + SP_SM, r.y + (r.h - isz) * 0.5, isz, isz},
                   tp.fg, hot ? 1.0 : 0.85);
@@ -3371,9 +3564,10 @@ static void render_help_modal(UiState *ui, cairo_t *cr, Layout *L) {
         {ACT_TOGGLE_HELP, "F1 / ?", "Toggle this shortcut guide"},
         {ACT_QUIT, "Ctrl+Q", "Quit TuiTube"},
         {ACT_NONE, "j / k / Up / Down", "Move list selection (or scroll details)"},
-        {ACT_NONE, "Tab / Shift+Tab", "Cycle focus: Search / List / Detail"},
+        {ACT_NONE, "Tab / Shift+Tab", "Visit controls, results and description links"},
+        {ACT_NONE, "F6 / Shift+F6", "Cycle regions: Search / List / Detail"},
         {ACT_NONE, "Shift+Up / Down", "Scroll description while in List"},
-        {ACT_NONE, "Right-Click", "Open item context menu"},
+        {ACT_NONE, "Right-Click / Shift+F10", "Open item menu (arrows, Enter, Escape)"},
         {ACT_NONE, "Escape", "Close overlay or leave search box"},
     };
 
@@ -3399,7 +3593,12 @@ static void render_help_modal(UiState *ui, cairo_t *cr, Layout *L) {
                 else snprintf(kbuf, sizeof(kbuf), "(unbound)");
             }
         } else {
-            snprintf(kbuf, sizeof(kbuf), "%s", rows[i].fallback_key);
+            if (!strcmp(rows[i].fallback_key, "F6 / Shift+F6")) {
+                region_shortcuts(ui, kbuf, sizeof(kbuf));
+                if (!kbuf[0]) snprintf(kbuf, sizeof(kbuf), "(unbound)");
+            } else if (!strcmp(rows[i].fallback_key, "Right-Click / Shift+F10")) {
+                menu_shortcuts(ui, kbuf, sizeof(kbuf));
+            } else snprintf(kbuf, sizeof(kbuf), "%s", rows[i].fallback_key);
         }
 
         text[i].key = help_text_layout(cr, ui, kbuf, key_w - 2.0 * inset, 1.20, true);
@@ -3792,10 +3991,10 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
         render_empty_or_error_list(ui, cr, &L);
     }
 
-    if (ui->focus_zone == FOCUS_LIST) {
+    if (ui->focus_zone == FOCUS_LIST && (ui->focus_id == HIT_LIST_AREA || ui->focus_id == HIT_NONE)) {
         Rect fr = {L.list_area.x + 1.0, L.list_area.y + 1.0,
                    L.list_area.w - 2.0, L.list_area.h - 2.0};
-        set_cairo_color(cr, t->elem_selected.bg, 0.90);
+        set_cairo_color(cr, readable_color(t, t->text_normal.fg, t->text_normal.bg, 3), 1.0);
         cairo_set_line_width(cr, 2.0);
         cairo_rectangle(cr, fr.x, fr.y, fr.w, fr.h);
         cairo_stroke(cr);
@@ -3841,10 +4040,17 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
         snprintf(right_info, sizeof(right_info), "%zu items", ui->list.count);
     }
 
+    KeyAction hint_action;
+    const char *hint = current_control_hint(ui, &hint_action);
+    if (hint) {
+        char shortcut[32] = {0};
+        bool bound = hint_action != ACT_NONE && config_format_action_shortcut(ui->cfg, hint_action, shortcut, sizeof(shortcut));
+        snprintf(right_info, sizeof(right_info), "%s%s%s", hint, bound ? " — " : "", bound ? shortcut : "");
+    }
     double rw_info = 0.0;
     if (right_info[0]) {
         measure_text_size(ui, right_info, 0.85, PANGO_WEIGHT_NORMAL, &rw_info, NULL);
-        rw_info += SP_MD;
+        rw_info = fmin(rw_info + SP_MD, st.w * 0.55);
         draw_text_line(cr, ui, right_info, st.w - rw_info - SP_SM, st.y, rw_info, st.h,
                        t->elem_normal.fg, 0.78, 0.85, false, PANGO_ALIGN_RIGHT, true);
     }
@@ -3903,6 +4109,14 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
 
     ui->last_layout = L;
     ui->has_last_layout = true;
+    if (ui->restore_focus_pending && !ui->show_help && ui->settings.mode == SETTINGS_CLOSED) {
+        ui->restore_focus_pending = false;
+        HitId previous = ui->focus_id;
+        ssize_t link = ui->focus_link;
+        validate_focus(ui);
+        if (previous != ui->focus_id || link != ui->focus_link)
+            wayland_request_redraw(ui->wl);
+    }
 
     cairo_restore(cr);
 }
@@ -3990,14 +4204,14 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
         if (pt_in_rect(x, y, L->detail_thumb)) return HIT_DETAIL_THUMB;
         if (pt_in_rect(x, y, L->detail_author)) return HIT_DETAIL_AUTHOR;
         if (pt_in_rect(x, y, L->detail_title) && ui_get_detail_item(ui)) return HIT_DETAIL_TITLE;
-        if (pt_in_rect(x, y, L->act_play)) return HIT_ACT_PLAY;
-        if (pt_in_rect(x, y, L->act_autoplay)) return HIT_ACT_AUTOPLAY;
-        if (pt_in_rect(x, y, L->act_playlist)) return HIT_ACT_PLAYLIST;
-        if (pt_in_rect(x, y, L->act_download)) return HIT_ACT_DOWNLOAD;
-        if (pt_in_rect(x, y, L->act_channel)) return HIT_ACT_CHANNEL;
-        if (pt_in_rect(x, y, L->act_recommended)) return HIT_ACT_RECOMMENDED;
-        if (pt_in_rect(x, y, L->act_fav)) return HIT_ACT_FAVORITE;
-        if (pt_in_rect(x, y, L->act_copy)) return HIT_ACT_COPY_URL;
+        if (rect_inside(L->act_play, L->right_pane) && pt_in_rect(x, y, L->act_play)) return HIT_ACT_PLAY;
+        if (rect_inside(L->act_autoplay, L->right_pane) && pt_in_rect(x, y, L->act_autoplay)) return HIT_ACT_AUTOPLAY;
+        if (rect_inside(L->act_playlist, L->right_pane) && pt_in_rect(x, y, L->act_playlist)) return HIT_ACT_PLAYLIST;
+        if (rect_inside(L->act_download, L->right_pane) && pt_in_rect(x, y, L->act_download)) return HIT_ACT_DOWNLOAD;
+        if (rect_inside(L->act_channel, L->right_pane) && pt_in_rect(x, y, L->act_channel)) return HIT_ACT_CHANNEL;
+        if (rect_inside(L->act_recommended, L->right_pane) && pt_in_rect(x, y, L->act_recommended)) return HIT_ACT_RECOMMENDED;
+        if (rect_inside(L->act_fav, L->right_pane) && pt_in_rect(x, y, L->act_fav)) return HIT_ACT_FAVORITE;
+        if (rect_inside(L->act_copy, L->right_pane) && pt_in_rect(x, y, L->act_copy)) return HIT_ACT_COPY_URL;
         if (ui->desc_max_scroll > 0.0 && pt_in_rect(x, y, L->desc_scrollbar)) {
             return HIT_DESC_SCROLLBAR;
         }
@@ -4104,6 +4318,8 @@ static int settings_hit(UiState *ui, double x, double y);
 
 void ui_on_pointer_motion(void *ctx, double x, double y) {
     UiState *ui = ctx;
+    if (ui->keyboard_hints) wayland_request_redraw(ui->wl);
+    ui->keyboard_hints = false;
     double sc = config_effective_ui_scale(ui->cfg);
     double lx = x / sc;
     double ly = y / sc;
@@ -4165,6 +4381,8 @@ void ui_on_pointer_motion(void *ctx, double x, double y) {
             if (rel < 0.0) rel = 0.0;
             if (rel > 1.0) rel = 1.0;
             ui->desc_scroll_y = rel * ui->desc_max_scroll;
+            if (ui->focus_id == HIT_DESC_LINK && !desc_link_visible(ui, ui->focus_link))
+                set_focus_zone(ui, FOCUS_SEARCH);
             wayland_request_redraw(ui->wl);
         }
         return;
@@ -4236,6 +4454,23 @@ static void copy_item_field_from(UiState *ui, const MediaItem *it, int which) {
 
 static void copy_item_field(UiState *ui, int which) {
     copy_item_field_from(ui, ui_get_detail_item(ui), which);
+}
+
+static bool desc_link_visible(const UiState *ui, ssize_t link) {
+    if (!ui->has_last_layout || link < 0) return false;
+    Layout l; compute_layout(ui, &l);
+    const MediaItem *it = ui_get_detail_item(ui);
+    const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
+    if (l.desc_area.h <= 10.0 || !desc || !ui->desc_link_cache_text ||
+        strcmp(desc, ui->desc_link_cache_text) ||
+        desc_link_cache_needs_measure(ui, desc_text_width(ui, &l))) return false;
+    Rect clip = {0, ui->desc_scroll_y, desc_text_width(ui, &l), l.desc_area.h};
+    for (size_t i = 0; i < ui->desc_link_rect_count; i++) {
+        TtLinkRect r = ui->desc_link_rects[i];
+        Rect span = {r.rect.x, r.rect.y, r.rect.w, r.rect.h};
+        if (r.link == (size_t)link && span.w > 2 && span.h > 2 && rect_inside(span, clip)) return true;
+    }
+    return false;
 }
 
 static void open_desc_link_index(UiState *ui, ssize_t link_index) {
@@ -4418,6 +4653,15 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
     size_t index = ui->list.count;
     const MediaItem *item = ctx_target_item(ui, &index);
     if (!item && act != CTX_ACT_COPY_SELECTION) return;
+    bool needs_detail = act == CTX_ACT_PLAYLIST || act == CTX_ACT_DOWNLOAD ||
+        act == CTX_ACT_CHANNEL || act == CTX_ACT_RECOMMENDED || act == CTX_ACT_FAVORITE;
+    if (needs_detail && !ui->ctx_menu.detail) {
+        if (ui->selected_idx < 0 || (size_t)ui->selected_idx != index) return;
+        sync_detail_from_selection(ui);
+        item = ui_get_detail_item(ui);
+        if (!item || strcmp(item->id, ui->ctx_menu.video_id)) return;
+    }
+
     switch (act) {
         case CTX_ACT_PLAY:
             if (index < ui->list.count && ui->cbs.on_activate_item)
@@ -4510,18 +4754,35 @@ static void ime_commit_preedit_locally(UiState *ui) {
     free(tmp);
 }
 
+static void save_modal_focus(UiState *ui) {
+    ui->modal_zone = ui->focus_zone;
+    ui->modal_focus = ui->focus_id;
+    ui->modal_link = ui->focus_link;
+    snprintf(ui->modal_item_id, sizeof(ui->modal_item_id), "%s", ui->focus_item_id);
+}
+
+static void restore_modal_focus(UiState *ui) {
+    set_focus_zone(ui, ui->modal_zone);
+    ui->focus_id = ui->modal_focus;
+    ui->focus_link = ui->modal_link;
+    snprintf(ui->focus_item_id, sizeof(ui->focus_item_id), "%s", ui->modal_item_id);
+    ui->restore_focus_pending = !ui->has_last_layout;
+    if (!ui->restore_focus_pending) validate_focus(ui);
+    wayland_request_redraw(ui->wl);
+}
+
 static void toggle_help_modal(UiState *ui, bool open) {
     ui->show_help = open;
     if (open) {
+        save_modal_focus(ui);
         ui->help_scroll_y = 0.0;
         ui->help_max_scroll = 0.0;
         ui->help_body_height = 0.0;
         ui->ctx_menu.open = false;
         ime_clear_preedit(ui);
         wayland_ime_set_enabled(ui->wl, false);
-    } else if (ui->focus_zone == FOCUS_SEARCH) {
-        wayland_ime_set_enabled(ui->wl, true);
-        ime_sync_surrounding(ui, true);
+    } else {
+        restore_modal_focus(ui);
     }
 }
 
@@ -4554,6 +4815,7 @@ static void settings_open(UiState *ui) {
         return;
     }
     bool theme_locked = config_settings_theme_locked(cfg);
+    save_modal_focus(ui);
     ui->settings = (SettingsPanel){
         .mode = SETTINGS_PREVIEW, .palette = cfg->theme,
         .list_scroll = ui->list_scroll_y, .desc_scroll = ui->desc_scroll_y,
@@ -4611,7 +4873,7 @@ static void settings_close(UiState *ui, bool restore) {
     sb_free(&s->message);
     g_clear_object(&s->message_layout);
     *s = (SettingsPanel){0};
-    set_focus_zone(ui, ui->focus_zone);
+    restore_modal_focus(ui);
 }
 
 static void settings_scroll(UiState *ui, double delta) {
@@ -5028,9 +5290,299 @@ static void settings_key(UiState *ui, uint32_t mods, xkb_keysym_t sym, const cha
     }
 }
 
+typedef struct { HitId id; Rect rect; ssize_t link; } FocusTarget;
+
+static bool rect_inside(Rect r, Rect clip) {
+    return r.w > 1 && r.h > 1 && r.x >= clip.x && r.y >= clip.y &&
+           r.x + r.w <= clip.x + clip.w && r.y + r.h <= clip.y + clip.h;
+}
+
+static bool control_enabled(const UiState *ui, HitId id) {
+    const MediaItem *it = ui_get_detail_item(ui);
+    switch (id) {
+        case HIT_BTN_BACK: return ui->can_go_back && ui->cbs.on_navigate_back;
+        case HIT_BTN_GO: return ui->cbs.on_search != NULL;
+        case HIT_BTN_FEED: return ui->cbs.on_show_feed != NULL;
+        case HIT_BTN_FAVS: return ui->cbs.on_show_favorites != NULL;
+        case HIT_BTN_HISTORY: return ui->cbs.on_show_history != NULL;
+        case HIT_BTN_CHAN_VIDEOS: case HIT_BTN_CHAN_LIVE: return ui->cbs.on_switch_channel_tab != NULL;
+        case HIT_BTN_NEXT_PAGE: return !ui->loading_more && ui->cbs.on_next_page;
+        case HIT_BTN_RETRY: return ui->cbs.on_retry != NULL;
+        case HIT_ACT_PLAY: return it && it->id[0] && ui->cbs.on_activate_item && ui->selected_idx >= 0 &&
+            (size_t)ui->selected_idx < ui->list.count && !strcmp(ui->list.items[ui->selected_idx].id, it->id);
+        case HIT_ACT_AUTOPLAY: return it && it->kind == ITEM_VIDEO && it->id[0] && ui->cbs.on_toggle_autoplay;
+        case HIT_ACT_PLAYLIST: return it && it->kind == ITEM_PLAYLIST && it->id[0] && ui->cbs.on_play_playlist;
+        case HIT_ACT_DOWNLOAD: return it && it->kind == ITEM_VIDEO && it->id[0] && ui->cbs.on_download_video && !player_get_download_progress(it->id, NULL);
+        case HIT_ACT_CHANNEL: return it && ui->cbs.on_view_channel && (it->kind == ITEM_CHANNEL ? it->id[0] : it->author_id && it->author_id[0]);
+        case HIT_ACT_RECOMMENDED: return it && it->kind == ITEM_VIDEO && it->id[0] && ui->cbs.on_view_recommended;
+        case HIT_ACT_FAVORITE: return it && ui->cbs.on_toggle_favorite && (it->kind == ITEM_VIDEO ? it->author_id && it->author_id[0] : it->id[0]);
+        case HIT_ACT_COPY_URL: return it && it->id[0];
+        default: return true;
+    }
+}
+
+static size_t focus_targets_mode(UiState *ui, FocusTarget *out, bool include_disabled) {
+    Layout l;
+    compute_layout(ui, &l);
+    const MediaItem *current = ui_get_detail_item(ui);
+    if (current && l.act_play.h > 0) {
+        double next_y;
+        compute_right_action_rects(ui, &l, current, l.act_play.y,
+            &l.act_play, &l.act_autoplay, &l.act_playlist, &l.act_download,
+            &l.act_channel, &l.act_recommended, &l.act_fav, &l.act_copy, &next_y);
+        l.desc_area.y = next_y;
+        l.desc_area.h = fmax(0, l.right_pane.y + l.right_pane.h - SP_SM - next_y);
+    }
+    size_t n = 0;
+    double w, h;
+    logical_viewport(ui, &w, &h);
+    Rect clip = {0, 0, w, h};
+#define ADD(id_, rect_, enabled_) do { \
+    bool retained = include_disabled && \
+        (((id_) == HIT_BTN_NEXT_PAGE && ui->cbs.on_next_page) || \
+         ((id_) == HIT_ACT_DOWNLOAD && current && current->kind == ITEM_VIDEO && ui->cbs.on_download_video)); \
+    if ((enabled_) && (control_enabled(ui, (id_)) || retained) && rect_inside((rect_), clip)) \
+        out[n++] = (FocusTarget){(id_), (rect_), -1}; \
+} while (0)
+    ADD(HIT_BTN_BACK, l.btn_back, ui->can_go_back && ui->cbs.on_navigate_back);
+    ADD(HIT_SEARCH_BOX, l.search_box, true);
+    ADD(HIT_BTN_SEARCH_CLEAR, l.btn_search_clear, ui->search_len || ui->ime_preedit_len);
+    ADD(HIT_BTN_GO, l.btn_go, ui->cbs.on_search);
+    ADD(HIT_BTN_FILTERS, l.btn_filters, ui->view_kind != UI_VIEW_HISTORY);
+    ADD(HIT_BTN_FEED, l.btn_feed, ui->cbs.on_show_feed);
+    ADD(HIT_BTN_FAVS, l.btn_favs, ui->cbs.on_show_favorites);
+    ADD(HIT_BTN_HISTORY, l.btn_history, ui->cbs.on_show_history);
+    ADD(HIT_BTN_HELP, l.btn_help, true);
+    ADD(HIT_BTN_SETTINGS, l.btn_settings, true);
+    ADD(HIT_BTN_SORT, l.btn_sort, ui->show_filters);
+    ADD(HIT_BTN_TYPE, l.btn_type, ui->show_filters);
+    ADD(HIT_BTN_LIVE, l.btn_live, ui->show_filters);
+    ADD(HIT_BTN_CHAN_VIDEOS, l.btn_chan_videos, ui->show_channel_tabs && ui->cbs.on_switch_channel_tab);
+    ADD(HIT_BTN_CHAN_LIVE, l.btn_chan_live, ui->show_channel_tabs && ui->cbs.on_switch_channel_tab);
+    ADD(HIT_BTN_NEXT_PAGE, l.btn_next_page, ui->cbs.on_next_page);
+    clip = l.list_area;
+    ADD(HIT_BTN_RETRY, l.btn_retry, ui->cbs.on_retry);
+    ADD(HIT_LIST_AREA, l.list_area, true);
+    const MediaItem *it = ui_get_detail_item(ui);
+    if (it && it->id[0]) {
+        clip = l.right_pane;
+        ADD(HIT_ACT_PLAY, l.act_play, true);
+        ADD(HIT_ACT_AUTOPLAY, l.act_autoplay, true);
+        ADD(HIT_ACT_PLAYLIST, l.act_playlist, true);
+        ADD(HIT_ACT_DOWNLOAD, l.act_download, true);
+        ADD(HIT_ACT_CHANNEL, l.act_channel, true);
+        ADD(HIT_ACT_RECOMMENDED, l.act_recommended, true);
+        ADD(HIT_ACT_FAVORITE, l.act_fav, true);
+        ADD(HIT_ACT_COPY_URL, l.act_copy, true);
+        const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
+        ADD(HIT_DETAIL_DESCRIPTION, l.desc_area, desc && desc[0] && l.desc_area.h > 10.0);
+        if (ui->has_last_layout && l.desc_area.h > 10.0 &&
+            !desc_link_cache_needs_measure(ui, desc_text_width(ui, &l)) &&
+            rect_inside(l.desc_area, clip) && desc && ui->desc_link_cache_text &&
+            !strcmp(desc, ui->desc_link_cache_text)) {
+            for (size_t i = 0; i < ui->desc_link_count; i++) {
+                for (size_t j = 0; j < ui->desc_link_rect_count; j++) {
+                    TtLinkRect span = ui->desc_link_rects[j];
+                    if (span.link == i && span.rect.w > 2 && span.rect.h > 2 &&
+                        span.rect.h <= l.desc_area.h && span.rect.x >= 0 &&
+                        span.rect.x + span.rect.w <= desc_text_width(ui, &l)) {
+                        out[n++] = (FocusTarget){HIT_DESC_LINK, l.desc_area, (ssize_t)i};
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#undef ADD
+    return n;
+}
+
+static size_t focus_targets(UiState *ui, FocusTarget *out) {
+    return focus_targets_mode(ui, out, false);
+}
+
+static void focus_target(UiState *ui, FocusTarget t) {
+    FocusZone zone = t.id == HIT_SEARCH_BOX ? FOCUS_SEARCH :
+                     t.id >= HIT_ACT_PLAY || t.id == HIT_DETAIL_DESCRIPTION ? FOCUS_DETAIL : FOCUS_LIST;
+    set_focus_zone(ui, zone);
+    ui->focus_id = t.id;
+    ui->focus_link = t.link;
+    const MediaItem *it = ui_get_detail_item(ui);
+    snprintf(ui->focus_item_id, sizeof(ui->focus_item_id), "%s", it ? it->id : "");
+    if (t.link >= 0) {
+        for (size_t j = 0; j < ui->desc_link_rect_count; j++) {
+            TtLinkRect r = ui->desc_link_rects[j];
+            if (r.link != (size_t)t.link || r.rect.h <= 2 || r.rect.w <= 2 ||
+                r.rect.h > t.rect.h || r.rect.x < 0 ||
+                r.rect.x + r.rect.w > desc_text_width(ui, &ui->last_layout)) continue;
+            double top = r.rect.y, bottom = top + r.rect.h;
+            if (top < ui->desc_scroll_y) ui->desc_scroll_y = top;
+            else if (bottom > ui->desc_scroll_y + t.rect.h)
+                ui->desc_scroll_y = bottom - t.rect.h;
+            ui->desc_scroll_y = fmax(0, fmin(ui->desc_max_scroll, ui->desc_scroll_y));
+            break;
+        }
+    }
+}
+
+static bool validate_focus(UiState *ui) {
+    if (ui->focus_invalidated) {
+        ui->focus_invalidated = false;
+        set_focus_zone(ui, FOCUS_SEARCH);
+        wayland_request_redraw(ui->wl);
+        return false;
+    }
+    if (ui->focus_id == HIT_NONE) return true; /* Legacy region-only callers. */
+    FocusTarget targets[100];
+    size_t n = focus_targets_mode(ui, targets, true);
+    const MediaItem *it = ui_get_detail_item(ui);
+    bool identity = ui->focus_id < HIT_ACT_PLAY || !ui->focus_item_id[0] ||
+                    (it && !strcmp(it->id, ui->focus_item_id));
+    for (size_t i = 0; identity && i < n; i++)
+        if (targets[i].id == ui->focus_id && targets[i].link == ui->focus_link &&
+            (ui->focus_id != HIT_DESC_LINK || desc_link_visible(ui, ui->focus_link))) return true;
+    set_focus_zone(ui, FOCUS_SEARCH);
+    wayland_request_redraw(ui->wl);
+    return false;
+}
+
+static void traverse_focus(UiState *ui, bool reverse) {
+    ui->keyboard_hints = true;
+    if (ui->focus_id == HIT_SEARCH_BOX ||
+        (ui->focus_id == HIT_NONE && ui->focus_zone == FOCUS_SEARCH))
+        ime_commit_preedit_locally(ui);
+    ui_clear_text_selection(ui);
+    validate_focus(ui);
+    FocusTarget targets[100];
+    size_t n = focus_targets(ui, targets);
+    if (!n) return;
+    size_t at = reverse ? 0 : n - 1;
+    for (size_t i = 0; i < n; i++)
+        if (targets[i].id == ui->focus_id && targets[i].link == ui->focus_link) { at = i; break; }
+    focus_target(ui, targets[(at + (reverse ? n - 1 : 1)) % n]);
+    wayland_request_redraw(ui->wl);
+}
+
+static bool activate_control(UiState *ui, HitId id) {
+    bool button = (id >= HIT_BTN_BACK && id <= HIT_BTN_RETRY && id != HIT_SEARCH_BOX) ||
+                  (id >= HIT_ACT_PLAY && id <= HIT_ACT_COPY_URL);
+    if (!button || !control_enabled(ui, id)) return false;
+    if (id == HIT_BTN_GO) ime_commit_preedit_locally(ui);
+    FocusTarget targets[100];
+    size_t n = focus_targets(ui, targets), i;
+    for (i = 0; i < n && targets[i].id != id; i++) {}
+    if (i < n) focus_target(ui, targets[i]);
+    else set_focus_zone(ui, id >= HIT_ACT_PLAY ? FOCUS_DETAIL : FOCUS_LIST);
+    switch (id) {
+        case HIT_BTN_BACK:
+            if (ui->can_go_back && ui->cbs.on_navigate_back) {
+                ui->cbs.on_navigate_back(ui->user_ctx);
+            }
+            break;
+        case HIT_BTN_SEARCH_CLEAR:
+            ime_clear_preedit(ui);
+            ui->search_len = 0;
+            ui->search_cursor = 0;
+            ui->search_buf[0] = '\0';
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_SEARCH);
+            notify_history_search(ui);
+            ime_sync_surrounding(ui, true);
+            break;
+        case HIT_BTN_GO:
+            ime_commit_preedit_locally(ui);
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_LIST);
+            if (ui->cbs.on_search) ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+            break;
+        case HIT_BTN_FILTERS:
+            ui->show_filters = !ui->show_filters;
+            break;
+        case HIT_BTN_FEED:
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_LIST);
+            if (ui->cbs.on_show_feed) ui->cbs.on_show_feed(ui->user_ctx);
+            break;
+        case HIT_BTN_FAVS:
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_LIST);
+            if (ui->cbs.on_show_favorites) ui->cbs.on_show_favorites(ui->user_ctx);
+            break;
+        case HIT_BTN_HISTORY:
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_LIST);
+            if (ui->cbs.on_show_history) ui->cbs.on_show_history(ui->user_ctx);
+            break;
+        case HIT_BTN_SETTINGS:
+            settings_open(ui);
+            break;
+        case HIT_BTN_HELP:
+            toggle_help_modal(ui, !ui->show_help);
+            break;
+        case HIT_BTN_SORT:
+            ui->filter.sort = (SearchSort)(((int)ui->filter.sort + 1) % 4);
+            trigger_filter_search_if_active(ui);
+            break;
+        case HIT_BTN_TYPE:
+            ui->filter.type = (SearchType)(((int)ui->filter.type + 1) % 4);
+            trigger_filter_search_if_active(ui);
+            break;
+        case HIT_BTN_LIVE:
+            ui->filter.live_only = !ui->filter.live_only;
+            trigger_filter_search_if_active(ui);
+            break;
+        case HIT_BTN_CHAN_VIDEOS:
+            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, false);
+            break;
+        case HIT_BTN_CHAN_LIVE:
+            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, true);
+            break;
+        case HIT_BTN_NEXT_PAGE:
+            if (!ui->loading_more && ui->cbs.on_next_page) {
+                ui->loading_more = true;
+                ui->cbs.on_next_page(ui->user_ctx);
+            }
+            break;
+        case HIT_BTN_RETRY:
+            if (ui->cbs.on_retry) ui->cbs.on_retry(ui->user_ctx);
+            break;
+        case HIT_ACT_PLAY:
+            if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
+                ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
+            }
+            break;
+        case HIT_ACT_AUTOPLAY:
+            if (ui->cbs.on_toggle_autoplay) ui->cbs.on_toggle_autoplay(ui->user_ctx);
+            break;
+        case HIT_ACT_PLAYLIST:
+            if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
+            break;
+        case HIT_ACT_DOWNLOAD:
+            if (ui->cbs.on_download_video) ui->cbs.on_download_video(ui->user_ctx);
+            break;
+        case HIT_ACT_CHANNEL:
+            if (ui->cbs.on_view_channel) ui->cbs.on_view_channel(ui->user_ctx);
+            break;
+        case HIT_ACT_RECOMMENDED:
+            if (ui->cbs.on_view_recommended) ui->cbs.on_view_recommended(ui->user_ctx);
+            break;
+        case HIT_ACT_FAVORITE:
+            if (ui->cbs.on_toggle_favorite) ui->cbs.on_toggle_favorite(ui->user_ctx);
+            break;
+        case HIT_ACT_COPY_URL:
+            copy_item_field(ui, 0);
+            break;
+        default: return false;
+    }
+    wayland_request_redraw(ui->wl);
+    return true;
+}
+
 void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
                           bool double_click, double x, double y) {
     UiState *ui = ctx;
+    if (ui->keyboard_hints) wayland_request_redraw(ui->wl);
+    ui->keyboard_hints = false;
     double sc = config_effective_ui_scale(ui->cfg);
     double lx = x / sc;
     double ly = y / sc;
@@ -5072,7 +5624,10 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             }
         } else if (pt_in_rect(lx, ly, L.right_pane)) {
             const MediaItem *item = ui_get_detail_item(ui);
-            if (item) build_ctx_menu(ui, item, lx, ly, true);
+            if (item) {
+                set_focus_zone(ui, FOCUS_DETAIL);
+                build_ctx_menu(ui, item, lx, ly, true);
+            }
             else ui->ctx_menu.open = false;
         } else {
             ui->ctx_menu.open = false;
@@ -5138,9 +5693,12 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
 
     if (ui->ctx_menu.open && h != HIT_CTX_ITEM && h != HIT_CTX_MENU) {
         ui->ctx_menu.open = false;
+        wayland_request_redraw(ui->wl);
+        return;
     }
 
     ui->pressed_id = h;
+    if (activate_control(ui, h)) return;
 
     switch (h) {
         case HIT_HELP_CLOSE:
@@ -5171,21 +5729,6 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
         case HIT_CSD_TITLEBAR:
             wayland_start_move(ui->wl);
             break;
-        case HIT_BTN_BACK:
-            if (ui->can_go_back && ui->cbs.on_navigate_back) {
-                ui->cbs.on_navigate_back(ui->user_ctx);
-            }
-            break;
-        case HIT_BTN_SEARCH_CLEAR:
-            ime_clear_preedit(ui);
-            ui->search_len = 0;
-            ui->search_cursor = 0;
-            ui->search_buf[0] = '\0';
-            ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_SEARCH);
-            notify_history_search(ui);
-            ime_sync_surrounding(ui, true);
-            break;
         case HIT_SEARCH_BOX:
             ime_commit_preedit_locally(ui);
             if (double_click) {
@@ -5196,63 +5739,6 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
                 ui->search_cursor = search_cursor_from_click(ui, lx);
             }
             set_focus_zone(ui, FOCUS_SEARCH);
-            break;
-        case HIT_BTN_GO:
-            ime_commit_preedit_locally(ui);
-            ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_search) ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
-            break;
-        case HIT_BTN_FILTERS:
-            ui->show_filters = !ui->show_filters;
-            break;
-        case HIT_BTN_FEED:
-            ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_show_feed) ui->cbs.on_show_feed(ui->user_ctx);
-            break;
-        case HIT_BTN_FAVS:
-            ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_show_favorites) ui->cbs.on_show_favorites(ui->user_ctx);
-            break;
-        case HIT_BTN_HISTORY:
-            ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_show_history) ui->cbs.on_show_history(ui->user_ctx);
-            break;
-        case HIT_BTN_SETTINGS:
-            settings_open(ui);
-            break;
-        case HIT_BTN_HELP:
-            toggle_help_modal(ui, !ui->show_help);
-            break;
-        case HIT_BTN_SORT:
-            ui->filter.sort = (SearchSort)(((int)ui->filter.sort + 1) % 4);
-            trigger_filter_search_if_active(ui);
-            break;
-        case HIT_BTN_TYPE:
-            ui->filter.type = (SearchType)(((int)ui->filter.type + 1) % 4);
-            trigger_filter_search_if_active(ui);
-            break;
-        case HIT_BTN_LIVE:
-            ui->filter.live_only = !ui->filter.live_only;
-            trigger_filter_search_if_active(ui);
-            break;
-        case HIT_BTN_CHAN_VIDEOS:
-            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, false);
-            break;
-        case HIT_BTN_CHAN_LIVE:
-            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, true);
-            break;
-        case HIT_BTN_NEXT_PAGE:
-            if (!ui->loading_more && ui->cbs.on_next_page) {
-                ui->loading_more = true;
-                ui->cbs.on_next_page(ui->user_ctx);
-            }
-            break;
-        case HIT_BTN_RETRY:
-            if (ui->cbs.on_retry) ui->cbs.on_retry(ui->user_ctx);
             break;
         case HIT_SPLITTER:
             ui->dragging_splitter = true;
@@ -5289,32 +5775,10 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             set_focus_zone(ui, FOCUS_LIST);
             break;
         case HIT_DETAIL_THUMB:
-        case HIT_ACT_PLAY:
-            if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
-                ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
-            }
-            break;
-        case HIT_ACT_AUTOPLAY:
-            if (ui->cbs.on_toggle_autoplay) ui->cbs.on_toggle_autoplay(ui->user_ctx);
-            break;
-        case HIT_ACT_PLAYLIST:
-            if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
-            break;
-        case HIT_ACT_DOWNLOAD:
-            if (ui->cbs.on_download_video) ui->cbs.on_download_video(ui->user_ctx);
+            activate_control(ui, HIT_ACT_PLAY);
             break;
         case HIT_DETAIL_AUTHOR:
-        case HIT_ACT_CHANNEL:
-            if (ui->cbs.on_view_channel) ui->cbs.on_view_channel(ui->user_ctx);
-            break;
-        case HIT_ACT_RECOMMENDED:
-            if (ui->cbs.on_view_recommended) ui->cbs.on_view_recommended(ui->user_ctx);
-            break;
-        case HIT_ACT_FAVORITE:
-            if (ui->cbs.on_toggle_favorite) ui->cbs.on_toggle_favorite(ui->user_ctx);
-            break;
-        case HIT_ACT_COPY_URL:
-            copy_item_field(ui, 0);
+            activate_control(ui, HIT_ACT_CHANNEL);
             break;
         case HIT_DETAIL_TITLE:
             arm_detail_selection(ui, &L, TEXT_SELECTION_TITLE, lx, ly, double_click, -1);
@@ -5376,6 +5840,8 @@ void ui_on_pointer_axis(void *ctx, double dx, double dy) {
         ui->desc_scroll_y += step;
         if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
         if (ui->desc_scroll_y > ui->desc_max_scroll) ui->desc_scroll_y = ui->desc_max_scroll;
+        if (ui->focus_id == HIT_DESC_LINK && !desc_link_visible(ui, ui->focus_link))
+            set_focus_zone(ui, FOCUS_SEARCH);
         wayland_request_redraw(ui->wl);
     } else if (pt_in_rect(ui->ptr_x, ui->ptr_y, L.left_pane)) {
         ui->list_scroll_y += step;
@@ -5592,6 +6058,9 @@ static void scroll_desc(UiState *ui, double delta) {
     ui->desc_scroll_y += delta;
     if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
     if (ui->desc_scroll_y > ui->desc_max_scroll) ui->desc_scroll_y = ui->desc_max_scroll;
+    if (ui->focus_id == HIT_DESC_LINK && !desc_link_visible(ui, ui->focus_link)) {
+        set_focus_zone(ui, FOCUS_SEARCH);
+    }
     wayland_request_redraw(ui->wl);
 }
 
@@ -5683,27 +6152,6 @@ void ui_on_ime(void *ctx, const WaylandImeEvent *ev) {
     wayland_request_redraw(ui->wl);
 }
 
-static bool is_modifier_keysym(xkb_keysym_t sym) {
-    switch (sym) {
-        case XKB_KEY_Shift_L:
-        case XKB_KEY_Shift_R:
-        case XKB_KEY_Control_L:
-        case XKB_KEY_Control_R:
-        case XKB_KEY_Alt_L:
-        case XKB_KEY_Alt_R:
-        case XKB_KEY_Super_L:
-        case XKB_KEY_Super_R:
-        case XKB_KEY_Meta_L:
-        case XKB_KEY_Meta_R:
-        case XKB_KEY_ISO_Level3_Shift:
-        case XKB_KEY_Caps_Lock:
-        case XKB_KEY_Num_Lock:
-            return true;
-        default:
-            return false;
-    }
-}
-
 void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                const char *utf8, bool pressed) {
     UiState *ui = ctx;
@@ -5714,7 +6162,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         return;
     }
     if (!pressed) return;
-    if (!ui->show_help && mods == TT_MOD_CTRL && sym == XKB_KEY_comma &&
+    if (!ui->show_help && !ui->ctx_menu.open && mods == TT_MOD_CTRL && sym == XKB_KEY_comma &&
         config_match_keybinding(ui->cfg, mods, sym) == ACT_NONE) {
         settings_open(ui);
         wayland_request_redraw(ui->wl);
@@ -5742,29 +6190,90 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         return;
     }
 
+    KeyAction binding = config_match_keybinding(ui->cfg, mods, sym);
+    bool tab = (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) && !(mods & ~TT_MOD_SHIFT);
+    bool reverse = sym == XKB_KEY_ISO_Left_Tab || (mods & TT_MOD_SHIFT);
+    bool activate_key = mods == 0 && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space);
     if (ui->ctx_menu.open) {
-        if (sym == XKB_KEY_Escape) {
-            ui->ctx_menu.open = false;
-            wayland_request_redraw(ui->wl);
-            return;
+        CtxMenu *m = &ui->ctx_menu;
+        bool handled = sym == XKB_KEY_Escape || tab || (mods == 0 &&
+            (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Home ||
+             sym == XKB_KEY_End || activate_key));
+        ui->keyboard_hints = true;
+        if (sym == XKB_KEY_Escape || tab) {
+            m->open = false;
+            if (tab) traverse_focus(ui, reverse);
+        } else if (mods == 0 && m->count) {
+            if (sym == XKB_KEY_Up) m->keyboard_idx = (m->keyboard_idx + m->count - 1) % m->count;
+            else if (sym == XKB_KEY_Down) m->keyboard_idx = (m->keyboard_idx + 1) % m->count;
+            else if (sym == XKB_KEY_Home) m->keyboard_idx = 0;
+            else if (sym == XKB_KEY_End) m->keyboard_idx = m->count - 1;
+            else if (activate_key) {
+                CtxAction action = m->actions[m->keyboard_idx];
+                m->open = false;
+                execute_ctx_action(ui, action);
+            }
         }
-        if (!is_modifier_keysym(sym)) {
-            ui->ctx_menu.open = false;
-        }
-    }
-
-    /* Cycle FocusZone on Tab / Shift+Tab */
-    if ((sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) &&
-        (mods & ~(TT_MOD_SHIFT)) == 0) {
-        bool rev = (sym == XKB_KEY_ISO_Left_Tab) || ((mods & TT_MOD_SHIFT) != 0);
-        ui_clear_text_selection(ui);
-        ui->search_sel_all = false;
-        FocusZone next_z = rev ? (FocusZone)(((int)ui->focus_zone + 2) % 3)
-                               : (FocusZone)(((int)ui->focus_zone + 1) % 3);
-        set_focus_zone(ui, next_z);
+        if (!handled && (binding == ACT_QUIT || binding == ACT_TOGGLE_HELP)) execute_action(ui, binding);
         wayland_request_redraw(ui->wl);
         return;
     }
+    if (tab) { traverse_focus(ui, reverse); return; }
+    if (binding != ACT_NONE && (sym == XKB_KEY_F6 || sym == XKB_KEY_F10)) {
+        execute_action(ui, binding);
+        return;
+    }
+    if (binding == ACT_NONE && sym == XKB_KEY_F6 && !(mods & ~TT_MOD_SHIFT)) {
+        ui->keyboard_hints = true;
+        FocusTarget targets[100];
+        size_t n = focus_targets(ui, targets);
+        FocusZone next = ui->focus_zone;
+        bool found = false;
+        for (int step = 0; step < 3 && !found; step++) {
+            next = (FocusZone)(((int)next + (reverse ? 2 : 1)) % 3);
+            ssize_t first = -1;
+            for (size_t i = 0; i < n; i++) {
+                bool match = next == FOCUS_SEARCH ? targets[i].id == HIT_SEARCH_BOX :
+                    next == FOCUS_LIST ? targets[i].id == HIT_LIST_AREA :
+                    (targets[i].id >= HIT_ACT_PLAY || targets[i].id == HIT_DETAIL_DESCRIPTION);
+                if (!match) continue;
+                if (first < 0) first = (ssize_t)i;
+                if (next != FOCUS_DETAIL || targets[i].id == HIT_DETAIL_DESCRIPTION) {
+                    first = (ssize_t)i; break;
+                }
+            }
+            if (first >= 0) { focus_target(ui, targets[first]); found = true; }
+        }
+        wayland_request_redraw(ui->wl);
+        return;
+    }
+    if (binding == ACT_NONE && sym == XKB_KEY_F10 && mods == TT_MOD_SHIFT &&
+        (ui->focus_zone == FOCUS_DETAIL || ui->focus_id == HIT_LIST_AREA ||
+         (ui->focus_zone == FOCUS_LIST && ui->focus_id == HIT_NONE))) {
+        const MediaItem *it = ui->focus_zone == FOCUS_DETAIL ? ui_get_detail_item(ui) :
+            ui->selected_idx >= 0 && (size_t)ui->selected_idx < ui->list.count ? &ui->list.items[ui->selected_idx] : NULL;
+        Layout l; compute_layout(ui, &l);
+        if (it) build_ctx_menu(ui, it, ui->focus_zone == FOCUS_DETAIL ? l.right_pane.x + SP_LG : l.list_area.x,
+            ui->focus_zone == FOCUS_DETAIL ? l.right_pane.y + SP_LG :
+            fmax(l.list_area.y, fmin(l.list_area.y + l.list_area.h,
+                l.list_area.y + ui->selected_idx * row_height(ui) - ui->list_scroll_y)),
+            ui->focus_zone == FOCUS_DETAIL);
+        wayland_request_redraw(ui->wl);
+        return;
+    }
+    if (ui->restore_focus_pending) return;
+    bool valid = !activate_key || validate_focus(ui);
+    if (activate_key && ui->focus_id != HIT_NONE && ui->focus_id != HIT_SEARCH_BOX &&
+        ui->focus_id != HIT_LIST_AREA && ui->focus_id != HIT_DETAIL_DESCRIPTION) {
+        if (valid) {
+            if (ui->focus_id == HIT_DESC_LINK) {
+                if (desc_link_visible(ui, ui->focus_link)) open_desc_link_index(ui, ui->focus_link);
+            }
+            else activate_control(ui, ui->focus_id);
+        }
+        return;
+    }
+    if (!valid && activate_key) return;
 
     if (ui->focus_zone == FOCUS_SEARCH) {
         if (sym == XKB_KEY_Escape) {
@@ -6006,6 +6515,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         return;
     }
 
+    if (ui->focus_id != HIT_LIST_AREA && ui->focus_id != HIT_NONE) return;
     if ((mods & TT_MOD_SHIFT) && (sym == XKB_KEY_Up || sym == XKB_KEY_K || sym == XKB_KEY_k)) {
         scroll_desc(ui, -ui->cfg->font_size * 3.0);
     } else if ((mods & TT_MOD_SHIFT) && (sym == XKB_KEY_Down || sym == XKB_KEY_J || sym == XKB_KEY_j)) {

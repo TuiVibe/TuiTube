@@ -85,7 +85,7 @@ You can fetch `install.sh` / `install.ps1` first and inspect them before running
 
 ## Usage
 
-Launch `tuitube` (or find it in your app menu), type a search, and press `Enter` to play.
+Launch `tuitube` (or find it in your app menu), type a search, and press `Enter` to submit it. Select a result with the arrow keys, then press `Enter` to play the video or open its channel/playlist.
 
 | Key | Action |
 | :--- | :--- |
@@ -99,6 +99,12 @@ Launch `tuitube` (or find it in your app menu), type a search, and press `Enter`
 | `Alt+←` / `Backspace` | Back |
 | `Ctrl+Q` | Quit |
 | `F1` or `?` | Full shortcut list |
+
+Use **Tab / Shift+Tab** to visit visible controls, results, detail actions and description links. **Enter / Space** activates a focused button; Enter opens a focused link. **F6 / Shift+F6** cycles Search, Results and Detail quickly. Configured bindings take precedence over the F6 and Shift+F10 defaults.
+
+Use **Shift+F10** on results or detail to open the item menu, then arrows, Home/End and Enter/Space to choose an action. Escape dismisses it; Tab continues through the controls. Right-click also opens this menu, including playback in a new mpv window.
+
+Favorites saves **channels and playlists**. On a video, **Favorite channel** saves its author’s channel. Use **Play playlist** for playback of an entire playlist.
 
 Open **History** with **Ctrl+H** and type in the search bar to filter saved titles and channels. Clear the field to see all history. Right-click a video to mark it watched or remove it from local watch history. Use **Search YouTube** or **Ctrl+Enter** in the search field to switch back to online search.
 

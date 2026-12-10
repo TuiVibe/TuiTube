@@ -3,6 +3,16 @@
 #include "app.h"
 #include "util.h"
 #include "wayland.h"
+#include <pango/pangocairo.h>
+static int quits;
+static void review_quit(WaylandApp *wl) {(void)wl;quits++;}
+#define wayland_request_quit review_quit
+static int font_measurements;
+static bool simulated_download;
+static PangoFontDescription *counted_font_new(void);
+static bool test_download_progress(const char *, double *);
+#define pango_font_description_new counted_font_new
+#define player_get_download_progress test_download_progress
 bool test_wayland_clipboard_copy(WaylandApp *, const char *);
 void test_wayland_request_redraw(WaylandApp *);
 void test_wayland_set_cursor(WaylandApp *, TtCursorShape);
@@ -19,6 +29,13 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef wayland_request_redraw
 #undef wayland_set_cursor
 #undef tt_open_url
+#undef wayland_request_quit
+#undef pango_font_description_new
+#undef player_get_download_progress
+static PangoFontDescription *counted_font_new(void) {font_measurements++;return pango_font_description_new();}
+static bool test_download_progress(const char *id,double *progress) {
+    (void)id;if(progress)*progress=0.5;return simulated_download;
+}
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../src/mpv_plugin.c"
@@ -27,8 +44,9 @@ static char clipboard[256];
 static int redraws;
 static bool clipboard_fail;
 static int links_opened, activations;
+static char last_url[2048];
 bool test_tt_open_url(const char *url,char *err,size_t cap) {
-    (void)url;(void)err;(void)cap;links_opened++;return true;
+    (void)err;(void)cap;snprintf(last_url,sizeof(last_url),"%s",url);links_opened++;return true;
 }
 static void activate(void *ctx,size_t index) {(void)ctx;(void)index;activations++;}
 bool test_wayland_clipboard_copy(WaylandApp *wl, const char *text) {
@@ -749,11 +767,475 @@ static void test_filter_restore(void) {
     }
 }
 
+static int ux_toggles, ux_retries;
 static void reset_hooks(void) {
+    ux_toggles=ux_retries=0;
     clipboard[0]=0;redraws=0;clipboard_fail=false;links_opened=activations=disabled=callbacks=0;
     uosc_hides=uosc_restores=0;uosc_unavailable=uosc_controls_hidden=overlay_input_enabled=false;
 }
+static void ux_toggle(void *ctx) { (void)ctx; ux_toggles++; }
+static void ux_retry(void *ctx) { (void)ctx; ux_retries++; }
+static void ux_key(UiState *u, uint32_t mods, xkb_keysym_t key) {
+    ui_on_key(u, mods, key, "", true);
+}
+static void ux_render(UiState *u) {
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, u->win_w, u->win_h);
+    cairo_t *cr = cairo_create(surface);
+    ui_on_render(u, cr, u->win_w, u->win_h);
+    assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
+    cairo_destroy(cr); cairo_surface_destroy(surface);
+}
+static void test_keyboard_controls(void) {
+    TuiTubeConfig cfg; config_init_defaults(&cfg); cfg.scale = 1; cfg.infinite_scroll = false;
+    UiCallbacks cbs = {.on_activate_item=activate, .on_toggle_autoplay=ux_toggle, .on_retry=ux_retry};
+    UiState *u = ui_create(&cfg, NULL, NULL, NULL, NULL, &cbs, NULL);
+    assert(u);
+    MediaItem item = {.kind=ITEM_VIDEO, .id="keyboard", .title="Keyboard", .author_id="author",
+        .description="Description https://example.org/one\nhttps://example.org/two"};
+    MediaList list; media_list_init(&list); assert(media_list_append_copy(&list, &item));
+    ui_set_list(u, &list, false);
+    u->win_w=1366; u->win_h=900; ux_render(u);
+    set_focus_zone(u, FOCUS_LIST);
+    int before=activations;
+    ux_key(u,0,XKB_KEY_Tab); assert(u->focus_id==HIT_ACT_PLAY && activations==before);
+    ux_key(u,0,XKB_KEY_Tab); assert(u->focus_id==HIT_ACT_AUTOPLAY);
+    ux_key(u,0,XKB_KEY_Return); assert(ux_toggles==1 && activations==before);
+    ui_on_key(u,0,XKB_KEY_Return,"",false); assert(ux_toggles==1);
+    ux_key(u,0,XKB_KEY_space); assert(ux_toggles==2);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_ISO_Left_Tab); assert(u->focus_id==HIT_ACT_PLAY);
+    ux_key(u,0,XKB_KEY_Return); assert(activations==before+1);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10); assert(u->ctx_menu.open && ui_can_escape_internally(u));
+    ssize_t row=u->selected_idx;
+    ux_key(u,0,XKB_KEY_End); assert(u->ctx_menu.keyboard_idx==u->ctx_menu.count-1);
+    ux_key(u,0,XKB_KEY_Down); assert(u->ctx_menu.keyboard_idx==0 && u->selected_idx==row);
+    ux_key(u,0,XKB_KEY_Return); assert(!u->ctx_menu.open && activations==before+2);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);
+    ux_key(u,0,XKB_KEY_Tab); assert(!u->ctx_menu.open && u->focus_id==HIT_ACT_AUTOPLAY);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);
+    pointer(u,TT_BTN_LEFT,true,false,u->last_layout.act_play.x+2,u->last_layout.act_play.y+2);
+    assert(!u->ctx_menu.open && activations==before+2);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);
+    strcpy(u->detail_item.id,"replacement");
+    ux_key(u,0,XKB_KEY_Return); assert(activations==before+2);
+    ux_key(u,0,XKB_KEY_Return); assert(activations==before+2); /* stale focused control */
+    strcpy(u->detail_item.id,"keyboard"); ux_render(u);
+    set_focus_zone(u,FOCUS_LIST);
+    ux_key(u,0,XKB_KEY_Tab); ux_key(u,0,XKB_KEY_Tab);
+    settings_open(u); ux_key(u,0,XKB_KEY_Escape); assert(u->focus_id==HIT_ACT_AUTOPLAY);
+    toggle_help_modal(u,true); ux_key(u,0,XKB_KEY_Escape); assert(u->focus_id==HIT_ACT_AUTOPLAY);
+    KeyBinding conflict={.action=ACT_COPY_VIDEO_URL,.mods=TT_MOD_SHIFT,.keysym=XKB_KEY_F10};
+    KeyBinding *saved=cfg.key_bindings; size_t count=cfg.key_binding_count;
+    cfg.key_bindings=&conflict; cfg.key_binding_count=1;
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10); assert(!u->ctx_menu.open);
+    conflict.mods=0; conflict.keysym=XKB_KEY_F6;
+    FocusZone zone=u->focus_zone; ux_key(u,0,XKB_KEY_F6); assert(u->focus_zone==zone);
+    cfg.key_bindings=saved; cfg.key_binding_count=count;
+    AppState app={.ui=u,.cfg=cfg}; WaylandApp w={.app=&app,.mpv=(mpv_handle *)1,.fb_fd=-1,.visible=true};
+    const char *args[]={"key-binding","input","p","F6",""};
+    mpv_event_client_message msg={.num_args=5,.args=args}; handle_client_message(&w,&msg);
+    assert(u->focus_zone==FOCUS_SEARCH);
+    set_focus_zone(u,FOCUS_LIST); args[3]="Shift+F10"; handle_client_message(&w,&msg); assert(u->ctx_menu.open);
+    send_escape(&w); assert(!u->ctx_menu.open && w.visible);
+    send_escape(&w); assert(!w.visible);
+    /* Geometry, link focus, contrast and text labels at the requested sizes. */
+    const int sizes[][3]={{800,600,13},{1024,768,13},{1366,768,13},{1366,900,24},{640,480,13}};
+    for(size_t k=0;k<sizeof(sizes)/sizeof(*sizes);k++) {
+        cfg.font_size=sizes[k][2]; ui_on_resize(u,sizes[k][0],sizes[k][1]); ux_render(u);
+        set_focus_zone(u,FOCUS_LIST);
+        for(int j=0;j<40;j++) {
+            ux_key(u,0,XKB_KEY_Tab); ux_render(u);
+            FocusTarget targets[100]; size_t n=focus_targets(u,targets); bool found=false;
+            for(size_t t=0;t<n;t++) if(targets[t].id==u->focus_id && targets[t].link==u->focus_link) {
+                found=true;
+                Rect r=targets[t].rect;
+                assert(r.w>1 && r.h>1 && r.x>=0 && r.y>=0);
+                assert(r.x+r.w<=sizes[k][0] && r.y+r.h<=sizes[k][1]);
+                if(u->focus_id!=HIT_LIST_AREA && u->focus_id!=HIT_DETAIL_DESCRIPTION && u->focus_id!=HIT_DESC_LINK)
+                    assert(hit_test(u,&u->last_layout,r.x+r.w/2,r.y+r.h/2)==u->focus_id);
+            }
+            assert(found);
+            assert(!strcmp(primary_label(&u->detail_item),"Play"));
+            assert(!strcmp(favorite_label(u,&u->detail_item),"Favorite channel"));
+        }
+    }
+    /* A visible thumbnail remains clickable even when its action row is below the pane. */
+    ui_on_resize(u,640,200); ux_render(u);
+    assert(u->last_layout.act_play.y+u->last_layout.act_play.h>
+           u->last_layout.right_pane.y+u->last_layout.right_pane.h);
+    Rect thumb=u->last_layout.detail_thumb;
+    assert(hit_test(u,&u->last_layout,thumb.x+2,thumb.y+2)==HIT_DETAIL_THUMB);
+    before=activations;
+    pointer(u,TT_BTN_LEFT,true,false,thumb.x+2,thumb.y+2);
+    pointer(u,TT_BTN_LEFT,false,false,thumb.x+2,thumb.y+2);
+    assert(activations==before+1);
+    const char *themes[]={"dark","light","yuuka"};
+    for(size_t k=0;k<3;k++) {
+        assert(config_apply_theme(&cfg,themes[k])); Theme *t=&cfg.theme;
+        ColorRGBA base=opaque_over(t->base.bg,(ColorRGBA){0,0,0,255});
+        ColorRGBA bg=opaque_over(t->text_normal.bg,base);
+        ColorRGBA link=readable_color(t,t->elem_selected.bg,t->text_normal.bg,4.5);
+        assert(color_contrast(link,bg)>=4.5);
+        ColorRGBA surfaces[]={t->base.bg,t->text_normal.bg,t->elem_normal.bg,t->elem_hover.bg,t->elem_selected.bg,
+            mix_color(t->elem_selected.bg,(ColorRGBA){255,255,255,255},0.14)};
+        for(size_t j=0;j<sizeof(surfaces)/sizeof(*surfaces);j++) {
+            ColorRGBA fg=readable_color(t,t->text_normal.fg,surfaces[j],3);
+            assert(color_contrast(fg,opaque_over(surfaces[j],base))>=3);
+        }
+    }
+    cfg.font_size=13; ui_on_resize(u,1366,900); ux_render(u); set_focus_zone(u,FOCUS_LIST);
+    bool linked=false;
+    for(int i=0;i<30;i++) { ux_key(u,0,XKB_KEY_Tab); if(u->focus_id==HIT_DESC_LINK) { linked=true; break; } }
+    assert(linked); int opened=links_opened; ux_key(u,0,XKB_KEY_Return); assert(links_opened==opened+1);
+    desc_links_reset(u); ux_key(u,0,XKB_KEY_Return); assert(links_opened==opened+1);
+    /* A URL initially below the viewport is revealed without opening it on Tab. */
+    StrBuf desc; sb_init(&desc);
+    for(int i=0;i<70;i++) assert(sb_append(&desc,"A description line before the link.\n"));
+    assert(sb_append(&desc,"https://example.org/a/very/long/path/that/wraps/across/multiple/lines/in/the/detail/pane"));
+    free(u->detail_item.description); u->detail_item.description=sb_take(&desc);
+    ux_render(u); set_focus_zone(u,FOCUS_LIST); opened=links_opened;
+    for(int i=0;i<30 && u->focus_id!=HIT_DESC_LINK;i++) ux_key(u,0,XKB_KEY_Tab);
+    assert(u->focus_id==HIT_DESC_LINK && u->desc_scroll_y>0 && links_opened==opened);
+    ux_render(u);
+    bool visible=false;
+    for(size_t i=0;i<u->desc_link_rect_count;i++) {
+        TtLinkRect r=u->desc_link_rects[i];
+        if(r.link==(size_t)u->focus_link && r.rect.y>=u->desc_scroll_y &&
+            r.rect.y+r.rect.h<=u->desc_scroll_y+u->last_layout.desc_area.h) visible=true;
+    }
+    assert(visible);
+    ui_set_status(u,"Operation remains visible");
+    motion(u,u->last_layout.btn_favs.x+2,u->last_layout.btn_favs.y+2); ux_render(u);
+    assert(!strcmp(u->status_text,"Operation remains visible"));
+    ui_on_pointer_leave(u); ux_render(u); assert(!strcmp(u->status_text,"Operation remains visible"));
+    assert(!control_enabled(u,HIT_ACT_DOWNLOAD));
+    MediaItem channel={.kind=ITEM_CHANNEL,.id="channel"}, playlist={.kind=ITEM_PLAYLIST,.id="playlist"};
+    assert(!strcmp(primary_label(&channel),"Open channel"));
+    assert(!strcmp(primary_label(&playlist),"Open playlist"));
+    assert(!strcmp(favorite_label(u,&playlist),"Favorite playlist"));
+    media_list_init(&list); ui_set_list(u,&list,false); strcpy(u->error_text,"offline"); ux_render(u);
+    set_focus_zone(u,FOCUS_LIST); ux_key(u,TT_MOD_SHIFT,XKB_KEY_ISO_Left_Tab); assert(u->focus_id==HIT_BTN_RETRY);
+    ux_key(u,0,XKB_KEY_Return); assert(ux_retries==1);
+    ui_destroy(u); config_free(&cfg);
+}
+
+static char submitted[256];
+static int submitted_count, filtered_count;
+static void observe_search(void *ctx,const char *query,SearchFilter f) {
+    (void)ctx;(void)f;snprintf(submitted,sizeof(submitted),"%s",query);submitted_count++;
+}
+static void observe_filter(void *ctx,const char *query) {(void)ctx;(void)query;filtered_count++;}
+static UiState *review_ui(TuiTubeConfig *cfg) {
+    config_init_defaults(cfg);cfg->scale=1;cfg->infinite_scroll=false;
+    UiCallbacks cbs={.on_search=observe_search,.on_filter_history=observe_filter,
+        .on_activate_item=activate,.on_toggle_autoplay=ux_toggle};
+    UiState *u=ui_create(cfg,NULL,NULL,NULL,NULL,&cbs,NULL);assert(u);
+    MediaItem item={.id="review",.kind=ITEM_VIDEO,.title="Review",.author_id="author",
+        .description="https://example.org/original"};
+    MediaList list;media_list_init(&list);assert(media_list_append_copy(&list,&item));
+    ui_set_list(u,&list,false);u->win_w=1366;u->win_h=900;ux_render(u);return u;
+}
+static void composition(UiState *u,const char *text,size_t cursor,const char *preedit) {
+    set_focus_zone(u,FOCUS_SEARCH);ui_set_search_text(u,text);
+    u->search_cursor=cursor;u->search_sel_all=false;
+    ime_clear_preedit(u);u->ime_preedit=tt_strdup(preedit);u->ime_preedit_len=strlen(preedit);
+}
+static void test_go_composition(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    const char *text[]={"start","a世界z"}, *pre[]={"_END","é"}, *want[]={"start_END","aé世界z"};
+    for(size_t i=0;i<2;i++) {
+        composition(u,text[i],i ? 1 : 5,pre[i]);ux_render(u);int before=submitted_count;
+        Rect r=u->last_layout.btn_go;pointer(u,TT_BTN_LEFT,true,false,r.x+2,r.y+2);
+        assert(submitted_count==before+1 && !strcmp(submitted,want[i]));
+        composition(u,text[i],i ? 1 : 5,pre[i]);before=submitted_count;
+        ux_key(u,0,XKB_KEY_Return);assert(submitted_count==before+1 && !strcmp(submitted,want[i]));
+    }
+    u->view_kind=UI_VIEW_HISTORY;composition(u,"start",5,"_END");int before=submitted_count;
+    ux_key(u,0,XKB_KEY_Return);assert(submitted_count==before && filtered_count>0);
+    composition(u,"start",5,"_END");activate_control(u,HIT_BTN_GO);
+    assert(submitted_count==before+1 && !strcmp(submitted,"start_END"));
+    ui_destroy(u);config_free(&cfg);
+}
+
+static char observed_id[128], observed_author[128];
+static ItemKind observed_kind;
+static int observed_calls;
+static void observe_detail(void *ctx) {
+    const MediaItem *it=ui_get_detail_item(ctx);
+    assert(it); observed_calls++;
+    snprintf(observed_id,sizeof(observed_id),"%s",it->id);
+    snprintf(observed_author,sizeof(observed_author),"%s",it->author_id ? it->author_id : "");
+    observed_kind=it->kind;
+}
+static void test_menu_identity(void) {
+    TuiTubeConfig cfg; config_init_defaults(&cfg); cfg.scale=1;
+    UiCallbacks cbs={.on_play_playlist=observe_detail,.on_download_video=observe_detail,
+        .on_view_channel=observe_detail,.on_view_recommended=observe_detail,.on_toggle_favorite=observe_detail};
+    UiState *u=ui_create(&cfg,NULL,NULL,NULL,NULL,&cbs,NULL); assert(u); u->user_ctx=u;
+    u->win_w=1366; u->win_h=900; u->view_kind=UI_VIEW_NEXT;
+    MediaItem a={.id="source",.kind=ITEM_VIDEO,.title="A",.author_id="author-A"};
+    MediaItem b={.id="selected",.kind=ITEM_VIDEO,.title="B",.author_id="author-B"};
+    assert(media_list_append_copy(&u->list,&b)); u->selected_idx=0;
+    const CtxAction actions[]={CTX_ACT_PLAYLIST,CTX_ACT_DOWNLOAD,CTX_ACT_CHANNEL,CTX_ACT_RECOMMENDED,CTX_ACT_FAVORITE};
+    for(size_t i=0;i<sizeof(actions)/sizeof(*actions);i++) {
+        u->list.items[0].kind=i==0 ? ITEM_PLAYLIST : ITEM_VIDEO;
+        ui_set_detail_item(u,&a);
+        build_ctx_menu(u,&u->list.items[0],2,2,false);
+        int before=observed_calls; execute_ctx_action(u,actions[i]);
+        assert(observed_calls==before+1 && !strcmp(observed_id,"selected"));
+        assert(!strcmp(observed_author,"author-B") && observed_kind==u->list.items[0].kind);
+        ui_set_detail_item(u,&a); build_ctx_menu(u,ui_get_detail_item(u),2,2,true);
+        execute_ctx_action(u,actions[i]); assert(!strcmp(observed_id,"source"));
+        build_ctx_menu(u,&u->list.items[0],2,2,false); before=observed_calls;
+        strcpy(u->list.items[0].id,"replaced"); execute_ctx_action(u,actions[i]);
+        assert(observed_calls==before); strcpy(u->list.items[0].id,"selected");
+        build_ctx_menu(u,&u->list.items[0],2,2,false); size_t count=u->list.count; u->list.count=0;
+        execute_ctx_action(u,actions[i]); assert(observed_calls==before); u->list.count=count;
+    }
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void review_focus(UiState *u,HitId id) {
+    FocusTarget targets[100];size_t n=focus_targets(u,targets);
+    for(size_t i=0;i<n;i++)if(targets[i].id==id){focus_target(u,targets[i]);return;}
+    assert(!"requested test target absent");
+}
+static void test_suspended_links(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    review_focus(u,HIT_DESC_LINK);toggle_help_modal(u,true);toggle_help_modal(u,false);
+    ux_key(u,0,XKB_KEY_Return);assert(!strcmp(last_url,"https://example.org/original"));
+    for(int settings=0;settings<2;settings++) {
+        ux_render(u);review_focus(u,HIT_DESC_LINK);
+        if(settings) settings_open(u);else toggle_help_modal(u,true);
+        MediaItem replacement={.id="review",.kind=ITEM_VIDEO,.description="https://example.org/replacement"};
+        ui_set_detail_item(u,&replacement);ux_render(u);
+        if(settings) settings_close(u,true);else toggle_help_modal(u,false);
+        ux_render(u);int before=links_opened;ux_key(u,0,XKB_KEY_Return);
+        assert(links_opened==before);
+    }
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_link_visibility(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);int before=links_opened;
+    review_focus(u,HIT_DESC_LINK);ui_on_resize(u,640,200);
+    ux_key(u,0,XKB_KEY_Return);assert(links_opened==before);
+    ui_on_resize(u,1366,900);ux_render(u);
+    review_focus(u,HIT_DESC_LINK);u->last_layout.desc_area.h=2;
+    ux_key(u,0,XKB_KEY_Return);assert(links_opened==before);
+    ux_render(u);
+    /* A span taller than the viewport cannot carry a fully visible outline. */
+    size_t spans=u->desc_link_rect_count;
+    for(size_t i=0;i<spans;i++)u->desc_link_rects[i].rect.h=u->last_layout.desc_area.h+1;
+    FocusTarget targets[100];size_t n=focus_targets(u,targets);
+    for(size_t i=0;i<n;i++)assert(targets[i].id!=HIT_DESC_LINK);
+    detail_layout_cache_clear(u);desc_links_reset(u);ux_render(u);
+    StrBuf text;sb_init(&text);sb_append(&text,"https://example.org/first\n");
+    for(int i=0;i<90;i++)sb_append(&text,"Line of description text.\n");
+    sb_append(&text,"https://example.org/a/long/url/that/wraps/across/the/available/width/of/the/description/pane");
+    free(u->detail_item.description);u->detail_item.description=sb_take(&text);ux_render(u);
+    review_focus(u,HIT_DESC_LINK);ux_key(u,0,XKB_KEY_End);ux_key(u,0,XKB_KEY_Return);
+    assert(links_opened==before);
+    set_focus_zone(u,FOCUS_LIST);
+    for(int i=0;i<40 && !(u->focus_id==HIT_DESC_LINK && u->focus_link==1);i++) ux_key(u,0,XKB_KEY_Tab);
+    assert(u->focus_link==1 && u->desc_scroll_y>0 && links_opened==before);
+    ux_render(u);assert(desc_link_visible(u,1));ux_key(u,0,XKB_KEY_Return);
+    assert(links_opened==before+1 && strstr(last_url,"/a/long/url"));
+    review_focus(u,HIT_DESC_LINK);u->dragging_desc_scrollbar=true;
+    Rect track=u->last_layout.desc_scrollbar;
+    motion(u,track.x+1,track.y+track.h);
+    assert(u->focus_id==HIT_SEARCH_BOX);u->dragging_desc_scrollbar=false;
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_menu_consumption(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    KeyBinding *saved=cfg.key_bindings;size_t count=cfg.key_binding_count;
+    xkb_keysym_t keys[]={XKB_KEY_Return,XKB_KEY_KP_Enter,XKB_KEY_space,XKB_KEY_Up,
+        XKB_KEY_Down,XKB_KEY_Home,XKB_KEY_End,XKB_KEY_Escape,XKB_KEY_Tab,XKB_KEY_ISO_Left_Tab};
+    for(int action=0;action<2;action++)for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++) {
+        KeyBinding binding={.action=action ? ACT_QUIT : ACT_TOGGLE_HELP,.keysym=keys[i]};
+        cfg.key_bindings=&binding;cfg.key_binding_count=1;
+        set_focus_zone(u,FOCUS_LIST);build_ctx_menu(u,&u->list.items[0],2,2,false);
+        int before=activations,q=quits;
+        ui_on_key(u,0,keys[i],"",false);assert(u->ctx_menu.open && activations==before);
+        ux_key(u,0,keys[i]);assert(!u->show_help && quits==q);
+        assert(activations==before+(i<3));
+        if(i>=3 && i<=6)assert(u->ctx_menu.open);
+        else assert(!u->ctx_menu.open);
+    }
+    for(int action=0;action<2;action++) {
+        KeyBinding binding={.action=action ? ACT_QUIT : ACT_TOGGLE_HELP,.keysym=XKB_KEY_F8};
+        cfg.key_bindings=&binding;cfg.key_binding_count=1;
+        build_ctx_menu(u,&u->list.items[0],2,2,false);int q=quits;ux_key(u,0,XKB_KEY_F8);
+        if(action) assert(quits==q+1);else {assert(u->show_help);toggle_help_modal(u,false);}
+    }
+    cfg.key_bindings=saved;cfg.key_binding_count=count;
+    build_ctx_menu(u,&u->list.items[0],2,2,false);ux_key(u,TT_MOD_CTRL,XKB_KEY_comma);
+    assert(u->ctx_menu.open && u->settings.mode==SETTINGS_CLOSED);
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_modal_geometry(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    char dir[PATH_MAX];regression_temp_dir(dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json"),*lock=tt_asprintf("%s.lock",path);
+    cfg.save_path=tt_strdup(path);
+    for(int variant=0;variant<6;variant++) {
+        ux_render(u);review_focus(u,HIT_ACT_AUTOPLAY);int before=activations,toggle=ux_toggles;
+        ux_key(u,TT_MOD_CTRL,XKB_KEY_comma);assert(u->settings.mode==SETTINGS_PREVIEW);
+        if(variant==0)cfg.font_size+=2;
+        if(variant==1)cfg.scale=1.25;
+        if(variant==2)cfg.thumb_size+=8;
+        if(variant==3)cfg.show_extra_metadata=!cfg.show_extra_metadata;
+        settings_refresh_geometry(u);
+        if(variant==4) {
+            cfg.font_size+=2;
+            settings_activate(u,ROW_COUNT+1);assert(u->settings.mode==SETTINGS_CONFIRM);
+            settings_activate(u,ROW_COUNT+1);assert(u->settings.mode==SETTINGS_SAVED);
+            settings_back(u);
+        } else settings_close(u,true);
+        ux_key(u,0,XKB_KEY_Return);assert(ux_toggles==toggle && activations==before);
+        ux_render(u);assert(u->focus_id==HIT_ACT_AUTOPLAY);
+        ux_key(u,0,XKB_KEY_Return);assert(ux_toggles==toggle+1 && activations==before);
+    }
+    cfg.scale=1;ux_render(u);review_focus(u,HIT_ACT_AUTOPLAY);toggle_help_modal(u,true);
+    ui_on_resize(u,1366,850);toggle_help_modal(u,false);ux_render(u);
+    assert(u->focus_id==HIT_ACT_AUTOPLAY);
+    toggle_help_modal(u,true);strcpy(u->detail_item.id,"changed");u->has_last_layout=false;
+    toggle_help_modal(u,false);ux_render(u);assert(u->focus_id==HIT_SEARCH_BOX);
+    ui_destroy(u);config_free(&cfg);
+    unlink(path);unlink(lock);rmdir(dir);free(lock);free(path);
+}
+static void test_regions(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    free(u->detail_item.description);u->detail_item.description=tt_strdup("");ux_render(u);
+    set_focus_zone(u,FOCUS_LIST);ux_key(u,0,XKB_KEY_F6);assert(u->focus_id==HIT_ACT_PLAY);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F6);assert(u->focus_id==HIT_LIST_AREA);
+    ui_on_resize(u,640,200);ux_render(u);set_focus_zone(u,FOCUS_LIST);
+    ux_key(u,0,XKB_KEY_F6);assert(u->focus_id==HIT_SEARCH_BOX);
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_toolbar_navigation(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);u->show_filters=true;ux_render(u);
+    MediaItem b={.id="second",.kind=ITEM_VIDEO,.title="Second"};assert(media_list_append_copy(&u->list,&b));
+    HitId ids[]={HIT_BTN_FILTERS,HIT_BTN_HELP,HIT_BTN_SETTINGS,HIT_BTN_SORT,HIT_BTN_TYPE,HIT_BTN_LIVE};
+    xkb_keysym_t keys[]={XKB_KEY_Down,XKB_KEY_j,XKB_KEY_Home,XKB_KEY_End,XKB_KEY_Page_Down};
+    for(size_t i=0;i<sizeof(ids)/sizeof(*ids);i++) {
+        review_focus(u,ids[i]);ssize_t before=u->selected_idx;
+        for(size_t k=0;k<sizeof(keys)/sizeof(*keys);k++)ux_key(u,0,keys[k]);
+        assert(u->selected_idx==before);ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);assert(!u->ctx_menu.open);
+    }
+    ui_destroy(u);config_free(&cfg);
+}
+
+static uint32_t perimeter_pixel(UiState *u,Rect r) {
+    cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,u->win_w,u->win_h);
+    cairo_t *cr=cairo_create(surface);ui_on_render(u,cr,u->win_w,u->win_h);
+    cairo_surface_flush(surface);int x=(int)r.x+1,y=(int)(r.y+r.h/2);
+    uint32_t pixel;memcpy(&pixel,cairo_image_surface_get_data(surface)+
+        y*cairo_image_surface_get_stride(surface)+x*4,4);
+    cairo_destroy(cr);cairo_surface_destroy(surface);return pixel;
+}
+static void check_indicator_pixels(HitId id) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    cfg.theme.base.bg=(ColorRGBA){255,255,255,255};
+    cfg.theme.text_normal.fg=(ColorRGBA){255,255,255,255};
+    cfg.theme.text_normal.bg=(ColorRGBA){0,0,0,255};
+    ui_set_search_text(u,"text");ux_render(u);
+    Rect r=id==HIT_LIST_AREA ? u->last_layout.list_area : u->last_layout.btn_search_clear;
+    set_focus_zone(u,FOCUS_DETAIL);uint32_t plain=perimeter_pixel(u,r);
+    review_focus(u,id);uint32_t focus=perimeter_pixel(u,r);
+    assert(focus!=plain);
+    ColorRGBA color={(focus>>16)&255,(focus>>8)&255,focus&255,255};
+    assert(color_contrast(color,cfg.theme.text_normal.bg)>=3);
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_clear_indicator(void) {check_indicator_pixels(HIT_BTN_SEARCH_CLEAR);}
+static void test_results_indicator(void) {check_indicator_pixels(HIT_LIST_AREA);}
+static void test_hint_ownership(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);KeyAction action;
+    motion(u,u->last_layout.btn_help.x+2,u->last_layout.btn_help.y+2);
+    assert(!strcmp(current_control_hint(u,&action),"Help"));
+    set_focus_zone(u,FOCUS_SEARCH);ux_key(u,0,XKB_KEY_Tab);
+    assert(!strcmp(current_control_hint(u,&action),"Search"));int before=redraws;
+    motion(u,u->last_layout.btn_help.x+3,u->last_layout.btn_help.y+3);
+    assert(redraws>before && !strcmp(current_control_hint(u,&action),"Help"));
+    ui_on_pointer_leave(u);assert(!strcmp(current_control_hint(u,&action),"Search"));
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_hint_bindings(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);KeyAction action;
+    KeyBinding *saved=cfg.key_bindings;size_t count=cfg.key_binding_count;
+    KeyBinding bindings[]={{.action=ACT_QUIT,.keysym=XKB_KEY_F6},
+        {.action=ACT_QUIT,.keysym=XKB_KEY_F10,.mods=TT_MOD_SHIFT}};
+    cfg.key_bindings=bindings;cfg.key_binding_count=2;
+    char text[64];region_shortcuts(u,text,sizeof(text));assert(!strcmp(text,"Shift+F6"));
+    const char *hint=control_hint(u,HIT_LIST_AREA,&action);
+    assert(strstr(hint,"Shift+F6") && !strstr(hint,"Shift+F10") && strstr(hint,"Right-Click"));
+    bindings[0].mods=TT_MOD_SHIFT;region_shortcuts(u,text,sizeof(text));assert(!strcmp(text,"F6"));
+    cfg.key_bindings=saved;cfg.key_binding_count=count;
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_typing_measurements(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    composition(u,"",0,"");font_measurements=0;
+    ui_on_key(u,0,XKB_KEY_a,"a",true);ux_key(u,0,XKB_KEY_Left);ux_key(u,0,XKB_KEY_Delete);
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_Shift_L);ux_key(u,TT_MOD_CTRL,XKB_KEY_Control_L);
+    assert(font_measurements==0);
+    ux_key(u,0,XKB_KEY_Tab);assert(font_measurements>0);
+    font_measurements=0;ux_key(u,0,XKB_KEY_Return);assert(font_measurements>0);
+    ui_destroy(u);config_free(&cfg);
+}
+static void test_traversal_composition(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    for(int history=0;history<2;history++) {
+        u->view_kind=history ? UI_VIEW_HISTORY : UI_VIEW_SEARCH;
+        composition(u,"start",5,"_END");int before=submitted_count;
+        ux_key(u,0,XKB_KEY_Tab);assert(u->focus_id==HIT_BTN_SEARCH_CLEAR && !strcmp(u->search_buf,"start_END"));
+        ux_key(u,0,XKB_KEY_Tab);assert(u->focus_id==HIT_BTN_GO && submitted_count==before);
+        ux_key(u,0,XKB_KEY_Return);assert(submitted_count==before+1 && !strcmp(submitted,"start_END"));
+        composition(u,"",0,"世界");ux_key(u,0,XKB_KEY_Tab);
+        assert(u->focus_id==HIT_BTN_SEARCH_CLEAR && !strcmp(u->search_buf,"世界"));
+        ux_key(u,0,XKB_KEY_Return);assert(u->search_len==0 && u->ime_preedit_len==0);
+        composition(u,"a世界z",1,"é");ux_key(u,TT_MOD_SHIFT,XKB_KEY_ISO_Left_Tab);
+        assert(!strcmp(u->search_buf,"aé世界z") && !u->ime_preedit_len);
+    }
+    ui_destroy(u);config_free(&cfg);
+}
+static int page_requests, downloads;
+static void pending_page(void *ctx){(void)ctx;page_requests++;}
+static void pending_download(void *ctx){(void)ctx;downloads++;simulated_download=true;}
+static void test_disabled_focus(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    u->cbs.on_next_page=pending_page;u->cbs.on_download_video=pending_download;
+    u->list.continuation_token=tt_strdup("next");ux_render(u);review_focus(u,HIT_BTN_NEXT_PAGE);
+    int play=activations;ux_key(u,0,XKB_KEY_Return);assert(page_requests==1 && u->loading_more);
+    xkb_keysym_t keys[]={XKB_KEY_Return,XKB_KEY_KP_Enter,XKB_KEY_space};
+    for(int i=0;i<9;i++)ux_key(u,0,keys[i%3]);
+    assert(page_requests==1 && activations==play && u->focus_id==HIT_BTN_NEXT_PAGE);
+    ux_render(u);Rect r=u->last_layout.btn_next_page;uint32_t focused=perimeter_pixel(u,r);
+    set_focus_zone(u,FOCUS_SEARCH);assert(perimeter_pixel(u,r)!=focused);
+    u->loading_more=false;ux_render(u);review_focus(u,HIT_BTN_NEXT_PAGE);
+    ux_key(u,0,XKB_KEY_Return);assert(page_requests==2);ux_key(u,0,XKB_KEY_Tab);
+    assert(u->focus_id!=HIT_BTN_NEXT_PAGE);u->loading_more=false;ux_render(u);
+    review_focus(u,HIT_BTN_NEXT_PAGE);free(u->list.continuation_token);u->list.continuation_token=NULL;
+    int before=redraws;ux_key(u,0,XKB_KEY_Return);
+    assert(u->focus_id==HIT_SEARCH_BOX && redraws>before && activations==play);
+    ux_render(u);assert(u->focus_id==HIT_SEARCH_BOX);
+    review_focus(u,HIT_ACT_DOWNLOAD);ux_key(u,0,XKB_KEY_Return);assert(downloads==1);
+    for(int i=0;i<9;i++)ux_key(u,0,keys[i%3]);
+    assert(downloads==1 && activations==play && u->focus_id==HIT_ACT_DOWNLOAD);
+    ux_render(u);r=u->last_layout.act_download;focused=perimeter_pixel(u,r);
+    set_focus_zone(u,FOCUS_SEARCH);assert(perimeter_pixel(u,r)!=focused);
+    simulated_download=false;ux_render(u);review_focus(u,HIT_ACT_DOWNLOAD);
+    ux_key(u,0,XKB_KEY_Return);assert(downloads==2);simulated_download=false;
+    ui_destroy(u);config_free(&cfg);
+}
+
 int main(void) {
+    test_clear_indicator();test_results_indicator();test_hint_ownership();test_hint_bindings();
+    test_typing_measurements();test_traversal_composition();test_disabled_focus();
+    test_menu_identity();test_go_composition();
+    test_suspended_links();test_link_visibility();test_menu_consumption();test_modal_geometry();
+    test_regions();test_toolbar_navigation();
+    reset_hooks();test_keyboard_controls();
     reset_hooks();test_settings_overlay_controls();
     reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
