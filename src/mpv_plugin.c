@@ -313,6 +313,17 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
     }
 }
 
+static void sync_input_geometry(WaylandApp *wl) {
+    int pw, ph, lw, lh;
+    if (!wl || !wl->app || !wl->app->ui ||
+        !tt_mpv_osd_dims(wl->osd_w, wl->osd_h, wl->hidpi_scale, &pw, &ph, &lw, &lh)) return;
+    if (lw != wl->logical_w || lh != wl->logical_h) {
+        wl->logical_w = lw;
+        wl->logical_h = lh;
+        ui_on_resize(wl->app->ui, lw, lh);
+    }
+}
+
 static void mpv_overlay_render_if_needed(WaylandApp *wl) {
     if (!wl || !wl->visible || !wl->dirty || !wl->app || !wl->app->ui) return;
 
@@ -1120,6 +1131,7 @@ static void handle_client_message(WaylandApp *wl, const mpv_event_client_message
                 return;
             }
 
+            sync_input_geometry(wl);
             double mx = 0.0, my = 0.0;
             if (wl->osd_w > 0 && wl->osd_h > 0 && wl->logical_w > 0 && wl->logical_h > 0) {
                 mx = wl->mouse_phys_x * ((double)wl->logical_w / (double)wl->osd_w);

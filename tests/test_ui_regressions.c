@@ -293,6 +293,67 @@ static void send_escape(WaylandApp *w) {
     mpv_event_client_message msg={.num_args=5,.args=args};
     handle_client_message(w,&msg);
 }
+static void test_settings_resize(void) {
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    UiState u={.cfg=&cfg,.font_family="Sans",.win_w=1100,.win_h=850};
+    PangoContext *context=pango_font_map_create_context(pango_cairo_font_map_get_default());
+    u.measure_pl=pango_layout_new(context);g_object_unref(context);
+    AppState app={.ui=&u};
+    WaylandApp w={.app=&app,.visible=true,.osd_w=1100,.osd_h=850,.hidpi_scale=1};u.wl=&w;
+    for(int dropdown=0;dropdown<2;dropdown++) {
+        settings_open(&u);
+        int original=cfg.font_size;cfg.font_size++;
+        u.settings.dropdown=dropdown;u.settings.focus=ROW_QUALITY;
+        ui_on_resize(&u,320,200);
+        assert(u.settings.max_scroll>0);
+        settings_scroll(&u,100000);assert(u.settings.scroll==u.settings.max_scroll);
+        settings_scroll(&u,-100000);assert(u.settings.scroll==0);
+        SettingsLayout wheel_layout;settings_layout(&u,&wheel_layout);
+        SettingsDropdown menu=settings_dropdown_layout(&u.settings,&wheel_layout);
+        int expected_offset=(int)fmin(settings_option_count(&u.settings,u.settings.focus)-menu.visible,
+                                      u.settings.option_offset+1);
+        ui_on_pointer_axis(&u,0,40);
+        assert(dropdown ? u.settings.option_offset==expected_offset : u.settings.scroll>0);
+        settings_scroll(&u,-100000);
+        ui_on_key(&u,0,XKB_KEY_Page_Down,"",true);
+        ui_on_key(&u,0,XKB_KEY_Page_Up,"",true);
+        cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,320,200);
+        cairo_t *cr=cairo_create(surface);render_settings(&u,cr);
+        assert(u.settings.scroll>=0 && u.settings.scroll<=u.settings.max_scroll);
+        cairo_destroy(cr);cairo_surface_destroy(surface);
+        SettingsLayout layout;settings_layout(&u,&layout);
+        double x=layout.back.x+layout.back.w/2,y=layout.back.y+layout.back.h/2;
+        pointer(&u,TT_BTN_LEFT,true,false,x,y);
+        ui_on_resize(&u,640,400);
+        settings_layout(&u,&layout);x=layout.back.x+layout.back.w/2;y=layout.back.y+layout.back.h/2;
+        pointer(&u,TT_BTN_LEFT,false,false,x,y);
+        assert(u.settings.mode==SETTINGS_PREVIEW);
+        settings_layout(&u,&wheel_layout);
+        menu=settings_dropdown_layout(&u.settings,&wheel_layout);
+        expected_offset=(int)fmin(settings_option_count(&u.settings,u.settings.focus)-menu.visible,
+                                  u.settings.option_offset+1);
+        ui_on_pointer_axis(&u,0,40);
+        assert(dropdown ? u.settings.option_offset==expected_offset : u.settings.scroll>0);
+        ui_on_key(&u,0,XKB_KEY_Page_Up,"",true);
+        double sx=layout.save.x+layout.save.w/2,sy=layout.save.y+layout.save.h/2;
+        pointer(&u,TT_BTN_LEFT,true,true,sx,sy);pointer(&u,TT_BTN_LEFT,false,false,sx,sy);
+        assert(u.settings.mode==SETTINGS_PREVIEW);
+        pointer(&u,TT_BTN_LEFT,true,false,x,y);pointer(&u,TT_BTN_LEFT,false,false,x,y);
+        assert(u.settings.mode==SETTINGS_CLOSED && cfg.font_size==original);
+    }
+    settings_open(&u);int original=cfg.font_size;cfg.font_size++;
+    w.logical_w=640;w.logical_h=400;w.osd_w=320;w.osd_h=200;
+    /* Determine the new Cancel coordinates, then restore stale dimensions. */
+    ui_on_resize(&u,320,200);SettingsLayout l;settings_layout(&u,&l);
+    w.mouse_phys_x=l.back.x+l.back.w/2;w.mouse_phys_y=l.back.y+l.back.h/2;
+    ui_on_resize(&u,640,400);
+    const char *args[]={"key-binding","input","p","MBTN_LEFT",""};
+    mpv_event_client_message msg={.num_args=5,.args=args};handle_client_message(&w,&msg);
+    assert(w.logical_w==320 && w.logical_h==200);
+    assert(u.settings.mode==SETTINGS_CLOSED && cfg.font_size==original);
+    g_clear_object(&u.measure_pl);config_free(&cfg);
+}
+
 static void test_input_overlay(void) {
     TuiTubeConfig cfg={0};config_init_defaults(&cfg);
     UiState ui={0};ui.cfg=&cfg;ui.focus_zone=FOCUS_DETAIL;
@@ -476,6 +537,7 @@ static void reset_hooks(void) {
 int main(void) {
     reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
+    reset_hooks();test_settings_resize();
     reset_hooks();test_input_overlay();
     reset_hooks();test_history_menus();
     pango_cairo_font_map_set_default(NULL);FcFini();return 0;

@@ -3007,6 +3007,8 @@ static void settings_layout(UiState *ui, SettingsLayout *layout) {
         .row = row, .row_content = row_content, .control = control, .pad = pad,
         .text_scale = text_scale
     };
+    ui->settings.max_scroll = fmax(0.0, content_h - body.h);
+    ui->settings.scroll = fmax(0.0, fmin(ui->settings.scroll, ui->settings.max_scroll));
 }
 
 static Rect settings_row_control(const SettingsLayout *l, double y) {
@@ -3865,6 +3867,13 @@ void ui_on_resize(void *ctx, int width, int height) {
     ui->win_w = width;
     ui->win_h = height;
     ui->ctx_menu.open = false;
+    ui->has_last_layout = false;
+    ui->pressed_id = HIT_NONE;
+    if (ui->settings.mode != SETTINGS_CLOSED) {
+        SettingsLayout layout;
+        settings_layout(ui, &layout);
+        ui->settings.pressed = -1;
+    }
     ui->text_selection_pending_link = false;
     ui->text_selection_dragging = false;
     wayland_request_redraw(ui->wl);
