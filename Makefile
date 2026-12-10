@@ -148,7 +148,7 @@ tuitube-debug: $(DBG_OBJS)
 build/test_runner: $(TST_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)
 
-REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c
+REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c tests/test_process_regressions.c
 REGRESSION_BINS := $(patsubst tests/%.c,build/%,$(REGRESSION_SRCS))
 REGRESSION_FLAGS := $(CFLAGS_DEBUG) -D_XOPEN_SOURCE=700 -UNDEBUG -ffunction-sections -fdata-sections
 
@@ -163,6 +163,11 @@ build/test_shorts_policy: build/regression/tests/test_shorts_policy.o build/regr
 
 build/test_mpv_import: build/regression/tests/test_mpv_import.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_process_regressions: build/regression/tests/test_process_regressions.o build/regression/src/config.o build/regression/src/model.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/regression/tests/test_process_regressions.o: src/util.c src/player.c
 
 build/test_http_dispatch: build/regression/tests/test_http_dispatch.o build/regression/src/util.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
@@ -212,6 +217,7 @@ test: build/test_runner tuitube.so $(REGRESSION_BINS)
 	./build/test_shorts_policy
 	./build/test_mpv_import
 	./build/test_http_dispatch
+	./build/test_process_regressions
 	@ulimit -c 0; if ./build/test_mpv_import --assert-failure >/dev/null 2>&1; then echo "Assertions disabled"; exit 1; fi
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'
 	! readelf -d ./tuitube.so | grep -qE 'NEEDED.*(libmpv|libwayland)'

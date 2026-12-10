@@ -2134,27 +2134,33 @@ bool tt_spawn_capture_stdout(const char *const *argv, size_t max_bytes, StrBuf *
     }
     if (pid == 0) {
         close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[1]);
+        if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+        if (pfd[1] != STDOUT_FILENO) close(pfd[1]);
         execvp(argv[0], (char *const *)argv);
         _exit(127);
     }
 
     close(pfd[1]);
     char buf[8192];
-    ssize_t n;
-    while ((n = read(pfd[0], buf, sizeof(buf))) > 0) {
-        if (max_bytes > 0 && out_stdout->len + (size_t)n > max_bytes) {
-            size_t rem = max_bytes > out_stdout->len ? max_bytes - out_stdout->len : 0;
-            if (rem > 0) sb_append_n(out_stdout, buf, rem);
-            break;
+    bool captured = true;
+    for (;;) {
+        ssize_t n = read(pfd[0], buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { captured = false; break; }
+        if (n == 0) break;
+        size_t count = (size_t)n;
+        if (max_bytes && count > max_bytes - out_stdout->len) {
+            count = max_bytes - out_stdout->len;
+            captured = false;
         }
-        sb_append_n(out_stdout, buf, (size_t)n);
+        if (!sb_append_n(out_stdout, buf, count)) { captured = false; break; }
+        if (!captured) break;
     }
     close(pfd[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return captured && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
 

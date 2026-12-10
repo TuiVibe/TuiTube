@@ -17,6 +17,7 @@
 #else
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <sys/socket.h>
@@ -2554,7 +2555,7 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
                 g_dl_slots[i].exit_status = (sig_atomic_t)wstatus;
                 g_dl_slots[i].done = 1;
             } else if (wp < 0 && errno == ECHILD) {
-                g_dl_slots[i].exit_status = 0;
+                g_dl_slots[i].exit_status = 1 << 8; /* Status lost: fail closed. */
                 g_dl_slots[i].done = 1;
             }
         }
@@ -2642,8 +2643,8 @@ bool player_copy_wl_copy(const char *text) {
     if (pid == 0) {
         setsid();
         close(pfd[1]);
-        dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]);
+        if (dup2(pfd[0], STDIN_FILENO) < 0) _exit(127);
+        if (pfd[0] != STDIN_FILENO) close(pfd[0]);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
@@ -2656,15 +2657,34 @@ bool player_copy_wl_copy(const char *text) {
     }
 
     close(pfd[0]);
-    size_t len = strlen(text);
-    size_t off = 0;
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &blocked, &previous) != 0) {
+        close(pfd[1]);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return false;
+    }
+    sigpending(&pending);
+    bool was_pending = sigismember(&pending, SIGPIPE) == 1;
+    size_t len = strlen(text), off = 0;
+    bool broken = false;
     while (off < len) {
         ssize_t w = write(pfd[1], text + off, len - off);
-        if (w <= 0) break;
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { broken = errno == EPIPE; break; }
         off += (size_t)w;
     }
     close(pfd[1]);
-    return true;
+    if (broken && !was_pending) {
+        struct timespec zero = {0};
+        while (sigtimedwait(&blocked, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return off == len && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
 

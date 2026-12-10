@@ -4161,29 +4161,23 @@ void ui_on_pointer_leave(void *ctx) {
 }
 
 static void copy_item_field_from(UiState *ui, const MediaItem *it, int which) {
-    if (!it) return;
-    if (which == 0) {
-        char url[160];
+    const char *text = NULL, *label = "field";
+    char url[160];
+    if (it && which == 0 && it->id[0]) {
+        label = "URL";
         if (it->kind == ITEM_CHANNEL) {
             snprintf(url, sizeof(url), "https://www.youtube.com/channel/%s", it->id);
-        } else if (!player_build_playback_url(it, url, sizeof(url))) {
-            return;
-        }
-        wayland_clipboard_copy(ui->wl, url);
-        ui_set_status(ui, "Copied URL to clipboard");
-    } else if (which == 1) {
-        const char *disp_title = media_item_display_title_for(it, ui->cfg->original_titles);
-        if (disp_title && disp_title[0]) {
-            wayland_clipboard_copy(ui->wl, disp_title);
-            ui_set_status(ui, "Copied title to clipboard");
-        }
-    } else if (which == 2) {
-        const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
-        if (desc && desc[0]) {
-            wayland_clipboard_copy(ui->wl, desc);
-            ui_set_status(ui, "Copied description to clipboard");
-        }
+            text = url;
+        } else if (player_build_playback_url(it, url, sizeof(url))) text = url;
+    } else if (it && which == 1) {
+        label = "title";
+        text = media_item_display_title_for(it, ui->cfg->original_titles);
+    } else if (it && which == 2) {
+        label = "description";
+        text = media_item_display_description_for(it, ui->cfg->original_titles);
     }
+    bool ok = text && text[0] && wayland_clipboard_copy(ui->wl, text);
+    ui_set_status(ui, ok ? "Copied %s to clipboard" : "Could not copy %s to clipboard", label);
 }
 
 static void copy_item_field(UiState *ui, int which) {

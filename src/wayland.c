@@ -1474,25 +1474,28 @@ void wayland_minimize(WaylandApp *wl) {
 }
 
 bool wayland_clipboard_copy(WaylandApp *wl, const char *text) {
-    if (!text) return false;
+    if (!text || !text[0]) return false;
+    bool native = false;
     if (wl && wl->data_mgr && wl->data_device) {
-        free(wl->owned_clipboard);
-        wl->owned_clipboard = tt_strdup(text);
-        if (wl->clipboard_source) {
-            wl_data_source_destroy(wl->clipboard_source);
-            wl->clipboard_source = NULL;
-        }
-        wl->clipboard_source = wl_data_device_manager_create_data_source(wl->data_mgr);
-        if (wl->clipboard_source) {
-            wl_data_source_add_listener(wl->clipboard_source, &data_source_listener, wl);
-            wl_data_source_offer(wl->clipboard_source, "text/plain;charset=utf-8");
-            wl_data_source_offer(wl->clipboard_source, "text/plain");
-            wl_data_device_set_selection(wl->data_device, wl->clipboard_source, wl->last_serial);
-            wl_display_flush(wl->display);
-        }
+        char *replacement = tt_strdup(text);
+        struct wl_data_source *source = replacement ?
+            wl_data_device_manager_create_data_source(wl->data_mgr) : NULL;
+        if (source) {
+            if (wl_data_source_add_listener(source, &data_source_listener, wl) == 0) {
+                wl_data_source_offer(source, "text/plain;charset=utf-8");
+                wl_data_source_offer(source, "text/plain");
+                wl_data_device_set_selection(wl->data_device, source, wl->last_serial);
+                if (wl->clipboard_source) wl_data_source_destroy(wl->clipboard_source);
+                free(wl->owned_clipboard);
+                wl->owned_clipboard = replacement;
+                wl->clipboard_source = source;
+                native = true;
+                wl_display_flush(wl->display);
+            } else { wl_data_source_destroy(source); free(replacement); }
+        } else free(replacement);
     }
-    player_copy_wl_copy(text);
-    return true;
+    bool fallback = player_copy_wl_copy(text);
+    return native || fallback;
 }
 
 char *wayland_clipboard_paste(WaylandApp *wl) {

@@ -82,6 +82,15 @@ static void test_selection_helpers(void) {
     ui.measure_pl = pango_layout_new(pctx);
     g_object_unref(pctx);
 
+    for (int field=0;field<3;field++) {
+        clipboard_fail=false;copy_item_field_from(&ui,&ui.detail_item,field);
+        assert(strstr(ui.status_text,"Copied"));
+        clipboard_fail=true;copy_item_field_from(&ui,&ui.detail_item,field);
+        assert(strstr(ui.status_text,"Could not copy"));
+    }
+    clipboard_fail=false;
+    MediaItem empty={0};copy_item_field_from(&ui,&empty,2);
+    assert(strstr(ui.status_text,"Could not copy"));
     str_list_add(&ui.inflight_keys,&ui.inflight_count,&ui.inflight_cap,"retry");
     ui_on_thumb_request_failed(&ui,"retry");
     assert(!ui.inflight_count && !ui.failed_count);
