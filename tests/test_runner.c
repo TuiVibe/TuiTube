@@ -22,6 +22,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "win32_resources.h"
 #else
 #include <errno.h>
 #include <poll.h>
@@ -1815,6 +1816,28 @@ static void test_thumb_cache_flush_ram_and_drop_jobs(void) {
     http_pool_drop_thumbnails(pool);
     http_pool_destroy(pool);
 }
+
+#ifdef _WIN32
+static void test_win32_executable_icons(void) {
+    const wchar_t *paths[] = {L"./tuitube.exe", L"./tuitube-debug.exe"};
+    const int sizes[] = {16, 32};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        HMODULE module = LoadLibraryExW(paths[i], NULL,
+                                      LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        assert(module != NULL);
+        HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(IDI_TUITUBE), RT_GROUP_ICON);
+        assert(resource != NULL);
+        assert(SizeofResource(module, resource) > 0);
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); j++) {
+            HICON icon = (HICON)LoadImageW(module, MAKEINTRESOURCEW(IDI_TUITUBE),
+                                         IMAGE_ICON, sizes[j], sizes[j], 0);
+            assert(icon != NULL);
+            assert(DestroyIcon(icon));
+        }
+        assert(FreeLibrary(module));
+    }
+}
+#endif
 
 static void test_win32_cmdline_quoting(void) {
     StrBuf sb;
@@ -4755,6 +4778,9 @@ int main(void) {
     RUN_TEST(test_mpv_key_mouse_and_unicode_parsing);
     RUN_TEST(test_config_explicit_format_and_slang_flags);
     RUN_TEST(test_thumb_cache_flush_ram_and_drop_jobs);
+#ifdef _WIN32
+    RUN_TEST(test_win32_executable_icons);
+#endif
     RUN_TEST(test_win32_cmdline_quoting);
     RUN_TEST(test_windows_paths_and_script_opts);
     RUN_TEST(test_ttf_family_name_parser);

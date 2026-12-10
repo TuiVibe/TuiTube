@@ -1,0 +1,3 @@
+#include "win32_resources.h"
+
+IDI_TUITUBE ICON "assets/icons/tuitube.ico"

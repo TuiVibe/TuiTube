@@ -1,6 +1,7 @@
 #include "wayland.h"
 #include "config.h"
 #include "util.h"
+#include "win32_resources.h"
 
 #include <dwmapi.h>
 #include <imm.h>
@@ -668,8 +669,10 @@ WaylandApp *wayland_create(int init_width, int init_height, const char *title,
     wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = win32_wndproc;
     wc.hInstance = hinst;
-    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    wc.hIconSm = wc.hIcon;
+    wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(IDI_TUITUBE));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    /* Let Windows select the small icon from the class icon resource. */
+    wc.hIconSm = NULL;
     wc.hCursor = wl->cursors[TT_CURSOR_DEFAULT];
     wc.lpszClassName = WIN32_WND_CLASS;
 

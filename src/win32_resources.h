@@ -1,0 +1,6 @@
+#ifndef TUITUBE_WIN32_RESOURCES_H
+#define TUITUBE_WIN32_RESOURCES_H
+
+#define IDI_TUITUBE 101
+
+#endif

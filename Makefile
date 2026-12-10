@@ -25,6 +25,8 @@ all: release
 
 ifeq ($(TARGET_OS),windows)
 
+WINDRES ?= windres
+
 WIN_PKG_DEPS := cairo pangocairo glib-2.0 libcurl yyjson libjpeg libpng sqlite3
 WIN_PKG_CFLAGS := $(shell pkg-config --cflags $(WIN_PKG_DEPS))
 WIN_PKG_LIBS := $(shell pkg-config --libs $(WIN_PKG_DEPS))
@@ -43,6 +45,7 @@ REL_OBJS_WIN := $(patsubst %.c,build/win-release/%.o,$(ALL_SRCS_WIN))
 DBG_OBJS_WIN := $(patsubst %.c,build/win-debug/%.o,$(ALL_SRCS_WIN))
 PLG_OBJS_WIN := $(patsubst %.c,build/win-plugin/%.o,$(PLUGIN_SRCS_WIN))
 TST_OBJS_WIN := $(patsubst %.c,build/win-debug/%.o,$(CORE_SRCS)) build/win-test/tests/test_runner.o
+WIN_RESOURCE_OBJ := build/win-resources/tuitube.o
 
 release: tuitube.exe tuitube.dll tuitube-plugin.dll
 
@@ -50,7 +53,7 @@ plugin: tuitube.dll tuitube-plugin.dll
 
 debug: tuitube-debug.exe
 
-tuitube.exe: $(REL_OBJS_WIN)
+tuitube.exe: $(REL_OBJS_WIN) $(WIN_RESOURCE_OBJ)
 	$(CC) $(WIN_CFLAGS_RELEASE) -flto=auto -Wl,--gc-sections -s -mwindows -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
 tuitube.dll: src/mpv_plugin_win_loader.c src/mpv_cplugin.h
@@ -59,13 +62,13 @@ tuitube.dll: src/mpv_plugin_win_loader.c src/mpv_cplugin.h
 tuitube-plugin.dll: $(PLG_OBJS_WIN)
 	$(CC) $(WIN_PLUGIN_CFLAGS) -flto=auto -Wl,--gc-sections -s -shared -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
-tuitube-debug.exe: $(DBG_OBJS_WIN)
+tuitube-debug.exe: $(DBG_OBJS_WIN) $(WIN_RESOURCE_OBJ)
 	$(CC) $(WIN_CFLAGS_DEBUG) -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
 build/test_runner.exe: $(TST_OBJS_WIN)
 	$(CC) $(WIN_CFLAGS_DEBUG) -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
-test: build/test_runner.exe tuitube.dll tuitube-plugin.dll
+test: build/test_runner.exe tuitube.dll tuitube-plugin.dll tuitube.exe tuitube-debug.exe
 	./build/test_runner.exe
 	objdump -p ./tuitube.dll | grep -qE '\bmpv_open_cplugin\b'
 	objdump -p ./tuitube.dll | grep -qE '\bpfn_mpv_wait_event\b'
@@ -77,6 +80,10 @@ test: build/test_runner.exe tuitube.dll tuitube-plugin.dll
 lint: $(VERSION_FILE)
 	$(CC) $(WIN_CFLAGS_BASE) -Werror -fsyntax-only $(ALL_SRCS_WIN) tests/test_runner.c
 	$(CC) $(WIN_CFLAGS_BASE) -DMPV_CPLUGIN_DYNAMIC_SYM -Werror -fsyntax-only src/mpv_plugin.c src/mpv_plugin_win_loader.c
+
+$(WIN_RESOURCE_OBJ): src/tuitube.rc src/win32_resources.h assets/icons/tuitube.ico
+	@mkdir -p $(dir $@)
+	$(WINDRES) -I src -I . -O coff -i $< -o $@
 
 build/win-release/%.o: %.c | $(VERSION_FILE)
 	@mkdir -p $(dir $@)
