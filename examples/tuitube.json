@@ -30,6 +30,9 @@
   "save_history": true,
   "dim_watched_videos": true,
   "feed_use_rss": true,
+  // Hide Shorts in general discovery and independently in Subscription Feed
+  "hide_shorts": false,
+  "feed_hide_shorts": false,
   "max_feed_videos_per_channel": 15,
   "max_feed_age": "1 month",
   "allow_hdr": false,

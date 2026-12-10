@@ -51,6 +51,7 @@ typedef struct {
     char list_id[128];
     char resolved_url[256];
     bool prefer_live_tab;
+    bool is_short;
 } ParsedUrl;
 
 void innertube_set_locale(const char *hl, const char *gl);
@@ -96,6 +97,7 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
                       char *err_buf, size_t err_cap);
 bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
                               const char *continuation, bool hide_members_only,
+                              bool hide_shorts,
                               MediaList *out_list, char *err_buf, size_t err_cap);
 bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
                                     bool hide_members_only, MediaItem *out);
@@ -107,7 +109,7 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
                            char *err_buf, size_t err_cap);
 bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                           int max_per_channel, int64_t max_age_sec, int64_t now_epoch,
-                          bool hide_members_only, MediaList *out_list,
+                          bool hide_members_only, bool hide_shorts, MediaList *out_list,
                           HttpPool *pool, uint64_t gen,
                           char *err_buf, size_t err_cap);
 

@@ -73,7 +73,8 @@ static void test_temp_base(char *out, size_t cap) {
     }
     snprintf(out, cap, ".");
 #else
-    snprintf(out, cap, "/tmp");
+    const char *tmp = getenv("TMPDIR");
+    snprintf(out, cap, "%s", tmp && tmp[0] ? tmp : "/tmp");
 #endif
 }
 
@@ -86,7 +87,9 @@ static void test_make_temp_dir(const char *prefix, char *out, size_t cap) {
              (unsigned long)GetCurrentProcessId(), ++seq);
     assert(tt_mkdir_p(out, 0755));
 #else
-    snprintf(out, cap, "/tmp/%s_XXXXXX", prefix);
+    char base[PATH_MAX];
+    test_temp_base(base, sizeof(base));
+    snprintf(out, cap, "%s/%s_XXXXXX", base, prefix);
     assert(mkdtemp(out) != NULL);
 #endif
 }
@@ -269,9 +272,11 @@ static void test_url_parsing(void) {
 
     assert(innertube_parse_input_url("https://youtube.com/shorts/shortVid123", &u));
     assert(u.kind == URL_VIDEO && strcmp(u.id, "shortVid123") == 0);
+    assert(u.is_short);
 
     assert(innertube_parse_input_url("https://m.youtube.com/live/liveVid4567", &u));
     assert(u.kind == URL_VIDEO && strcmp(u.id, "liveVid4567") == 0);
+    assert(!u.is_short);
 
     assert(innertube_parse_input_url("https://www.youtube.com/playlist?list=PL1234567890", &u));
     assert(u.kind == URL_PLAYLIST && strcmp(u.id, "PL1234567890") == 0);
@@ -311,6 +316,42 @@ static void test_url_parsing(void) {
 
     assert(!innertube_parse_input_url("c programming wayland tutorial", &u));
     assert(u.kind == URL_NONE);
+}
+
+static void test_shorts_classification_and_filter(void) {
+    const char *json =
+        "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{"
+        "\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":["
+        "{\"videoRenderer\":{\"videoId\":\"short-marked\","
+        "\"title\":{\"simpleText\":\"Marked short\"},"
+        "\"lengthText\":{\"simpleText\":\"0:20\"},"
+        "\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{"
+        "\"style\":\"SHORTS\",\"text\":{\"simpleText\":\"0:20\"}}}]}},"
+        "{\"videoRenderer\":{\"videoId\":\"normal-short\","
+        "\"title\":{\"simpleText\":\"Normal short video\"},"
+        "\"lengthText\":{\"simpleText\":\"0:20\"}}}"
+        "]}}]}}}}}";
+    MediaList list;
+    media_list_init(&list);
+    char err[128] = {0};
+    assert(innertube_parse_search_json(json, strlen(json), &list, err, sizeof(err)));
+    assert(list.count == 2);
+    assert(list.items[0].is_short && !list.items[1].is_short);
+    MediaItem marked = {0}, sparse = {.kind = ITEM_VIDEO};
+    assert(media_item_copy(&marked, &list.items[0]) && marked.is_short);
+    media_item_merge_details(&marked, &sparse);
+    assert(marked.is_short);
+    media_item_free_fields(&marked);
+    list.heading = tt_strdup("Shorts fixture");
+    list.continuation_token = tt_strdup("next-page");
+    media_list_filter_shorts(&list);
+    assert(list.count == 1 && strcmp(list.items[0].id, "normal-short") == 0);
+    assert(!strcmp(list.heading, "Shorts fixture") && !strcmp(list.continuation_token, "next-page"));
+    MediaItem copy = {0};
+    assert(media_item_copy(&copy, &list.items[0]));
+    assert(!copy.is_short);
+    media_item_free_fields(&copy);
+    media_list_free(&list);
 }
 
 static void test_innertube_search_browse_next_json(void) {
@@ -1405,6 +1446,7 @@ static void test_config_members_only_and_download(void) {
     TuiTubeConfig cfg;
     assert(config_load(&cfg, tmpdir));
     assert(cfg.hide_members_only == true);
+    assert(cfg.hide_shorts == false && cfg.feed_hide_shorts == false);
     assert(cfg.download_dir && strcmp(cfg.download_dir, "~/MyVideos") == 0);
 
     char *resolved = config_resolve_download_dir(&cfg);
@@ -1441,6 +1483,33 @@ static void test_config_members_only_and_download(void) {
     assert(tt_write_file_atomic(cfg_file, visibility_json, strlen(visibility_json)));
     assert(config_load(&cfg, tmpdir));
     assert(cfg.hide_members_only == false);
+    config_free(&cfg);
+
+    const char *shorts_json = "{\"hide_shorts\": true, \"feed_hide_shorts\": false}";
+    assert(tt_write_file_atomic(cfg_file, shorts_json, strlen(shorts_json)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.hide_shorts == true && cfg.feed_hide_shorts == false);
+    config_free(&cfg);
+
+    char override_file[PATH_MAX + 32];
+    snprintf(override_file, sizeof(override_file), "%s/override.json", tmpdir);
+    for (int general = 0; general < 2; general++) {
+        for (int feed = 0; feed < 2; feed++) {
+            char json[96];
+            snprintf(json, sizeof(json), "{\"hide_shorts\":%s,\"feed_hide_shorts\":%s}",
+                     general ? "true" : "false", feed ? "true" : "false");
+            assert(tt_write_file_atomic(override_file, json, strlen(json)));
+            assert(config_load_from(&cfg, tmpdir, override_file));
+            assert(cfg.hide_shorts == (bool)general && cfg.feed_hide_shorts == (bool)feed);
+            config_free(&cfg);
+        }
+    }
+    test_unlink_file(override_file);
+
+    const char *invalid_shorts_json = "{\"hide_shorts\": \"yes\", \"feed_hide_shorts\": 1}";
+    assert(tt_write_file_atomic(cfg_file, invalid_shorts_json, strlen(invalid_shorts_json)));
+    assert(config_load(&cfg, tmpdir));
+    assert(cfg.hide_shorts == false && cfg.feed_hide_shorts == false);
     config_free(&cfg);
 
     const char *conflict_json = "{\"hide_members_only\": true, \"hide_member_videos\": false}";
@@ -3738,10 +3807,85 @@ static void test_url_link_rect_geometry(void) {
     g_object_unref(fm);
 }
 
-static gpointer release_history_lock(gpointer data) {
-    g_usleep(20000);
+/* Capture a test connection through SQLite's supported extension hook rather
+ * than exposing HistoryStore internals or depending on thread scheduling. */
+static sqlite3 *history_retry_db;
+static int capture_history_db(sqlite3 *db, char **err, const sqlite3_api_routines *api) {
+    (void)err; (void)api;
+    history_retry_db = db;
+    return SQLITE_OK;
+}
+
+static int release_history_lock(void *data, int attempts) {
+    assert(attempts == 0);
     assert(sqlite3_exec(data, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
-    return NULL;
+    return 1;
+}
+
+static void test_history_remove(void) {
+    char dir[PATH_MAX];
+    test_make_temp_dir("tuitube_history_remove", dir, sizeof(dir));
+    char *profile = tt_path_join(dir, "profile");
+    assert(profile && tt_mkdir_p(profile, 0700));
+
+    HistoryStore *store = history_store_open(profile);
+    HistoryStore *other = history_store_open(profile);
+    assert(store && other);
+    MediaItem a = {.id = "history-a", .title = "A"};
+    MediaItem b = {.id = "history-b", .title = "B"};
+    MediaItem c = {.id = "history-c", .title = "C"};
+    assert(history_store_record(store, &a, 10));
+    assert(history_store_record(store, &b, 20));
+    assert(history_store_record(store, &c, 30));
+    assert(!history_store_remove(NULL, "history-a"));
+    assert(!history_store_remove(store, NULL));
+    assert(!history_store_remove(store, ""));
+    assert(history_store_remove(store, "missing"));
+    char *db_path = tt_path_join(profile, "history.sqlite3");
+    assert(db_path);
+    sqlite3 *locker = NULL;
+    assert(sqlite3_open(db_path, &locker) == SQLITE_OK);
+    assert(sqlite3_exec(locker, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK);
+    assert(!history_store_remove(store, "history-b"));
+    assert(sqlite3_exec(locker, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(locker) == SQLITE_OK);
+    assert(history_store_remove(store, "history-b"));
+    assert(history_store_remove(other, "history-b"));
+    bool changed = true;
+    assert(history_store_fill_original_title(store, "history-b", "Deleted", &changed));
+    assert(!changed);
+    history_store_close(other);
+    other = history_store_open(profile);
+    assert(other);
+
+    HistoryList history = {0};
+    assert(history_store_load(store, &history));
+    assert(history.count == 2);
+    assert(strcmp(history.items[0].video_id, "history-c") == 0);
+    assert(strcmp(history.items[1].video_id, "history-a") == 0);
+    assert(history_remove(&history, "history-c"));
+    assert(history.count == 1 && strcmp(history.items[0].video_id, "history-a") == 0);
+    assert(history_remove(&history, "history-a"));
+    assert(history.count == 0);
+    assert(!history_remove(&history, "history-a"));
+    assert(!history_remove(&history, NULL));
+    history_free(&history);
+
+    history_init(&history);
+    assert(history_store_load(other, &history) && history.count == 2);
+    assert(history_store_record(store, &b, 40));
+    assert(history_store_load(other, &history) && history.count == 3);
+    assert(strcmp(history.items[0].video_id, "history-b") == 0);
+    assert(history_contains(&history, "history-a"));
+    assert(history_contains(&history, "history-c"));
+    history_free(&history);
+    history_store_close(other);
+    history_store_close(store);
+    test_unlink_file(db_path);
+    test_rmdir(profile);
+    test_rmdir(dir);
+    free(db_path);
+    free(profile);
 }
 
 static void test_history_original_title_roundtrip(void) {
@@ -3800,14 +3944,20 @@ static void test_history_original_title_roundtrip(void) {
     assert(history_store_load(plugin, &hl) && hl.count == 4);
     assert(sqlite3_exec(locker, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK);
 
-    /* Block the retry from taking a read lock that could stall the locker's COMMIT. */
+    assert(sqlite3_auto_extension((void (*)(void))capture_history_db) == SQLITE_OK);
+    HistoryStore *retry = history_store_open(profile);
+    assert(sqlite3_cancel_auto_extension((void (*)(void))capture_history_db));
+    assert(retry && history_retry_db);
+    /* Release only once SQLite observes contention. The previous case above
+     * retains the production timeout and verifies failure under a held lock. */
+    assert(sqlite3_busy_handler(history_retry_db, release_history_lock, locker) == SQLITE_OK);
     assert(sqlite3_exec(locker, "BEGIN EXCLUSIVE", NULL, NULL, NULL) == SQLITE_OK);
     assert(sqlite3_exec(locker,
         "INSERT INTO watch_history SELECT 'contender','','','','','','',1010,MAX(recency)+1"
         " FROM watch_history", NULL, NULL, NULL) == SQLITE_OK);
-    GThread *release = g_thread_new("history-unlock", release_history_lock, locker);
-    assert(history_store_record(app, &delayed, 1010));
-    g_thread_join(release);
+    assert(history_store_record(retry, &delayed, 1010));
+    history_store_close(retry);
+    history_retry_db = NULL;
     history_store_close(plugin);
     plugin = history_store_open(profile);
     assert(plugin && history_store_load(plugin, &hl) && hl.count == 6);
@@ -4587,6 +4737,7 @@ int main(void) {
     RUN_TEST(test_new_keybindings_and_formatting);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);
     RUN_TEST(test_memory_budgets);
+    RUN_TEST(test_shorts_classification_and_filter);
     RUN_TEST(test_live_shelf_lockup_engagement_and_members_only);
     RUN_TEST(test_lockup_relative_publish_classification);
     RUN_TEST(test_http_pool_detail_gen_independence);
@@ -4633,6 +4784,7 @@ int main(void) {
     RUN_TEST(test_player_title_selection_opt_out);
     RUN_TEST(test_desc_link_hit_translation_and_clipping);
     RUN_TEST(test_url_link_rect_geometry);
+    RUN_TEST(test_history_remove);
     RUN_TEST(test_history_original_title_roundtrip);
     RUN_TEST(test_player_original_title_selection);
     RUN_TEST(test_non_english_lockup_and_badges);

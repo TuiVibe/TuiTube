@@ -95,14 +95,16 @@ Launch `tuitube` (or find it in your app menu), type a search, and press `Enter`
 | `Ctrl+F` / `Ctrl+R` / `Ctrl+H` | Favorites / subscription feed / watch history |
 | `Ctrl+D` | Add or remove channel/playlist in Favorites |
 | `/` or `Ctrl+L` | Jump to search |
-| Right-click a video | Open mpv in new window, toggle Autoplay, download, or copy link |
+| Right-click a video | Play/open, download, copy details, or manage history |
 | `Alt+←` / `Backspace` | Back |
 | `Ctrl+Q` | Quit |
 | `F1` or `?` | Full shortcut list |
 
-Open **History** with **Ctrl+H** and type in the search bar to filter saved titles and channels. Clear the field to see all history. Use **Search YouTube** or **Ctrl+Enter** in the search field to switch back to online search.
+Open **History** with **Ctrl+H** and type in the search bar to filter saved titles and channels. Clear the field to see all history. Right-click a video to mark it watched or remove it from local watch history. Use **Search YouTube** or **Ctrl+Enter** in the search field to switch back to online search.
 
-In TuiTube or its F12 mpv overlay, **Open mpv in new window** keeps the current video playing. Ordinary Play targets the usual window. **Autoplay** follows YouTube’s Up next choice in each window. Use the **Autoplay** button beside **Play**, or use the video’s right-click menu. The toggle applies immediately to videos playing in the current TuiTube instance and is remembered across restarts. Keep the originating TuiTube app or mpv host running. The overlay can stay hidden.
+Right-click detail text to copy a selected title or description fragment. Drag across wrapped text, then choose **Copy selection** or press `Ctrl+C`; the existing full-title and full-description copy actions remain available.
+
+In TuiTube or its F12 mpv overlay, **Open mpv in new window** keeps the current video playing. Ordinary Play targets the usual window. **Autoplay** follows YouTube’s Up next choice in each window. Use the **Autoplay** button beside **Play**; the toggle applies immediately to videos playing in the current TuiTube instance and is remembered across restarts. Keep the originating TuiTube app or mpv host running. The overlay can stay hidden.
 
 **SponsorBlock** marks sponsor boundaries on the mpv timeline and skips each sponsor segment once per playback by default. Rewind to watch a skipped segment. Set `"sponsorblock": "manual"` to skip with **F9** or `"sponsorblock": "off"` to disable the lookup. [Remap the skip key](docs/CONFIGURATION.md#sponsorblock-shortcut).
 

@@ -163,6 +163,8 @@ typedef struct {
     bool allow_hdr;
     bool all_codecs;
     bool hide_members_only;
+    bool hide_shorts;
+    bool feed_hide_shorts;
     bool original_titles;
     char *download_dir;
 

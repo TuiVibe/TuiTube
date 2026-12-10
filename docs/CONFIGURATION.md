@@ -197,6 +197,8 @@ All configuration keys are optional. Omitted keys use built-in defaults.
 | `save_history` (**Save History**) | `boolean` | `true` | `true` / `false` | Record future plays in `history.sqlite3`. Existing history stays available. |
 | `infinite_scroll` (**Infinite Scroll**) | `boolean` | `false` | `true` / `false` | Automatically fetch the next page when scrolling near the end of a list. |
 | `dim_watched_videos` (**Dim Watched Videos**) | `boolean` | `true` | `true` / `false` | Dim list rows for videos present in watch history. |
+| `hide_shorts` (**Hide Shorts**) | `boolean` | `false` | `true` / `false` | Hide items explicitly classified as Shorts in general discovery, including search, browse, recommendations and direct list results. Explicit video URLs and History remain accessible. |
+| `feed_hide_shorts` (**Hide Shorts in Feed**) | `boolean` | `false` | `true` / `false` | Independently hide classified Shorts from Subscription Feed. When enabled, Feed uses the InnerTube source even if `feed_use_rss` is `true`, because RSS entries do not carry reliable Shorts markers. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `boolean` | `false` | `true` / `false` | Show the extra metadata line (view counts and publish dates) in list rows. Video rows always show YouTube's relative publish age when available, regardless of this setting. |
 | `single_click_select` (**Single-Click to Open**) | `boolean` | `false` | `true` / `false` | Activate (play video / open channel or playlist) on single click instead of double click. |
 
@@ -225,7 +227,7 @@ disabled. Raw selectors retain their own behavior.
 | :--- | :--- | :--- | :--- | :--- |
 | `autoplay` | `boolean` | `false` | `true` / `false` | Startup choice. The Autoplay button in video details saves the current value in `playback-state.json` in the resolved TuiTube config directory. A saved boolean there takes precedence on startup. |
 
-Use the **Autoplay** button beside **Play** or the video’s right-click menu.
+Use the **Autoplay** button beside **Play**. Autoplay is retained as a detail control and is not an item context-menu action.
 Turning it off lets current videos finish and cancels pending advances.
 Each window advances independently while its originating TuiTube app or F12
 plugin is running.
@@ -258,6 +260,8 @@ TuiTube reads hand-edited settings at startup.
 | `sub_language` | `string` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** empty respects `mpv.conf`. |
 | `download_dir` | `string` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `hide_members_only` | `boolean` | `true` | `true` / `false` | Hides marked members-only videos in search, browse, recommendations and the InnerTube feed. Set to `false` to show marked entries regardless of the signed-in account. Also accepts the alias `"hide_member_videos"`. |
+| `hide_shorts` | `boolean` | `false` | `true` / `false` | General-discovery Shorts policy. This flag is independent from `feed_hide_shorts`; it does not hide Shorts returned by Feed. Unknown or unmarked items remain visible. |
+| `feed_hide_shorts` | `boolean` | `false` | `true` / `false` | Feed-only Shorts policy. With `true`, Feed overrides `feed_use_rss` and uses InnerTube so it can apply known Shorts markers before per-channel limits. This may be slower and may return fewer rows when a page contains hidden items. |
 | `original_titles` | `boolean` | `true` | `true` / `false` | When `true` (default), video titles show the uploader's **original** title instead of the locale-translated one, resolved lazily and best-effort. For the selected detail video, the original title **and description** come from neutral `youtubei/v1/player` metadata. Set `false` to explicitly keep metadata localized to `language`. |
 | `language` | `string` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | `"auto"` detects OS locale (`GetUserDefaultLocaleName` on Windows; `LC_ALL` / `LC_MESSAGES` / `LANG` on POSIX, fallback `"en"` / `"US"`). Wired into InnerTube `context.client.hl` and `Accept-Language`. |
 | `region` | `string` | `""` | `""`, `"auto"`, or 2-letter ISO-3166 country code (e.g. `"US"`, `"VN"`, `"JP"`) | Overrides `context.client.gl`. When empty or `"auto"`, `gl` is derived from `language` or the OS locale. |
@@ -266,7 +270,7 @@ TuiTube reads hand-edited settings at startup.
 | `reuse_player` | `boolean` | `true` | `true` / `false` | **Standalone mpv only.** When `true`, TuiTube remembers its own mpv JSON IPC endpoint and loads the next video into that same window. Only a TuiTube-owned mpv is reused; user-owned mpv/VLC instances are never touched. After 40 replacements TuiTube retires that mpv and launches a fresh one to bound mpv's memory growth. Set `false` to restore one-process-per-play. Stale endpoints fall back to a fresh launch. |
 | `allow_hdr` | `boolean` | `false` | `true` / `false` | When `false`, shorthand `video_format` appends `[dynamic_range!=HDR]`. |
 | `all_codecs` | `boolean` | `false` | `true` / `false` | When `false`, an explicit `_avc`, `_vp9` or `_av1` suffix prefers that codec and falls back to any codec. When `true`, yt-dlp ranks eligible codecs even with a suffix. |
-| `feed_use_rss` | `boolean` | `true` | `true` / `false` | `true` uses fast YouTube Atom RSS feeds (max 15 items/channel); `false` uses InnerTube `browse` (enables `hide_members_only` in Feed). |
+| `feed_use_rss` | `boolean` | `true` | `true` / `false` | `true` uses fast YouTube Atom RSS feeds (max 15 items/channel); `false` uses InnerTube `browse` (enables `hide_members_only` in Feed). `feed_hide_shorts=true` temporarily selects InnerTube for classification without changing this saved preference. |
 | `max_feed_videos_per_channel` | `integer` | `15` | Clamped `[1, 100]` | Maximum items fetched per favorite channel/playlist for Subscription Feed. |
 | `max_feed_age` | `string` | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Filter out feed videos older than this age. |
 | `font` | `string` | `""` | Font family name or `.ttf`/`.otf`/`.ttc` file path | Empty uses the platform sans-serif font. Relative paths check `<config_dir>` then `<exe_dir>`. |

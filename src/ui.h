@@ -40,6 +40,8 @@ typedef struct {
     void (*on_view_channel)(void *ctx);
     void (*on_view_recommended)(void *ctx);
     void (*on_toggle_favorite)(void *ctx);
+    void (*on_mark_watched)(void *ctx, const MediaItem *item);
+    void (*on_remove_history)(void *ctx, const char *video_id);
     void (*on_clear_cache)(void *ctx);
     void (*on_request_thumb)(void *ctx, const char *key, const char *url);
     void (*on_navigate_back)(void *ctx);
@@ -59,6 +61,8 @@ void ui_set_list(UiState *ui, MediaList *new_list, bool append);
 void ui_set_detail_item(UiState *ui, const MediaItem *detail);
 bool ui_set_detail_original_title(UiState *ui, const char *video_id, const char *title);
 void ui_mark_video_watched(UiState *ui, const char *video_id);
+void ui_refresh_watched(UiState *ui);
+void ui_clear_text_selection(UiState *ui);
 void ui_on_thumb_loaded(UiState *ui, const char *key, cairo_surface_t *surf);
 void ui_set_loading_more(UiState *ui, bool loading);
 void ui_set_nav_state(UiState *ui, UiViewKind view_kind, bool can_go_back);

@@ -77,6 +77,7 @@ typedef struct {
     char *continuation;
     bool append;
     bool hide_members_only;
+    bool hide_shorts;
 } SearchJobReq;
 
 typedef struct {
@@ -114,6 +115,7 @@ static void *run_search_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool)
     if (res->ok && req->hide_members_only) {
         media_list_filter_members_only(&res->list);
     }
+    if (res->ok && req->hide_shorts) media_list_filter_shorts(&res->list);
     return res;
 }
 
@@ -124,6 +126,7 @@ typedef struct {
     char *heading;
     bool append;
     bool hide_members_only;
+    bool hide_shorts;
 } BrowseJobReq;
 
 static void free_browse_req(void *p) {
@@ -148,6 +151,7 @@ static void *run_browse_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool)
         bool live_tab = req->params && strncmp(req->params, "EgdzdHJlYW1z", 12) == 0;
         res->ok = innertube_browse_channel(curl, req->browse_id, live_tab,
                                            req->continuation, req->hide_members_only,
+                                           req->hide_shorts,
                                            &res->list, res->error, sizeof(res->error));
     } else {
         res->ok = innertube_browse(curl, req->browse_id, req->params, req->continuation,
@@ -155,6 +159,7 @@ static void *run_browse_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool)
         if (res->ok && req->hide_members_only) {
             media_list_filter_members_only(&res->list);
         }
+        if (res->ok && req->hide_shorts) media_list_filter_shorts(&res->list);
     }
     if (!res->list.heading) res->list.heading = tt_strdup("Browse");
     return res;
@@ -166,8 +171,10 @@ typedef struct {
     bool load_list;
     bool append;
     bool hide_members_only;
+    bool hide_shorts;
     bool original_titles;
     bool direct_video;
+    bool direct_short;
     bool host_import;
     long long host_entry;
 } NextJobReq;
@@ -215,6 +222,7 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
                              req->continuation ? NULL : &res->details,
                              req->load_list ? &res->recommended : NULL,
                              res->error, sizeof(res->error));
+    if (res->ok && req->direct_short) res->details.is_short = true;
     if (res->ok && req->original_titles && res->details.id[0] &&
         (req->host_import || !(req->load_list ? http_pool_should_cancel(pool, gen)
                                              : http_pool_should_cancel_detail(pool, gen)))) {
@@ -236,6 +244,9 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     }
     if (res->ok && req->load_list && req->hide_members_only) {
         media_list_filter_members_only(&res->recommended);
+    }
+    if (res->ok && req->load_list && req->hide_shorts) {
+        media_list_filter_shorts(&res->recommended);
     }
     if (res->ok && req->direct_video && !req->append) {
         MediaList *list = &res->recommended;
@@ -289,6 +300,7 @@ typedef struct {
     char *url;
     bool prefer_live_tab;
     bool hide_members_only;
+    bool hide_shorts;
 } ResolveJobReq;
 
 typedef struct {
@@ -324,7 +336,7 @@ static void *run_resolve_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool
     }
     if (res->ok && res->parsed.kind == URL_CHANNEL) {
         res->ok = innertube_browse_channel(curl, res->parsed.id, res->parsed.prefer_live_tab,
-                                           NULL, req->hide_members_only,
+                                           NULL, req->hide_members_only, req->hide_shorts,
                                            &res->list, res->error, sizeof(res->error));
     } else if (res->ok && res->parsed.kind == URL_PLAYLIST) {
         char *vl = tt_asprintf("VL%s", res->parsed.id);
@@ -333,6 +345,7 @@ static void *run_resolve_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool
         if (res->ok && req->hide_members_only) {
             media_list_filter_members_only(&res->list);
         }
+        if (res->ok && req->hide_shorts) media_list_filter_shorts(&res->list);
         free(vl);
     }
     return res;
@@ -344,6 +357,7 @@ typedef struct {
     int max_per_ch;
     int64_t max_age_sec;
     bool hide_members_only;
+    bool hide_shorts;
 } FeedJobReq;
 
 static void free_feed_req(void *p) {
@@ -361,6 +375,7 @@ static void *run_feed_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     res->ok = innertube_fetch_feed(curl, &req->favs_copy, req->use_rss,
                                    req->max_per_ch, req->max_age_sec,
                                    (int64_t)time(NULL), req->hide_members_only,
+                                   req->hide_shorts,
                                    &res->list, pool, gen, res->error, sizeof(res->error));
     return res;
 }
@@ -474,6 +489,7 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
     req->heading = tt_strdup(heading);
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.hide_shorts;
 
     if (!append && push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
@@ -494,15 +510,18 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
 }
 
 static void submit_next(AppState *app, const char *video_id, const char *continuation,
-                        bool load_list, bool append, bool push_nav, ViewMode mode) {
+                        bool load_list, bool append, bool push_nav, ViewMode mode,
+                        bool direct_short) {
     NextJobReq *req = calloc(1, sizeof(NextJobReq));
     req->video_id = tt_strdup(video_id);
     req->continuation = tt_strdup(continuation);
     req->load_list = load_list;
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.hide_shorts;
     req->original_titles = app->cfg.original_titles;
     req->direct_video = mode == MODE_VIDEO;
+    req->direct_short = direct_short;
 
     if (load_list && !append && push_nav) push_current_nav(app);
     uint64_t gen = load_list ? bump_list_gen(app) : ++app->detail_gen;
@@ -541,7 +560,7 @@ static void sync_selected_item_details(AppState *app) {
     if (!app || !app->ui) return;
     const MediaItem *sel = ui_get_selected_item(app->ui);
     if (sel && sel->kind == ITEM_VIDEO && sel->id[0] && !sel->details_loaded) {
-        submit_next(app, sel->id, NULL, false, false, false, MODE_NEXT);
+        submit_next(app, sel->id, NULL, false, false, false, MODE_NEXT, false);
     } else {
         app->detail_gen++;
         http_pool_set_active_detail_gen(app->pool, app->detail_gen);
@@ -564,7 +583,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             free(vl);
             return;
         } else if (parsed.kind == URL_VIDEO) {
-            submit_next(app, parsed.id, NULL, true, false, push_nav, MODE_VIDEO);
+            submit_next(app, parsed.id, NULL, true, false, push_nav, MODE_VIDEO, parsed.is_short);
             return;
         } else if (parsed.kind == URL_PLAYLIST) {
             char *vl = tt_asprintf("VL%s", parsed.id);
@@ -592,6 +611,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             req->url = tt_strdup(parsed.resolved_url);
             req->prefer_live_tab = parsed.prefer_live_tab;
             req->hide_members_only = app->cfg.hide_members_only;
+            req->hide_shorts = app->cfg.hide_shorts;
             ui_set_status(app->ui, "Resolving %s...", parsed.id);
             http_pool_submit(app->pool, JOB_RESOLVE_URL, gen, req,
                              run_resolve_job, free_resolve_req, free_resolve_res);
@@ -603,6 +623,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
     req->query = tt_strdup(query);
     req->filter = filter;
     req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.hide_shorts;
 
     if (push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
@@ -652,6 +673,7 @@ static void cb_next_page(void *ctx) {
         req->continuation = tt_strdup(cur->continuation_token);
         req->append = true;
         req->hide_members_only = app->cfg.hide_members_only;
+        req->hide_shorts = app->cfg.hide_shorts;
         ui_set_status(app->ui, "Loading next page...");
         http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res);
     } else if (app->view_mode == MODE_BROWSE) {
@@ -659,7 +681,7 @@ static void cb_next_page(void *ctx) {
                       cur->continuation_token, app->last_heading, true, false);
     } else if (app->view_mode == MODE_NEXT || app->view_mode == MODE_VIDEO) {
         submit_next(app, app->last_next_video_id, cur->continuation_token,
-                    true, true, false, app->view_mode);
+                    true, true, false, app->view_mode, false);
     } else {
         ui_set_loading_more(app->ui, false);
     }
@@ -723,6 +745,7 @@ static void run_feed_internal(AppState *app, bool push_nav) {
     req->max_per_ch = app->cfg.max_feed_videos_per_channel;
     req->max_age_sec = app->cfg.max_feed_age_sec;
     req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.feed_hide_shorts;
 
     ui_set_status(app->ui, "loading feed... (%zu items left)", app->favs.count);
     http_pool_submit(app->pool, JOB_FEED, gen, req, run_feed_job, free_feed_req, free_list_res);
@@ -742,6 +765,30 @@ static void show_history_results(AppState *app, const char *query) {
                   ui_get_list(app->ui)->count, app->history.count);
 }
 
+static ssize_t history_index_for_id(const MediaList *list, const char *video_id) {
+    if (!list || !video_id || !video_id[0]) return -1;
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i].id, video_id) == 0) return (ssize_t)i;
+    }
+    return -1;
+}
+
+static void show_history_results_preserving(AppState *app, const char *query,
+                                            const char *selected_id,
+                                            ssize_t old_selected_idx, double scroll_y) {
+    MediaList list;
+    media_list_init(&list);
+    list.heading = tt_strdup("History");
+    history_build_media_list(&app->history, query, app->cfg.original_titles, &list);
+
+    ssize_t selected_idx = history_index_for_id(&list, selected_id);
+    if (selected_idx < 0) selected_idx = old_selected_idx;
+    http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+    ui_restore_list_state(app->ui, &list, selected_idx, scroll_y);
+    ui_set_status(app->ui, "History (%zu of %zu videos)",
+                  ui_get_list(app->ui)->count, app->history.count);
+}
+
 static void cb_filter_history(void *ctx, const char *query) {
     AppState *app = ctx;
     if (app->view_mode != MODE_HISTORY ||
@@ -752,6 +799,83 @@ static void cb_filter_history(void *ctx, const char *query) {
     app->last_query = copy;
     http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
     show_history_results(app, query);
+}
+
+static void cb_mark_watched(void *ctx, const MediaItem *item) {
+    AppState *app = ctx;
+    if (!app || !item || item->kind != ITEM_VIDEO || !item->id[0]) return;
+
+    const MediaList *current = ui_get_list(app->ui);
+    const ssize_t old_selected_idx = ui_get_selected_index(app->ui);
+    char selected_id[sizeof(item->id)] = {0};
+    if (current && old_selected_idx >= 0 && (size_t)old_selected_idx < current->count) {
+        snprintf(selected_id, sizeof(selected_id), "%s", current->items[old_selected_idx].id);
+    }
+    const double scroll_y = ui_get_list_scroll(app->ui);
+
+    if (!open_history(app)) {
+        ui_set_status(app->ui, "Could not save watch history");
+        return;
+    }
+    if (history_contains(&app->history, item->id)) {
+        ui_mark_video_watched(app->ui, item->id);
+        ui_set_status(app->ui, "Already in watch history");
+        return;
+    }
+    if (!history_store_record(app->history_store, item, (int64_t)time(NULL))) {
+        ui_set_status(app->ui, "Could not save watch history");
+        return;
+    }
+
+    bool refreshed = refresh_history(app);
+    ui_mark_video_watched(app->ui, item->id);
+    if (app->view_mode == MODE_HISTORY) {
+        show_history_results_preserving(app, app->last_query, selected_id,
+                                        old_selected_idx, scroll_y);
+        sync_selected_item_details(app);
+    } else if (refreshed) {
+        ui_refresh_watched(app->ui);
+    }
+    if (!refreshed) {
+        ui_set_status(app->ui, "Saved watch history; could not refresh history");
+    } else if (app->view_mode != MODE_HISTORY) {
+        ui_set_status(app->ui, "Marked as watched");
+    }
+}
+
+static void cb_remove_history(void *ctx, const char *video_id) {
+    AppState *app = ctx;
+    if (!app || !video_id || !video_id[0]) return;
+
+    const MediaList *current = ui_get_list(app->ui);
+    const ssize_t old_selected_idx = ui_get_selected_index(app->ui);
+    char selected_id[sizeof(((MediaItem *)0)->id)] = {0};
+    if (current && old_selected_idx >= 0 && (size_t)old_selected_idx < current->count) {
+        snprintf(selected_id, sizeof(selected_id), "%s", current->items[old_selected_idx].id);
+    }
+    const double scroll_y = ui_get_list_scroll(app->ui);
+
+    if (!open_history(app) || !history_store_remove(app->history_store, video_id)) {
+        ui_set_status(app->ui, "Could not remove from watch history");
+        return;
+    }
+
+    history_remove(&app->history, video_id);
+    bool refreshed = refresh_history(app);
+    if (!refreshed) history_remove(&app->history, video_id);
+
+    if (app->view_mode == MODE_HISTORY) {
+        show_history_results_preserving(app, app->last_query, selected_id,
+                                        old_selected_idx, scroll_y);
+        sync_selected_item_details(app);
+    } else {
+        ui_refresh_watched(app->ui);
+    }
+    if (!refreshed) {
+        ui_set_status(app->ui, "Removed from watch history; could not refresh history");
+    } else {
+        ui_set_status(app->ui, "Removed from watch history");
+    }
 }
 
 static void cb_show_history(void *ctx) {
@@ -783,7 +907,7 @@ static void cb_select_item(void *ctx, size_t index) {
     if (!ml || index >= ml->count) return;
     const MediaItem *it = &ml->items[index];
     if (it->kind == ITEM_VIDEO && it->id[0]) {
-        submit_next(app, it->id, NULL, false, false, false, MODE_NEXT);
+        submit_next(app, it->id, NULL, false, false, false, MODE_NEXT, false);
     } else {
         app->detail_gen++;
         http_pool_set_active_detail_gen(app->pool, app->detail_gen);
@@ -834,6 +958,7 @@ static void record_play_reporting(AppState *app, const MediaItem *item, bool rep
         return;
     }
     if (!refresh_history(app) && report) ui_set_status(app->ui, "Could not refresh watch history");
+    else ui_refresh_watched(app->ui);
     ui_mark_video_watched(app->ui, item->id);
 }
 
@@ -1477,7 +1602,7 @@ static void cb_view_recommended(void *ctx) {
     AppState *app = ctx;
     const MediaItem *it = ui_get_detail_item(app->ui);
     if (!it || it->kind != ITEM_VIDEO || !it->id[0]) return;
-    submit_next(app, it->id, NULL, true, false, true, MODE_NEXT);
+    submit_next(app, it->id, NULL, true, false, true, MODE_NEXT, false);
 }
 
 static void cb_navigate_back(void *ctx) {
@@ -1508,13 +1633,30 @@ static void cb_navigate_back(void *ctx) {
     if (app->view_mode == MODE_HISTORY || app->view_mode == MODE_SEARCH) {
         ui_set_search_text(app->ui, app->last_query);
     }
-    ui_restore_list_state(app->ui, &entry.list, entry.selected_idx, entry.scroll_y);
+    bool history_loaded = true;
+    if (app->view_mode == MODE_HISTORY) {
+        char selected_id[sizeof(((MediaItem *)0)->id)] = {0};
+        if (entry.selected_idx >= 0 && (size_t)entry.selected_idx < entry.list.count) {
+            snprintf(selected_id, sizeof(selected_id), "%s",
+                     entry.list.items[entry.selected_idx].id);
+        }
+        history_loaded = refresh_history(app);
+        show_history_results_preserving(app, app->last_query, selected_id,
+                                        entry.selected_idx, entry.scroll_y);
+    } else {
+        ui_restore_list_state(app->ui, &entry.list, entry.selected_idx, entry.scroll_y);
+    }
     sync_ui_nav(app);
     sync_selected_item_details(app);
 
     const MediaList *cur = ui_get_list(app->ui);
-    ui_set_status(app->ui, "Back to %s",
-                  (cur && cur->heading && cur->heading[0]) ? cur->heading : "previous view");
+    if (app->view_mode == MODE_HISTORY && !history_loaded) {
+        ui_set_status(app->ui, "Back to %s; could not refresh watch history",
+                      (cur && cur->heading && cur->heading[0]) ? cur->heading : "History");
+    } else {
+        ui_set_status(app->ui, "Back to %s",
+                      (cur && cur->heading && cur->heading[0]) ? cur->heading : "previous view");
+    }
     nav_entry_free_fields(&entry);
 }
 
@@ -1536,7 +1678,7 @@ static void cb_retry(void *ctx) {
         case MODE_VIDEO:
         case MODE_NEXT:
             if (app->last_next_video_id && app->last_next_video_id[0]) {
-                submit_next(app, app->last_next_video_id, NULL, true, false, false, app->view_mode);
+                submit_next(app, app->last_next_video_id, NULL, true, false, false, app->view_mode, false);
             }
             break;
         case MODE_FEED:
@@ -1658,6 +1800,8 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_show_feed = cb_show_feed,
         .on_show_history = cb_show_history,
         .on_filter_history = cb_filter_history,
+        .on_mark_watched = cb_mark_watched,
+        .on_remove_history = cb_remove_history,
         .on_select_item = cb_select_item,
         .on_activate_item = cb_activate_item,
         .on_play_playlist = cb_play_playlist,
@@ -1904,7 +2048,7 @@ static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
     if (res->request_gen != app->list_gen || !rr) return;
     if (rr->ok) {
         if (rr->parsed.kind == URL_VIDEO) {
-            submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO);
+            submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO, rr->parsed.is_short);
         } else {
             ui_set_busy(app->ui, false);
             ui_set_error(app->ui, NULL);

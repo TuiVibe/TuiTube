@@ -164,6 +164,7 @@ void ui_mark_video_watched(UiState *u, const char *id) {
     for(size_t i=0;i<u->list.count;i++)
         if(!strcmp(id,u->list.items[i].id)) u->list.items[i].watched=true;
 }
+void ui_refresh_watched(UiState *u) {(void)u;}
 static HttpResult fetch(void) {
     assert(request);
     HttpResult r={.job_type=job_type,.request_gen=generation,.free_data=result_free};

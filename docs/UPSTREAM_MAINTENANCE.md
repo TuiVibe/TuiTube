@@ -9,6 +9,7 @@ Because TuiTube communicates directly with YouTube's undocumented InnerTube API 
 ### Symptoms
 - Searches, channel browses, or video detail loads return HTTP 400 / 403 / 429 or `0 items`.
 - Specific fields (title, author, view count, duration, description, continuation token) start showing up blank.
+- Shorts are no longer marked when YouTube changes the thumbnail overlay or lockup badge shape.
 
 ### Where to Fix
 1. **Client Context (`INNERTUBE_CLIENT_VER`, `add_innertube_context`):**
@@ -24,6 +25,15 @@ Because TuiTube communicates directly with YouTube's undocumented InnerTube API 
 4. **Search Fallback (`search_ytdlp_fallback`):**
    - If InnerTube search is temporarily blocked, TuiTube automatically falls back to `yt-dlp --flat-playlist --dump-single-json "ytsearch20:<query>"`. Updating `yt-dlp` on the host often restores search immediately without recompiling.
 
+### Shorts classification limits
+
+TuiTube currently recognizes Shorts through explicit `/shorts/<video-id>` URLs, the
+`thumbnailOverlayTimeStatusRenderer.style` marker `SHORTS`, and the explicit
+`SHORTS` style on supported lockup thumbnail badges. These are marker-based checks;
+ordinary short-duration videos are not classified as Shorts, and unknown renderer
+shapes remain visible. Add a parser regression from a sanitized payload before
+supporting a new upstream shape.
+
 ---
 
 ## 2. YouTube Atom RSS Feed (`src/innertube.c`)
@@ -34,6 +44,9 @@ Because TuiTube communicates directly with YouTube's undocumented InnerTube API 
 ### Where to Fix
 - `innertube_parse_rss_xml()` and `innertube_fetch_feed()` in `src/innertube.c`.
 - Temporary user workaround without code changes: set `"feed_use_rss": false` in `tuitube.json` to switch the Feed from Atom XML to InnerTube `browse`.
+- `feed_hide_shorts` forces the InnerTube feed path while enabled because Atom RSS
+  entries do not expose reliable Shorts markers. This is a request-level source
+  override and does not rewrite the saved `feed_use_rss` setting.
 
 ---
 

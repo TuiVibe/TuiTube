@@ -51,6 +51,7 @@ bool media_item_copy(MediaItem *dst, const MediaItem *src) {
     dst->published_epoch = src->published_epoch;
     dst->is_live = src->is_live;
     dst->is_members_only = src->is_members_only;
+    dst->is_short = src->is_short;
     dst->watched = src->watched;
     dst->details_loaded = src->details_loaded;
     return true;
@@ -154,6 +155,7 @@ static void merge_media_details_internal(MediaItem *dst, const MediaItem *src,
     set_if_empty(&dst->thumbnail_url, src->thumbnail_url);
     dst->is_live = dst->is_live || src->is_live;
     dst->is_members_only = dst->is_members_only || src->is_members_only;
+    dst->is_short = dst->is_short || src->is_short;
     dst->details_loaded = dst->details_loaded || src->details_loaded;
 }
 
@@ -239,6 +241,23 @@ void media_list_filter_members_only(MediaList *list) {
     size_t write_idx = 0;
     for (size_t i = 0; i < list->count; i++) {
         if (list->items[i].is_members_only) {
+            media_item_free_fields(&list->items[i]);
+        } else {
+            if (write_idx != i) {
+                list->items[write_idx] = list->items[i];
+                memset(&list->items[i], 0, sizeof(MediaItem));
+            }
+            write_idx++;
+        }
+    }
+    list->count = write_idx;
+}
+
+void media_list_filter_shorts(MediaList *list) {
+    if (!list || list->count == 0) return;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->items[i].is_short) {
             media_item_free_fields(&list->items[i]);
         } else {
             if (write_idx != i) {
@@ -495,6 +514,22 @@ bool history_contains(const HistoryList *hl, const char *video_id) {
     if (!hl || !video_id || !video_id[0]) return false;
     for (size_t i = 0; i < hl->count; i++) {
         if (strcmp(hl->items[i].video_id, video_id) == 0) return true;
+    }
+    return false;
+}
+
+bool history_remove(HistoryList *history, const char *video_id) {
+    if (!history || !video_id || !video_id[0]) return false;
+    for (size_t i = 0; i < history->count; i++) {
+        if (strcmp(history->items[i].video_id, video_id) != 0) continue;
+        history_entry_free_fields(&history->items[i]);
+        if (i + 1 < history->count) {
+            memmove(&history->items[i], &history->items[i + 1],
+                    (history->count - i - 1) * sizeof(HistoryEntry));
+        }
+        history->count--;
+        memset(&history->items[history->count], 0, sizeof(HistoryEntry));
+        return true;
     }
     return false;
 }

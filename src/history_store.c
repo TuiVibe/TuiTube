@@ -268,6 +268,16 @@ bool history_store_record(HistoryStore *store, const MediaItem *video, int64_t w
     return finish_transaction(store, ok);
 }
 
+bool history_store_remove(HistoryStore *store, const char *video_id) {
+    if (!store || !video_id || !video_id[0]) return false;
+    sqlite3_stmt *stmt = prepare(store, "DELETE FROM watch_history WHERE video_id=?");
+    if (!stmt) return false;
+    bool ok = bind_text(store, stmt, 1, video_id) &&
+              db_ok(store, sqlite3_step(stmt), SQLITE_DONE, "remove history entry");
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 bool history_store_fill_original_title(HistoryStore *store, const char *video_id,
                                        const char *title, bool *changed) {
     *changed = false;

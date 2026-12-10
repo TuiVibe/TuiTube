@@ -285,6 +285,7 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
         mpv_command(wl->mpv, en_cmd);
         sync_host_ime(wl);
     } else if (!show && wl->visible) {
+        if (wl->app && wl->app->ui) ui_clear_text_selection(wl->app->ui);
         wl->visible = false;
         wl->dirty = false;
 

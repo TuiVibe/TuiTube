@@ -176,6 +176,8 @@ test-safety: build/test_safety
 
 test: build/test_runner tuitube.so
 	./build/test_runner
+	python3 tests/test_history_menu.py
+	python3 tests/test_text_selection.py
 	python3 tests/test_mpv_import.py
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'
 	! readelf -d ./tuitube.so | grep -qE 'NEEDED.*(libmpv|libwayland)'

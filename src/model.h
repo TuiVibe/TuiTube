@@ -32,6 +32,7 @@ typedef struct {
     int64_t published_epoch;
     bool is_live;
     bool is_members_only;
+    bool is_short;
     bool watched;
     bool details_loaded;
 } MediaItem;
@@ -118,6 +119,7 @@ void media_list_free(MediaList *list);
 bool media_list_append_move(MediaList *list, MediaItem *item);
 bool media_list_append_copy(MediaList *list, const MediaItem *item);
 void media_list_filter_members_only(MediaList *list);
+void media_list_filter_shorts(MediaList *list);
 
 void favlist_init(FavoriteList *fl);
 void favlist_free(FavoriteList *fl);
@@ -132,6 +134,7 @@ void history_free(HistoryList *hl);
 void history_build_media_list(const HistoryList *history, const char *query,
                               bool original_titles, MediaList *out);
 bool history_contains(const HistoryList *hl, const char *video_id);
+bool history_remove(HistoryList *history, const char *video_id);
 
 void nav_entry_free_fields(NavEntry *e);
 void nav_stack_init(NavStack *ns);

@@ -86,6 +86,8 @@ typedef enum {
     HIT_LIST_AREA,
     HIT_DETAIL_THUMB,
     HIT_DETAIL_AUTHOR,
+    HIT_DETAIL_TITLE,
+    HIT_DETAIL_DESCRIPTION,
     HIT_ACT_PLAY,
     HIT_ACT_AUTOPLAY,
     HIT_ACT_PLAYLIST,
@@ -108,17 +110,27 @@ typedef enum {
     CTX_ACT_PLAY = 0,
     CTX_ACT_PLAYLIST,
     CTX_ACT_NEW_WINDOW,
-    CTX_ACT_AUTOPLAY,
     CTX_ACT_DOWNLOAD,
     CTX_ACT_CHANNEL,
     CTX_ACT_RECOMMENDED,
     CTX_ACT_FAVORITE,
     CTX_ACT_COPY_URL,
     CTX_ACT_COPY_TITLE,
-    CTX_ACT_COPY_DESC
+    CTX_ACT_COPY_DESC,
+    CTX_ACT_COPY_SELECTION,
+    CTX_ACT_MARK_WATCHED,
+    CTX_ACT_REMOVE_HISTORY
 } CtxAction;
 
-enum { CTX_MENU_CAP = 10 };
+static void detail_selection_clear_state(UiState *ui);
+
+enum {
+    TEXT_SELECTION_NONE = 0,
+    TEXT_SELECTION_TITLE = 1,
+    TEXT_SELECTION_DESCRIPTION = 2
+};
+
+enum { CTX_MENU_CAP = 12 };
 
 typedef struct {
     bool open;
@@ -130,6 +142,13 @@ typedef struct {
     CtxAction actions[CTX_MENU_CAP];
     char labels[CTX_MENU_CAP][48];
     UiIcon icons[CTX_MENU_CAP];
+    bool separator_before[CTX_MENU_CAP];
+    int selection_field;
+    size_t selection_start;
+    size_t selection_end;
+    size_t selection_source_len;
+    uint64_t selection_source_hash;
+    char selection_item_id[sizeof(((MediaItem *)0)->id)];
     Rect item_rects[CTX_MENU_CAP];
     Rect box;
     size_t count;
@@ -148,12 +167,14 @@ typedef struct {
     Rect btn_retry;
     Rect splitter;
     Rect right_pane;
-    Rect detail_thumb, detail_author;
+    Rect detail_thumb, detail_title, detail_author;
     Rect act_play, act_autoplay, act_playlist, act_download, act_channel, act_recommended, act_fav, act_copy;
     Rect desc_area, desc_scrollbar;
     Rect status_bar;
     Rect help_modal_box, help_close_btn;
 } Layout;
+
+static void update_detail_selection(UiState *ui, const Layout *L, double x, double y);
 
 typedef enum { SETTINGS_CLOSED, SETTINGS_PREVIEW, SETTINGS_CONFIRM, SETTINGS_SAVED } SettingsMode;
 
@@ -212,6 +233,9 @@ struct UiState {
     wchar_t *win_loaded_font_path;
 #endif
     PangoLayout *measure_pl;
+    PangoLayout *detail_title_layout;
+    PangoLayout *detail_desc_layout;
+    double detail_layout_scale;
 
     char *search_buf;
     size_t search_len;
@@ -268,6 +292,19 @@ struct UiState {
     bool dragging_desc_scrollbar;
     double desc_sb_drag_offset;
 
+    int text_selection_field;
+    size_t text_selection_anchor;
+    size_t text_selection_extent;
+    size_t text_selection_source_len;
+    uint64_t text_selection_source_hash;
+    char text_selection_item_id[sizeof(((MediaItem *)0)->id)];
+    bool text_selection_dragging;
+    bool text_selection_moved;
+    bool text_selection_pending_link;
+    ssize_t text_selection_link;
+    double text_selection_press_x;
+    double text_selection_press_y;
+
     SettingsPanel settings;
     bool show_help;
     double help_scroll_y;
@@ -285,6 +322,13 @@ struct UiState {
     size_t failed_count;
     size_t failed_cap;
 };
+
+static void detail_layout_cache_clear(UiState *ui) {
+    if (!ui) return;
+    g_clear_object(&ui->detail_title_layout);
+    g_clear_object(&ui->detail_desc_layout);
+    ui->detail_layout_scale = 0.0;
+}
 
 static bool pt_in_rect(double x, double y, Rect r) {
     return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -885,6 +929,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
         fabs(prev.right_pane.y - L->right_pane.y) < 0.5 &&
         fabs(prev.right_pane.h - L->right_pane.h) < 0.5) {
         L->detail_thumb = prev.detail_thumb;
+        L->detail_title = prev.detail_title;
         L->detail_author = prev.detail_author;
         L->act_play = prev.act_play;
         L->act_autoplay = prev.act_autoplay;
@@ -1023,6 +1068,8 @@ static void ime_sync_surrounding(UiState *ui, bool external_change) {
 static void set_focus_zone(UiState *ui, FocusZone zone) {
     if (!ui) return;
     FocusZone prev = ui->focus_zone;
+    if (zone != FOCUS_DETAIL && ui->text_selection_field != TEXT_SELECTION_NONE)
+        detail_selection_clear_state(ui);
     if (prev == FOCUS_SEARCH && zone != FOCUS_SEARCH) {
         ime_clear_preedit(ui);
         wayland_ime_set_enabled(ui->wl, false);
@@ -1089,6 +1136,7 @@ static void desc_links_reset(UiState *ui) {
 
 void ui_destroy(UiState *ui) {
     if (!ui) return;
+    detail_layout_cache_clear(ui);
     if (ui->measure_pl) g_object_unref(ui->measure_pl);
 #ifdef _WIN32
     if (ui->win_loaded_font_path) {
@@ -1114,6 +1162,7 @@ void ui_destroy(UiState *ui) {
 
 void ui_reload_font(UiState *ui) {
     if (!ui) return;
+    detail_layout_cache_clear(ui);
     free(ui->font_family);
     ui->font_family = NULL;
 
@@ -1176,6 +1225,8 @@ void ui_set_status(UiState *ui, const char *fmt, ...) {
 }
 
 static void sync_detail_from_selection(UiState *ui) {
+    detail_layout_cache_clear(ui);
+    detail_selection_clear_state(ui);
     desc_links_reset(ui);
     media_item_free_fields(&ui->detail_item);
     ui->has_detail_item = false;
@@ -1189,23 +1240,32 @@ static void sync_detail_from_selection(UiState *ui) {
 static void mark_watched_from_history(UiState *ui, MediaItem *items, size_t count) {
     if (!ui || !ui->history) return;
     for (size_t i = 0; i < count; i++) {
-        if (items[i].kind == ITEM_VIDEO && history_contains(ui->history, items[i].id)) {
-            items[i].watched = true;
+        if (items[i].kind == ITEM_VIDEO) {
+            items[i].watched = history_contains(ui->history, items[i].id);
         }
     }
+}
+
+void ui_refresh_watched(UiState *ui) {
+    if (!ui || !ui->history) return;
+    mark_watched_from_history(ui, ui->list.items, ui->list.count);
+    if (ui->has_detail_item && ui->detail_item.kind == ITEM_VIDEO) {
+        ui->detail_item.watched = history_contains(ui->history, ui->detail_item.id);
+    }
+    wayland_request_redraw(ui->wl);
 }
 
 void ui_set_list(UiState *ui, MediaList *new_list, bool append) {
     if (!ui || !new_list) return;
     ui->loading_more = false;
     ui->ctx_menu.open = false;
+    detail_selection_clear_state(ui);
 
     if (append) {
         for (size_t i = 0; i < new_list->count; i++) {
             MediaItem *it = &new_list->items[i];
-            if (it->kind == ITEM_VIDEO && history_contains(ui->history, it->id)) {
-                it->watched = true;
-            }
+            if (it->kind == ITEM_VIDEO && ui->history)
+                it->watched = history_contains(ui->history, it->id);
             media_list_append_move(&ui->list, it);
         }
         free(ui->list.continuation_token);
@@ -1221,6 +1281,7 @@ void ui_set_list(UiState *ui, MediaList *new_list, bool append) {
         ui->hover_idx = -1;
         sync_detail_from_selection(ui);
     }
+    if (append) mark_watched_from_history(ui, ui->list.items, ui->list.count);
     wayland_request_redraw(ui->wl);
 }
 
@@ -1232,10 +1293,16 @@ void ui_set_detail_item(UiState *ui, const MediaItem *detail) {
         return;
     }
 
+    detail_layout_cache_clear(ui);
+    detail_selection_clear_state(ui);
     desc_links_reset(ui);
     MediaItem *sel = sel_matches ? &ui->list.items[ui->selected_idx] : NULL;
     ui->has_detail_item = media_item_apply_detail_merge(sel, &ui->detail_item,
                                                         ui->has_detail_item, detail);
+    if (ui->has_detail_item && ui->detail_item.kind == ITEM_VIDEO && ui->history) {
+        ui->detail_item.watched = history_contains(ui->history, ui->detail_item.id);
+        if (sel) sel->watched = ui->detail_item.watched;
+    }
     ui->desc_scroll_y = 0.0;
     wayland_request_redraw(ui->wl);
 }
@@ -1253,12 +1320,17 @@ bool ui_set_detail_original_title(UiState *ui, const char *video_id, const char 
         }
     }
     if (!changed) return false;
+    detail_layout_cache_clear(ui);
     wayland_request_redraw(ui->wl);
     return true;
 }
 
 void ui_mark_video_watched(UiState *ui, const char *video_id) {
     if (!ui || !video_id) return;
+    if (ui->has_detail_item && ui->detail_item.kind == ITEM_VIDEO &&
+        strcmp(ui->detail_item.id, video_id) == 0) {
+        ui->detail_item.watched = true;
+    }
     for (size_t i = 0; i < ui->list.count; i++) {
         if (ui->list.items[i].kind == ITEM_VIDEO && strcmp(ui->list.items[i].id, video_id) == 0) {
             ui->list.items[i].watched = true;
@@ -1623,6 +1695,242 @@ static void desc_layout_apply(UiState *ui, PangoLayout *layout, const char *desc
     }
 }
 
+static double desc_text_width(const UiState *ui, const Layout *L);
+
+static uint64_t detail_text_hash(const char *text, size_t len) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < len; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static const char *detail_selection_text(const UiState *ui, int field, size_t *out_len) {
+    const MediaItem *item = ui_get_detail_item(ui);
+    const char *text = NULL;
+    if (field == TEXT_SELECTION_TITLE)
+        text = media_item_display_title_for(item, ui->cfg->original_titles);
+    else if (field == TEXT_SELECTION_DESCRIPTION)
+        text = media_item_display_description_for(item, ui->cfg->original_titles);
+    if (!text) text = "";
+    if (out_len) *out_len = strlen(text);
+    return text;
+}
+
+static bool detail_selection_valid(const UiState *ui) {
+    if (!ui || ui->text_selection_field == TEXT_SELECTION_NONE ||
+        !ui->has_detail_item || !ui->text_selection_item_id[0]) return false;
+    const MediaItem *item = ui_get_detail_item(ui);
+    if (!item || strcmp(item->id, ui->text_selection_item_id) != 0) return false;
+    size_t len = 0;
+    const char *text = detail_selection_text(ui, ui->text_selection_field, &len);
+    if (len != ui->text_selection_source_len ||
+        detail_text_hash(text, len) != ui->text_selection_source_hash) return false;
+    return ui->text_selection_anchor != ui->text_selection_extent &&
+           ui->text_selection_anchor <= len && ui->text_selection_extent <= len;
+}
+
+static bool detail_selection_identity_valid(const UiState *ui) {
+    if (!ui || ui->text_selection_field == TEXT_SELECTION_NONE ||
+        !ui->has_detail_item || !ui->text_selection_item_id[0]) return false;
+    const MediaItem *item = ui_get_detail_item(ui);
+    if (!item || strcmp(item->id, ui->text_selection_item_id) != 0) return false;
+    size_t len = 0;
+    const char *text = detail_selection_text(ui, ui->text_selection_field, &len);
+    return len == ui->text_selection_source_len &&
+           detail_text_hash(text, len) == ui->text_selection_source_hash;
+}
+
+static void detail_selection_clear_state(UiState *ui) {
+    ui->text_selection_field = TEXT_SELECTION_NONE;
+    ui->text_selection_anchor = 0;
+    ui->text_selection_extent = 0;
+    ui->text_selection_source_len = 0;
+    ui->text_selection_source_hash = 0;
+    ui->text_selection_item_id[0] = '\0';
+    ui->text_selection_dragging = false;
+    ui->text_selection_moved = false;
+    ui->text_selection_pending_link = false;
+    ui->text_selection_link = -1;
+    ui->text_selection_press_x = 0.0;
+    ui->text_selection_press_y = 0.0;
+}
+
+void ui_clear_text_selection(UiState *ui) {
+    if (!ui) return;
+    bool changed = ui->text_selection_field != TEXT_SELECTION_NONE ||
+                   ui->text_selection_dragging || ui->text_selection_pending_link;
+    detail_selection_clear_state(ui);
+    if (changed) wayland_request_redraw(ui->wl);
+}
+
+static void prepare_detail_selection_layout(UiState *ui, const Layout *L, int field,
+                                            PangoLayout *layout, const char *text) {
+    pango_layout_set_single_paragraph_mode(layout, FALSE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+    pango_layout_set_height(layout, -1);
+    pango_layout_set_spacing(layout, 0);
+    pango_layout_set_attributes(layout, NULL);
+    if (field == TEXT_SELECTION_TITLE) {
+        PangoFontDescription *font = make_font_desc(ui, 1.22, true);
+        pango_layout_set_font_description(layout, font);
+        pango_font_description_free(font);
+        pango_layout_set_text(layout, text, -1);
+        pango_layout_set_width(layout, (int)(L->detail_title.w * PANGO_SCALE));
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_attributes(layout, NULL);
+    } else {
+        desc_links_sync(ui, text);
+        desc_layout_apply(ui, layout, text, desc_text_width(ui, L));
+    }
+}
+
+static size_t detail_cursor_boundary(PangoLayout *layout, const char *text,
+                                     size_t len, size_t pos) {
+    pos = utf8_clamp_pos(text, pos, len);
+    int chars = g_utf8_strlen(text, (gssize)len);
+    int byte_pos = 0;
+    int char_pos = 0;
+    while ((size_t)byte_pos < pos && char_pos < chars) {
+        byte_pos = (int)utf8_next_char(text, (size_t)byte_pos, len);
+        char_pos++;
+    }
+    int attr_count = 0;
+    const PangoLogAttr *attrs = pango_layout_get_log_attrs_readonly(layout, &attr_count);
+    if (!attrs || char_pos >= attr_count) return (size_t)byte_pos;
+    while (char_pos > 0 && !attrs[char_pos].is_cursor_position) char_pos--;
+    byte_pos = 0;
+    for (int i = 0; i < char_pos && (size_t)byte_pos < len; i++)
+        byte_pos = (int)utf8_next_char(text, (size_t)byte_pos, len);
+    return (size_t)byte_pos;
+}
+
+static PangoLayout *detail_selection_cached_layout(UiState *ui, const Layout *L,
+                                                    int field, const char *text) {
+    PangoLayout *layout = field == TEXT_SELECTION_TITLE
+        ? ui->detail_title_layout : ui->detail_desc_layout;
+    if (!layout || ui->detail_layout_scale != config_effective_ui_scale(ui->cfg))
+        return NULL;
+    const char *layout_text = pango_layout_get_text(layout);
+    if (!layout_text || strcmp(layout_text, text) != 0) return NULL;
+    double width = field == TEXT_SELECTION_TITLE
+        ? L->detail_title.w : desc_text_width(ui, L);
+    return pango_layout_get_width(layout) == (int)(width * PANGO_SCALE)
+        ? layout : NULL;
+}
+
+static size_t detail_pos_from_point(UiState *ui, const Layout *L, int field,
+                                    double x, double y) {
+    size_t len = 0;
+    const char *text = detail_selection_text(ui, field, &len);
+    if (!text[0]) return 0;
+    double sc = config_effective_ui_scale(ui->cfg);
+    PangoLayout *layout = detail_selection_cached_layout(ui, L, field, text);
+    bool owns_layout = false;
+    cairo_surface_t *surface = NULL;
+    cairo_t *measure_cr = NULL;
+    if (!layout) {
+        PangoLayout *cached = field == TEXT_SELECTION_TITLE
+            ? ui->detail_title_layout : ui->detail_desc_layout;
+        if (cached && ui->detail_layout_scale == sc) {
+            layout = pango_layout_new(pango_layout_get_context(cached));
+        } else {
+            surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+            if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+                cairo_surface_destroy(surface);
+                return 0;
+            }
+            measure_cr = cairo_create(surface);
+            if (cairo_status(measure_cr) != CAIRO_STATUS_SUCCESS) {
+                cairo_destroy(measure_cr);
+                cairo_surface_destroy(surface);
+                return 0;
+            }
+            cairo_scale(measure_cr, sc, sc);
+            layout = pango_cairo_create_layout(measure_cr);
+        }
+        if (!layout) {
+            if (measure_cr) cairo_destroy(measure_cr);
+            if (surface) cairo_surface_destroy(surface);
+            return 0;
+        }
+        owns_layout = true;
+        prepare_detail_selection_layout(ui, L, field, layout, text);
+    }
+    Rect r = field == TEXT_SELECTION_TITLE ? L->detail_title : L->desc_area;
+    double rel_x = x - r.x;
+    double rel_y = y - r.y;
+    if (field == TEXT_SELECTION_DESCRIPTION) rel_y += ui->desc_scroll_y;
+    int index = 0, trailing = 0;
+    pango_layout_xy_to_index(layout, (int)(rel_x * PANGO_SCALE),
+                             (int)(rel_y * PANGO_SCALE), &index, &trailing);
+    size_t pos = utf8_clamp_pos(text, index < 0 ? 0 : (size_t)index, len);
+    for (int i = 0; i < trailing && pos < len; i++)
+        pos = utf8_next_char(text, pos, len);
+    size_t result = detail_cursor_boundary(layout, text, len, pos);
+    if (owns_layout) g_object_unref(layout);
+    if (measure_cr) cairo_destroy(measure_cr);
+    if (surface) cairo_surface_destroy(surface);
+    return result;
+}
+
+static void detail_select_word(PangoLayout *layout, const char *text, size_t len,
+                               size_t pos, size_t *start, size_t *end) {
+    int count = 0;
+    const PangoLogAttr *attrs = pango_layout_get_log_attrs_readonly(layout, &count);
+    int index = (int)g_utf8_pointer_to_offset(text, text + pos);
+    int a = index, b = index;
+    if (attrs && index < count) {
+        while (a > 0 && !attrs[a].is_word_start) a--;
+        while (b < count - 1 && !attrs[b].is_word_end) b++;
+        if (a < b && attrs[a].is_word_start && attrs[b].is_word_end) {
+            *start = (size_t)(g_utf8_offset_to_pointer(text, a) - text);
+            *end = (size_t)(g_utf8_offset_to_pointer(text, b) - text);
+            return;
+        }
+    }
+    *start = detail_cursor_boundary(layout, text, len, pos);
+    int next = (int)g_utf8_pointer_to_offset(text, text + *start) + 1;
+    while (attrs && next < count && !attrs[next].is_cursor_position) next++;
+    *end = attrs && next < count
+        ? (size_t)(g_utf8_offset_to_pointer(text, next) - text) : len;
+}
+
+static void draw_detail_selection(cairo_t *cr, UiState *ui, const Layout *L,
+                                  PangoLayout *layout, int field) {
+    if (!detail_selection_valid(ui) || ui->text_selection_field != field) return;
+    cairo_save(cr);
+    size_t a = ui->text_selection_anchor, b = ui->text_selection_extent;
+    if (a > b) { size_t t = a; a = b; b = t; }
+    Rect r = field == TEXT_SELECTION_TITLE ? L->detail_title : L->desc_area;
+    PangoLayoutIter *iter = pango_layout_get_iter(layout);
+    do {
+        PangoLayoutLine *line = pango_layout_iter_get_line_readonly(iter);
+        int from = (int)fmax(line->start_index, (double)a);
+        int to = (int)fmin(line->start_index + line->length, (double)b);
+        if (from < to) {
+            int *ranges = NULL, range_count = 0;
+            pango_layout_line_get_x_ranges(line, from, to, &ranges, &range_count);
+            PangoRectangle logical = {0};
+            pango_layout_iter_get_line_extents(iter, NULL, &logical);
+            double y = r.y + logical.y / (double)PANGO_SCALE;
+            if (field == TEXT_SELECTION_DESCRIPTION) y -= ui->desc_scroll_y;
+            for (int j = 0; j < range_count; j++) {
+                double x = r.x + ranges[j * 2] / (double)PANGO_SCALE;
+                double w = (ranges[j * 2 + 1] - ranges[j * 2]) / (double)PANGO_SCALE;
+                set_cairo_color(cr, ui->cfg->theme.elem_selected.bg, 0.42);
+                cairo_rectangle(cr, x, y, fmax(1.0, w),
+                                fmax(1.0, logical.height / (double)PANGO_SCALE));
+                cairo_fill(cr);
+            }
+            g_free(ranges);
+        }
+    } while (pango_layout_iter_next_line(iter));
+    pango_layout_iter_free(iter);
+    cairo_restore(cr);
+}
+
 static double desc_text_width(const UiState *ui, const Layout *L)
 {
     double pad = SP_LG;
@@ -1760,9 +2068,12 @@ static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
 }
 
 static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
+    detail_layout_cache_clear(ui);
+    ui->detail_layout_scale = config_effective_ui_scale(ui->cfg);
     const Theme *t = &ui->cfg->theme;
     Rect rp = L->right_pane;
     L->detail_thumb = (Rect){0};
+    L->detail_title = (Rect){0};
     L->detail_author = (Rect){0};
     L->act_play = (Rect){0};
     L->act_autoplay = (Rect){0};
@@ -1859,13 +2170,15 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
         pango_layout_set_text(tl, disp_title, -1);
         pango_layout_set_width(tl, (int)(cw * PANGO_SCALE));
         pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
+        int pw = 0, ph = 0;
+        pango_layout_get_pixel_size(tl, &pw, &ph);
+        L->detail_title = (Rect){rp.x + pad, y, cw, ph};
+        ui->detail_title_layout = tl;
         set_cairo_color(cr, t->text_normal.fg, 1.0);
+        draw_detail_selection(cr, ui, L, tl, TEXT_SELECTION_TITLE);
         cairo_move_to(cr, rp.x + pad, y);
         pango_cairo_show_layout(cr, tl);
         cairo_new_path(cr);
-        int pw = 0, ph = 0;
-        pango_layout_get_pixel_size(tl, &pw, &ph);
-        g_object_unref(tl);
         y += ph + SP_SM;
     }
 
@@ -1976,16 +2289,17 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
             PangoLayout *dl = pango_cairo_create_layout(cr);
             desc_layout_apply(ui, dl, desc, text_w);
             desc_measure_and_cache_links(ui, dl, desc, text_w, desc_h);
+            ui->detail_desc_layout = dl;
 
             cairo_save(cr);
             cairo_rectangle(cr, L->desc_area.x, L->desc_area.y, text_w, L->desc_area.h);
             cairo_clip(cr);
             set_cairo_color(cr, t->text_normal.fg, 0.92);
+            draw_detail_selection(cr, ui, L, dl, TEXT_SELECTION_DESCRIPTION);
             cairo_move_to(cr, L->desc_area.x, L->desc_area.y - ui->desc_scroll_y);
             pango_cairo_show_layout(cr, dl);
             cairo_new_path(cr);
             cairo_restore(cr);
-            g_object_unref(dl);
 
             if (ui->desc_max_scroll > 0.0) {
                 Rect track = {L->desc_area.x + L->desc_area.w - 6.0, L->desc_area.y, 6.0, L->desc_area.h};
@@ -2284,76 +2598,119 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
     m->hover_idx = -1;
     if (!item) return;
     m->detail = detail;
-    m->row = ui->selected_idx < 0 ? ui->list.count : (size_t)ui->selected_idx;
+    m->row = ui->list.count;
+    for (size_t i = 0; i < ui->list.count; i++) {
+        if (&ui->list.items[i] == item || strcmp(ui->list.items[i].id, item->id) == 0) {
+            m->row = i;
+            break;
+        }
+    }
     snprintf(m->video_id, sizeof(m->video_id), "%s", item->id);
 
     size_t c = 0;
-    m->actions[c] = CTX_ACT_PLAY;
-    snprintf(m->labels[c], sizeof(m->labels[c]), "%s",
-             item->kind == ITEM_VIDEO ? "Play Video" : "Open");
-    m->icons[c++] = ICON_PLAY;
+    size_t separators = 0;
+#define CTX_ADD(action_, label_, icon_, separator_) do { \
+        if (c < CTX_MENU_CAP) { \
+            m->actions[c] = (action_); \
+            snprintf(m->labels[c], sizeof(m->labels[c]), "%s", (label_)); \
+            m->icons[c] = (icon_); \
+            m->separator_before[c] = (separator_) && c > 0; \
+            if (m->separator_before[c]) separators++; \
+            c++; \
+        } \
+    } while (0)
 
-    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_play_separate) {
-        m->actions[c] = CTX_ACT_NEW_WINDOW;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Open mpv in new window");
-        m->icons[c++] = ICON_PLAY;
-    }
-    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_toggle_autoplay) {
-        m->actions[c] = CTX_ACT_AUTOPLAY;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "%s", autoplay_label(ui));
-        m->icons[c++] = ICON_SPARKLE;
-    }
-
-    if (item->kind == ITEM_PLAYLIST) {
-        m->actions[c] = CTX_ACT_PLAYLIST;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Play Playlist");
-        m->icons[c++] = ICON_PLAYLIST;
-    }
-
-    if (item->kind == ITEM_VIDEO) {
-        m->actions[c] = CTX_ACT_DOWNLOAD;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Download Video");
-        m->icons[c++] = ICON_DOWNLOAD;
-    }
-
-    if (item->kind == ITEM_CHANNEL || (item->author_id && item->author_id[0])) {
-        m->actions[c] = CTX_ACT_CHANNEL;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "View Channel");
-        m->icons[c++] = ICON_CHANNEL;
+    bool has_playback = false;
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_activate_item) {
+        CTX_ADD(CTX_ACT_PLAY, "Play Video", ICON_PLAY, false);
+        has_playback = true;
+        if (ui->cbs.on_play_separate)
+            CTX_ADD(CTX_ACT_NEW_WINDOW, "Open mpv in new window", ICON_PLAY, false);
+    } else if (item->kind == ITEM_PLAYLIST) {
+        if (ui->cbs.on_activate_item) {
+            CTX_ADD(CTX_ACT_PLAY, "Open Playlist", ICON_PLAYLIST, false);
+            has_playback = true;
+        }
+        if (ui->cbs.on_play_playlist)
+            CTX_ADD(CTX_ACT_PLAYLIST, "Play Playlist", ICON_PLAY, false);
+    } else if (item->kind == ITEM_CHANNEL && ui->cbs.on_view_channel && item->id[0]) {
+        CTX_ADD(CTX_ACT_CHANNEL, "View Channel", ICON_CHANNEL, false);
+        has_playback = true;
     }
 
-    if (item->kind == ITEM_VIDEO) {
-        m->actions[c] = CTX_ACT_RECOMMENDED;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Recommended Videos");
-        m->icons[c++] = ICON_SPARKLE;
+    bool has_state = false;
+    const char *fid = item->kind == ITEM_VIDEO ? item->author_id : item->id;
+    if (ui->cbs.on_toggle_favorite &&
+        ((item->kind == ITEM_VIDEO && item->author_id && item->author_id[0]) ||
+         (item->kind != ITEM_VIDEO && item->id[0]))) {
+        bool is_fav = favlist_contains(ui->favs, fid);
+        CTX_ADD(CTX_ACT_FAVORITE,
+                is_fav ? (item->kind == ITEM_VIDEO ? "Remove channel from Favorites" :
+                          item->kind == ITEM_PLAYLIST ? "Remove playlist from Favorites" :
+                          "Remove channel from Favorites") :
+                         (item->kind == ITEM_VIDEO ? "Add channel to Favorites" :
+                          item->kind == ITEM_PLAYLIST ? "Add playlist to Favorites" :
+                          "Add channel to Favorites"),
+                is_fav ? ICON_STAR_FILLED : ICON_STAR, !has_state && has_playback);
+        has_state = true;
+    }
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_mark_watched &&
+        !history_contains(ui->history, item->id)) {
+        CTX_ADD(CTX_ACT_MARK_WATCHED, "Mark as watched", ICON_HISTORY, !has_state && has_playback);
+        has_state = true;
     }
 
-    if (item->kind == ITEM_CHANNEL || item->kind == ITEM_PLAYLIST ||
-        (item->author_id && item->author_id[0])) {
-        const char *fid = (item->kind == ITEM_VIDEO) ? item->author_id : item->id;
-        bool is_fav = fid && favlist_contains(ui->favs, fid);
-        m->actions[c] = CTX_ACT_FAVORITE;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "%s",
-                 is_fav ? "Remove Favorite" : "Add to Favorites");
-        m->icons[c++] = is_fav ? ICON_STAR_FILLED : ICON_STAR;
+    bool has_navigation = false;
+    if (item->kind == ITEM_VIDEO && item->author_id && item->author_id[0] && ui->cbs.on_view_channel) {
+        CTX_ADD(CTX_ACT_CHANNEL, "View Channel", ICON_CHANNEL, !has_navigation && (has_playback || has_state));
+        has_navigation = true;
+    }
+    if (item->kind == ITEM_PLAYLIST && item->author_id && item->author_id[0] && ui->cbs.on_view_channel) {
+        CTX_ADD(CTX_ACT_CHANNEL, "View Channel", ICON_CHANNEL, !has_navigation && (has_playback || has_state));
+        has_navigation = true;
+    }
+    if (item->kind == ITEM_VIDEO && ui->cbs.on_view_recommended) {
+        CTX_ADD(CTX_ACT_RECOMMENDED, "Recommended Videos", ICON_SPARKLE,
+                !has_navigation && (has_playback || has_state));
+        has_navigation = true;
     }
 
-    m->actions[c] = CTX_ACT_COPY_URL;
-    snprintf(m->labels[c], sizeof(m->labels[c]), "Copy URL");
-    m->icons[c++] = ICON_COPY;
-
+    bool has_export = false;
+    if (item->kind == ITEM_VIDEO && ui->cbs.on_download_video) {
+        CTX_ADD(CTX_ACT_DOWNLOAD, "Download Video", ICON_DOWNLOAD,
+                has_playback || has_state || has_navigation);
+        has_export = true;
+    }
+    if (detail && detail_selection_valid(ui)) {
+        CTX_ADD(CTX_ACT_COPY_SELECTION, "Copy selection", ICON_COPY,
+                !has_export && (has_playback || has_state || has_navigation));
+        has_export = true;
+    }
+    CTX_ADD(CTX_ACT_COPY_URL, "Copy URL", ICON_COPY,
+            !has_export && (has_playback || has_state || has_navigation));
+    has_export = true;
     const char *ctx_disp_title = media_item_display_title_for(item, ui->cfg->original_titles);
     if (ctx_disp_title && ctx_disp_title[0]) {
-        m->actions[c] = CTX_ACT_COPY_TITLE;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Copy Title");
-        m->icons[c++] = ICON_COPY;
+        CTX_ADD(CTX_ACT_COPY_TITLE, "Copy Title", ICON_COPY, false);
+        has_export = true;
+    }
+    if (detail && media_item_has_description_for(item, ui->cfg->original_titles))
+        CTX_ADD(CTX_ACT_COPY_DESC, "Copy Description", ICON_COPY, false);
+
+    if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_remove_history &&
+        history_contains(ui->history, item->id)) {
+        CTX_ADD(CTX_ACT_REMOVE_HISTORY, "Remove from watch history", ICON_CLEAR, true);
     }
 
-    if (media_item_has_description_for(item, ui->cfg->original_titles)) {
-        m->actions[c] = CTX_ACT_COPY_DESC;
-        snprintf(m->labels[c], sizeof(m->labels[c]), "Copy Description");
-        m->icons[c++] = ICON_COPY;
-    }
+#undef CTX_ADD
+
+    m->count = c;
+    m->selection_field = ui->text_selection_field;
+    m->selection_start = ui->text_selection_anchor;
+    m->selection_end = ui->text_selection_extent;
+    m->selection_source_len = ui->text_selection_source_len;
+    m->selection_source_hash = ui->text_selection_source_hash;
+    snprintf(m->selection_item_id, sizeof(m->selection_item_id), "%s", ui->text_selection_item_id);
 
     double W = 1024.0, H = 640.0;
     logical_viewport(ui, &W, &H);
@@ -2364,9 +2721,11 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
         measure_text_size(ui, m->labels[i], 0.92, PANGO_WEIGHT_NORMAL, &tw, NULL);
         if (tw + 48.0 > max_tw) max_tw = tw + 48.0;
     }
-    row_h = fmin(row_h, fmax(1.0, (H - SP_SM * 3.0) / (double)c));
+    if (c == 0) return;
+    double gap_h = fmax(2.0, fmin(SP_XS, row_h * 0.35));
+    row_h = fmin(row_h, fmax(1.0, (H - SP_SM * 3.0 - separators * gap_h) / (double)c));
     double mw = fmin(ceil(max_tw), fmax(1.0, W - SP_SM * 2.0));
-    double mh = (double)c * row_h + SP_SM;
+    double mh = (double)c * row_h + separators * gap_h + SP_SM;
 
     double mx = x;
     double my = y;
@@ -2376,10 +2735,12 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
     if (my < SP_SM) my = SP_SM;
 
     m->box = (Rect){mx, my, mw, mh};
+    double iy = my + SP_XS;
     for (size_t i = 0; i < c; i++) {
-        m->item_rects[i] = (Rect){mx + SP_XS, my + SP_XS + (double)i * row_h, mw - SP_SM, row_h};
+        if (m->separator_before[i]) iy += gap_h;
+        m->item_rects[i] = (Rect){mx + SP_XS, iy, mw - SP_SM, row_h};
+        iy += row_h;
     }
-    m->count = c;
     m->x = mx;
     m->y = my;
     m->open = true;
@@ -2404,6 +2765,14 @@ static void render_ctx_menu(const UiState *ui, cairo_t *cr) {
 
     double isz = fmax(13.0, ui->cfg->font_size * 0.95);
     for (size_t i = 0; i < m->count; i++) {
+        if (m->separator_before[i] && i > 0) {
+            double sy = m->item_rects[i].y - SP_XS * 0.5;
+            set_cairo_color(cr, t->base.fg, 0.18);
+            cairo_set_line_width(cr, 1.0);
+            cairo_move_to(cr, m->box.x + SP_SM, sy);
+            cairo_line_to(cr, m->box.x + m->box.w - SP_SM, sy);
+            cairo_stroke(cr);
+        }
         Rect r = m->item_rects[i];
         bool hot = ((ssize_t)i == m->hover_idx);
         ThemePair tp = hot ? t->elem_hover : t->elem_normal;
@@ -3485,6 +3854,8 @@ void ui_on_resize(void *ctx, int width, int height) {
     ui->win_w = width;
     ui->win_h = height;
     ui->ctx_menu.open = false;
+    ui->text_selection_pending_link = false;
+    ui->text_selection_dragging = false;
     wayland_request_redraw(ui->wl);
 }
 
@@ -3553,6 +3924,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     if (pt_in_rect(x, y, L->right_pane)) {
         if (pt_in_rect(x, y, L->detail_thumb)) return HIT_DETAIL_THUMB;
         if (pt_in_rect(x, y, L->detail_author)) return HIT_DETAIL_AUTHOR;
+        if (pt_in_rect(x, y, L->detail_title) && ui_get_detail_item(ui)) return HIT_DETAIL_TITLE;
         if (pt_in_rect(x, y, L->act_play)) return HIT_ACT_PLAY;
         if (pt_in_rect(x, y, L->act_autoplay)) return HIT_ACT_AUTOPLAY;
         if (pt_in_rect(x, y, L->act_playlist)) return HIT_ACT_PLAYLIST;
@@ -3573,6 +3945,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
                 ui->hover_desc_link = link;
                 return HIT_DESC_LINK;
             }
+            if (ui_get_detail_item(ui)) return HIT_DETAIL_DESCRIPTION;
         }
         return HIT_RIGHT_PANE;
     }
@@ -3613,6 +3986,8 @@ static void maybe_infinite_scroll(UiState *ui, const Layout *L) {
 static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
     switch (h) {
         case HIT_SEARCH_BOX:
+        case HIT_DETAIL_TITLE:
+        case HIT_DETAIL_DESCRIPTION:
             return TT_CURSOR_TEXT;
         case HIT_SPLITTER:
             return TT_CURSOR_COL_RESIZE;
@@ -3730,6 +4105,12 @@ void ui_on_pointer_motion(void *ctx, double x, double y) {
         return;
     }
 
+    if (ui->text_selection_dragging) {
+        update_detail_selection(ui, &L, lx, ly);
+        wayland_set_cursor(ui->wl, TT_CURSOR_TEXT);
+        return;
+    }
+
     uint32_t edge = csd_edge_at(ui, lx, ly);
     if (edge != TT_RESIZE_NONE) {
         TtCursorShape sh = TT_CURSOR_DEFAULT;
@@ -3757,6 +4138,10 @@ void ui_on_pointer_motion(void *ctx, double x, double y) {
 
 void ui_on_pointer_leave(void *ctx) {
     UiState *ui = ctx;
+    ui->text_selection_dragging = false;
+    ui->text_selection_pending_link = false;
+    ui->text_selection_moved = false;
+    ui->text_selection_link = -1;
     ui->hover_id = HIT_NONE;
     ui->hover_idx = -1;
     ui->hover_desc_link = -1;
@@ -3764,8 +4149,7 @@ void ui_on_pointer_leave(void *ctx) {
     wayland_request_redraw(ui->wl);
 }
 
-static void copy_item_field(UiState *ui, int which) {
-    const MediaItem *it = ui_get_detail_item(ui);
+static void copy_item_field_from(UiState *ui, const MediaItem *it, int which) {
     if (!it) return;
     if (which == 0) {
         char url[160];
@@ -3791,15 +4175,19 @@ static void copy_item_field(UiState *ui, int which) {
     }
 }
 
-static void open_desc_link(UiState *ui) {
+static void copy_item_field(UiState *ui, int which) {
+    copy_item_field_from(ui, ui_get_detail_item(ui), which);
+}
+
+static void open_desc_link_index(UiState *ui, ssize_t link_index) {
     const MediaItem *it = ui_get_detail_item(ui);
     const char *desc = media_item_display_description_for(it, ui->cfg->original_titles);
-    if (!desc || !desc[0] || ui->hover_desc_link < 0 ||
-        (size_t)ui->hover_desc_link >= ui->desc_link_count) {
+    if (!desc || !desc[0] || link_index < 0 ||
+        (size_t)link_index >= ui->desc_link_count) {
         return;
     }
     char url[2048];
-    TtTextSpan span = ui->desc_link_spans[ui->hover_desc_link];
+    TtTextSpan span = ui->desc_link_spans[link_index];
     if (!tt_url_from_span(desc, span, url, sizeof(url))) return;
     char err[256] = {0};
     if (!tt_open_url(url, err, sizeof(err))) {
@@ -3821,24 +4209,166 @@ static void select_list_row(UiState *ui, size_t idx) {
     }
 }
 
+static const MediaItem *ctx_target_item(UiState *ui, size_t *out_index) {
+    CtxMenu *m = &ui->ctx_menu;
+    const MediaItem *item = NULL;
+    size_t index = ui->list.count;
+    if (m->detail) {
+        item = ui_get_detail_item(ui);
+        if (item) {
+            for (size_t i = 0; i < ui->list.count; i++) {
+                if (strcmp(ui->list.items[i].id, m->video_id) == 0) {
+                    index = i;
+                    break;
+                }
+            }
+        }
+    } else if (m->row < ui->list.count) {
+        item = &ui->list.items[m->row];
+        index = m->row;
+    }
+    if (!item || strcmp(item->id, m->video_id) != 0) return NULL;
+    if (out_index) *out_index = index;
+    return item;
+}
+
+static bool ctx_selection_matches(const UiState *ui, const CtxMenu *m,
+                                  size_t *out_start, size_t *out_end) {
+    if (!ui || !m || !m->detail || m->selection_field == 0 ||
+        !detail_selection_valid(ui) || ui->text_selection_field != m->selection_field ||
+        strcmp(ui->text_selection_item_id, m->selection_item_id) != 0 ||
+        ui->text_selection_source_len != m->selection_source_len ||
+        ui->text_selection_source_hash != m->selection_source_hash) return false;
+    size_t start = m->selection_start;
+    size_t end = m->selection_end;
+    if (start > end) { size_t t = start; start = end; end = t; }
+    if (start == end || end > ui->text_selection_source_len) return false;
+    if (out_start) *out_start = start;
+    if (out_end) *out_end = end;
+    return true;
+}
+
+static bool copy_text_selection(UiState *ui) {
+    if (!detail_selection_valid(ui)) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    size_t start = ui->text_selection_anchor;
+    size_t end = ui->text_selection_extent;
+    if (start > end) { size_t t = start; start = end; end = t; }
+    size_t source_len = 0;
+    const char *source = detail_selection_text(ui, ui->text_selection_field, &source_len);
+    if (end > source_len) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    size_t len = end - start;
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    memcpy(copy, source + start, len);
+    copy[len] = '\0';
+    bool ok = wayland_clipboard_copy(ui->wl, copy);
+    free(copy);
+    ui_set_status(ui, ok ? "Copied selection to clipboard" : "Could not copy selection");
+    return ok;
+}
+
+static void arm_detail_selection(UiState *ui, const Layout *L, int field,
+                                 double x, double y, bool double_click, ssize_t link) {
+    size_t len = 0;
+    const char *text = detail_selection_text(ui, field, &len);
+    if (!text[0]) {
+        ui_clear_text_selection(ui);
+        return;
+    }
+    size_t pos = detail_pos_from_point(ui, L, field, x, y);
+    size_t start = pos, end = pos;
+    bool moved = false;
+    if (double_click) {
+        PangoLayout *layout = ui->measure_pl;
+        prepare_detail_selection_layout(ui, L, field, layout, text);
+        detail_select_word(layout, text, len, pos, &start, &end);
+        if (start == end) end = utf8_next_char(text, start, len);
+        moved = start != end;
+    }
+    const MediaItem *item = ui_get_detail_item(ui);
+    ui->text_selection_field = field;
+    ui->text_selection_anchor = start;
+    ui->text_selection_extent = end;
+    ui->text_selection_source_len = len;
+    ui->text_selection_source_hash = detail_text_hash(text, len);
+    snprintf(ui->text_selection_item_id, sizeof(ui->text_selection_item_id), "%s", item->id);
+    ui->text_selection_dragging = true;
+    ui->text_selection_moved = moved;
+    ui->text_selection_pending_link = link >= 0 && !double_click;
+    ui->text_selection_link = link;
+    ui->text_selection_press_x = x;
+    ui->text_selection_press_y = y;
+    set_focus_zone(ui, FOCUS_DETAIL);
+    wayland_request_redraw(ui->wl);
+}
+
+static void update_detail_selection(UiState *ui, const Layout *L, double x, double y) {
+    if (!ui->text_selection_dragging) return;
+    double dx = x - ui->text_selection_press_x;
+    double dy = y - ui->text_selection_press_y;
+    if (!ui->text_selection_moved && hypot(dx, dy) >= 4.0)
+        ui->text_selection_moved = true;
+    size_t pos = detail_pos_from_point(ui, L, ui->text_selection_field, x, y);
+    if (pos == ui->text_selection_extent && !ui->text_selection_moved) return;
+    if (pos != ui->text_selection_extent) {
+        ui->text_selection_extent = pos;
+        ui->text_selection_moved = true;
+        wayland_request_redraw(ui->wl);
+    }
+}
+
+static bool copy_ctx_selection(UiState *ui) {
+    CtxMenu *m = &ui->ctx_menu;
+    size_t start = 0, end = 0;
+    if (!ctx_selection_matches(ui, m, &start, &end)) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    const MediaItem *item = ui_get_detail_item(ui);
+    const char *text = m->selection_field == 1
+        ? media_item_display_title_for(item, ui->cfg->original_titles)
+        : media_item_display_description_for(item, ui->cfg->original_titles);
+    if (!text || end > strlen(text)) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    size_t len = end - start;
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        ui_set_status(ui, "Could not copy selection");
+        return false;
+    }
+    memcpy(copy, text + start, len);
+    copy[len] = '\0';
+    bool ok = wayland_clipboard_copy(ui->wl, copy);
+    free(copy);
+    ui_set_status(ui, ok ? "Copied selection to clipboard" : "Could not copy selection");
+    return ok;
+}
+
 static void execute_ctx_action(UiState *ui, CtxAction act) {
+    size_t index = ui->list.count;
+    const MediaItem *item = ctx_target_item(ui, &index);
+    if (!item && act != CTX_ACT_COPY_SELECTION) return;
     switch (act) {
         case CTX_ACT_PLAY:
-            if (ui->selected_idx >= 0 && ui->cbs.on_activate_item) {
-                ui->cbs.on_activate_item(ui->user_ctx, (size_t)ui->selected_idx);
-            }
+            if (index < ui->list.count && ui->cbs.on_activate_item)
+                ui->cbs.on_activate_item(ui->user_ctx, index);
             break;
         case CTX_ACT_NEW_WINDOW: {
-            const CtxMenu *m = &ui->ctx_menu;
-            const MediaItem *item = m->detail ? ui_get_detail_item(ui) :
-                                   (m->row < ui->list.count ? &ui->list.items[m->row] : NULL);
-            if (item && strcmp(item->id, m->video_id) == 0 && ui->cbs.on_play_separate)
+            if (item && ui->cbs.on_play_separate)
                 ui->cbs.on_play_separate(ui->user_ctx, item);
             break;
         }
-        case CTX_ACT_AUTOPLAY:
-            if (ui->cbs.on_toggle_autoplay) ui->cbs.on_toggle_autoplay(ui->user_ctx);
-            break;
         case CTX_ACT_PLAYLIST:
             if (ui->cbs.on_play_playlist) ui->cbs.on_play_playlist(ui->user_ctx);
             break;
@@ -3855,13 +4385,22 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
             if (ui->cbs.on_toggle_favorite) ui->cbs.on_toggle_favorite(ui->user_ctx);
             break;
         case CTX_ACT_COPY_URL:
-            copy_item_field(ui, 0);
+            copy_item_field_from(ui, item, 0);
             break;
         case CTX_ACT_COPY_TITLE:
-            copy_item_field(ui, 1);
+            copy_item_field_from(ui, item, 1);
             break;
         case CTX_ACT_COPY_DESC:
-            copy_item_field(ui, 2);
+            copy_item_field_from(ui, item, 2);
+            break;
+        case CTX_ACT_COPY_SELECTION:
+            copy_ctx_selection(ui);
+            break;
+        case CTX_ACT_MARK_WATCHED:
+            if (ui->cbs.on_mark_watched) ui->cbs.on_mark_watched(ui->user_ctx, item);
+            break;
+        case CTX_ACT_REMOVE_HISTORY:
+            if (ui->cbs.on_remove_history) ui->cbs.on_remove_history(ui->user_ctx, item->id);
             break;
     }
 }
@@ -3936,6 +4475,7 @@ static void scroll_help(UiState *ui, double delta) {
 
 static void settings_refresh_geometry(UiState *ui) {
     Layout layout;
+    detail_layout_cache_clear(ui);
     desc_links_reset(ui);
     compute_layout(ui, &layout);
     clamp_list_scroll(ui, &layout);
@@ -4439,6 +4979,30 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
     if (btn != TT_BTN_LEFT) return;
 
     if (!pressed) {
+        if (ui->text_selection_dragging) {
+            Layout release_layout;
+            compute_layout(ui, &release_layout);
+            bool link_click = false;
+            if (ui->text_selection_pending_link && !ui->text_selection_moved &&
+                detail_selection_identity_valid(ui)) {
+                HitId release_hit = hit_test(ui, &release_layout, lx, ly);
+                link_click = release_hit == HIT_DESC_LINK &&
+                             ui->hover_desc_link == ui->text_selection_link;
+            }
+            ssize_t link = ui->text_selection_link;
+            bool moved = ui->text_selection_moved;
+            ui->text_selection_dragging = false;
+            ui->text_selection_pending_link = false;
+            ui->text_selection_moved = false;
+            ui->text_selection_link = -1;
+            if (link_click) {
+                open_desc_link_index(ui, link);
+                detail_selection_clear_state(ui);
+            } else if (!moved) {
+                detail_selection_clear_state(ui);
+            }
+            wayland_request_redraw(ui->wl);
+        }
         ui->dragging_splitter = false;
         ui->dragging_scrollbar = false;
         ui->dragging_desc_scrollbar = false;
@@ -4460,6 +5024,12 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
     Layout L;
     compute_layout(ui, &L);
     HitId h = hit_test(ui, &L, lx, ly);
+
+    if (ui->text_selection_field != TEXT_SELECTION_NONE &&
+        h != HIT_DETAIL_TITLE && h != HIT_DETAIL_DESCRIPTION && h != HIT_DESC_LINK &&
+        h != HIT_CTX_ITEM && h != HIT_CTX_MENU) {
+        ui_clear_text_selection(ui);
+    }
 
     if (ui->ctx_menu.open && h != HIT_CTX_ITEM && h != HIT_CTX_MENU) {
         ui->ctx_menu.open = false;
@@ -4641,8 +5211,15 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
         case HIT_ACT_COPY_URL:
             copy_item_field(ui, 0);
             break;
+        case HIT_DETAIL_TITLE:
+            arm_detail_selection(ui, &L, TEXT_SELECTION_TITLE, lx, ly, double_click, -1);
+            break;
+        case HIT_DETAIL_DESCRIPTION:
+            arm_detail_selection(ui, &L, TEXT_SELECTION_DESCRIPTION, lx, ly, double_click, -1);
+            break;
         case HIT_DESC_LINK:
-            open_desc_link(ui);
+            arm_detail_selection(ui, &L, TEXT_SELECTION_DESCRIPTION, lx, ly,
+                                 double_click, ui->hover_desc_link);
             break;
         case HIT_RIGHT_PANE:
             ui->search_sel_all = false;
@@ -5025,6 +5602,8 @@ static bool is_modifier_keysym(xkb_keysym_t sym) {
 void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
                const char *utf8, bool pressed) {
     UiState *ui = ctx;
+    if (pressed && mods == 0 && sym == XKB_KEY_Escape)
+        ui_clear_text_selection(ui);
     if (ui->settings.mode != SETTINGS_CLOSED) {
         settings_key(ui, mods, sym, utf8, pressed);
         return;
@@ -5073,6 +5652,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
     if ((sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) &&
         (mods & ~(TT_MOD_SHIFT)) == 0) {
         bool rev = (sym == XKB_KEY_ISO_Left_Tab) || ((mods & TT_MOD_SHIFT) != 0);
+        ui_clear_text_selection(ui);
         ui->search_sel_all = false;
         FocusZone next_z = rev ? (FocusZone)(((int)ui->focus_zone + 2) % 3)
                                : (FocusZone)(((int)ui->focus_zone + 1) % 3);
@@ -5301,6 +5881,12 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         return;
     }
 
+    if (ui->focus_zone == FOCUS_DETAIL &&
+        (mods & TT_MOD_CTRL) && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+        copy_text_selection(ui);
+        return;
+    }
+
     if (ui->focus_zone == FOCUS_DETAIL) {
         Layout L;
         compute_layout(ui, &L);
@@ -5346,6 +5932,7 @@ bool ui_can_escape_internally(const UiState *ui) {
 
 void ui_release_hidden_caches(UiState *ui) {
     if (!ui) return;
+    detail_layout_cache_clear(ui);
     thumb_cache_flush_ram(ui->thumbs);
     str_list_free(&ui->inflight_keys, &ui->inflight_count, &ui->inflight_cap);
     str_list_free(&ui->failed_keys, &ui->failed_count, &ui->failed_cap);

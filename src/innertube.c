@@ -235,7 +235,7 @@ bool innertube_parse_input_url(const char *input, ParsedUrl *out) {
 
     if (strncmp(p, "shorts/", 7) == 0) {
         copy_id_token(p + 7, out->id, sizeof(out->id));
-        if (out->id[0]) { out->kind = URL_VIDEO; return true; }
+        if (out->id[0]) { out->kind = URL_VIDEO; out->is_short = true; return true; }
         return false;
     }
     if (strncmp(p, "live/", 5) == 0) {
@@ -471,6 +471,9 @@ static void parse_thumbnail_overlays(yyjson_val *overlays, MediaItem *it) {
         if (st_str && strcmp(st_str, "LIVE") == 0) {
             it->is_live = true;
         }
+        if (st_str && strcmp(st_str, "SHORTS") == 0) {
+            it->is_short = true;
+        }
         if (!it->duration_text) {
             char *t = extract_text(yyjson_obj_get(tsr, "text"));
             if (t && t[0]) {
@@ -643,6 +646,7 @@ static void process_lockup_overlay_badges(yyjson_val *badges, MediaItem *it) {
             const char *bss = yyjson_get_str(bs);
             if (strstr(bss, "LIVE") != NULL) it->is_live = true;
             if (strstr(bss, "MEMBERS_ONLY") != NULL) it->is_members_only = true;
+            if (strstr(bss, "SHORTS") != NULL) it->is_short = true;
         }
         char *btxt = extract_text(yyjson_obj_get(tbvm, "text"));
         if (btxt) {
@@ -2158,6 +2162,7 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
 
 bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
                               const char *continuation, bool hide_members_only,
+                              bool hide_shorts,
                               MediaList *out_list, char *err_buf, size_t err_cap) {
     if (!out_list) return false;
     if ((continuation && continuation[0]) || live_tab) {
@@ -2167,6 +2172,7 @@ bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
         if (ok && hide_members_only) {
             media_list_filter_members_only(out_list);
         }
+        if (ok && hide_shorts) media_list_filter_shorts(out_list);
         return ok;
     }
 
@@ -2192,6 +2198,10 @@ bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
     if (hide_members_only) {
         media_list_filter_members_only(&vid_list);
         media_list_filter_members_only(&stm_list);
+    }
+    if (hide_shorts) {
+        media_list_filter_shorts(&vid_list);
+        media_list_filter_shorts(&stm_list);
     }
 
     if (vid_list.count == 0 && stm_list.count > 0) {
@@ -2332,7 +2342,9 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
                            char *err_buf, size_t err_cap) {
     if (!url || !out) return false;
     ParsedUrl in_url;
-    bool url_prefers_live = innertube_parse_input_url(url, &in_url) && in_url.prefer_live_tab;
+    bool parsed_input = innertube_parse_input_url(url, &in_url);
+    bool url_prefers_live = parsed_input && in_url.prefer_live_tab;
+    bool url_is_short = parsed_input && in_url.is_short;
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -2350,6 +2362,9 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
     if (ok && url_prefers_live && out->kind == URL_CHANNEL) {
         out->prefer_live_tab = true;
     }
+    if (ok && url_is_short && out->kind == URL_VIDEO) {
+        out->is_short = true;
+    }
     if (!ok && err_buf && err_cap) {
         snprintf(err_buf, err_cap, "Could not resolve YouTube URL");
     }
@@ -2358,10 +2373,11 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
 
 bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                           int max_per_channel, int64_t max_age_sec, int64_t now_epoch,
-                          bool hide_members_only, MediaList *out_list,
+                          bool hide_members_only, bool hide_shorts, MediaList *out_list,
                           HttpPool *pool, uint64_t gen,
                           char *err_buf, size_t err_cap) {
     if (!favs || !out_list) return false;
+    if (hide_shorts) use_rss = false;
     out_list->heading = tt_strdup("Feed");
 
     for (size_t i = 0; i < favs->count; i++) {
@@ -2407,6 +2423,10 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                     media_list_filter_members_only(&ch_list);
                     media_list_filter_members_only(&stm_list);
                 }
+                if (hide_shorts) {
+                    media_list_filter_shorts(&ch_list);
+                    media_list_filter_shorts(&stm_list);
+                }
                 size_t limit = (max_per_channel > 0)
                                    ? (size_t)max_per_channel
                                    : (ch_list.count + stm_list.count);
@@ -2443,6 +2463,7 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                 }
                 if (innertube_browse(curl, browse_id, NULL, NULL, &ch_list, err_buf, err_cap)) {
                     if (hide_members_only) media_list_filter_members_only(&ch_list);
+                    if (hide_shorts) media_list_filter_shorts(&ch_list);
                     size_t limit = (max_per_channel > 0) ? (size_t)max_per_channel : ch_list.count;
                     if (limit > ch_list.count) limit = ch_list.count;
                     for (size_t j = 0; j < limit; j++) {
