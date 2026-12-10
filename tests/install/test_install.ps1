@@ -471,6 +471,16 @@ function Test-PromptInvalidThenValid {
     Assert-True 'invalid then valid installs plugin by default' (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll') -PathType Leaf)
 }
 
+function Test-MenuNumericBounds {
+    foreach ($invalid in @('999999999999999999999999999999999999', '2147483648', '2147483647', '0', '4')) {
+        $case = Setup-Case ('numeric-' + $invalid)
+        Assert-Exit 'numeric boundary reprompts then cancels' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @($invalid,'q') }
+        $out = [IO.File]::ReadAllText($script:LastOut)
+        Assert-True 'numeric boundary shows guidance' ($out.Contains('Enter a number from 1 to 3'))
+        Assert-True 'numeric boundary leaves app absent' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe')))
+    }
+}
+
 function Test-FfmpegPromptDefaultYes {
     $case = Setup-Case 'ffmpeg-default'
     Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd') -Force -ErrorAction SilentlyContinue
@@ -1433,6 +1443,7 @@ try {
     Test-PromptCancelProceedNoChanges
     Test-PromptYesSkipsPrompts
     Test-PromptInvalidThenValid
+    Test-MenuNumericBounds
     Test-FfmpegPromptDefaultYes
     Test-FfmpegPromptNo
     Test-PromptFallbackWithoutInput

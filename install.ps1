@@ -331,8 +331,8 @@ function Show-Menu([string]$Question, [string[]]$Options) {
         if ($line -eq '') { return 1 }
         if ($line -match '^(?i:q|quit|cancel)$') { return $null }
         if ($line -match '^[0-9]+$') {
-            $n = [int]$line
-            if ($n -ge 1 -and $n -le $Options.Count) { return $n }
+            $n = 0
+            if ([int]::TryParse($line, [ref]$n) -and $n -ge 1 -and $n -le $Options.Count) { return $n }
         }
         Show-PromptLine ("Enter a number from 1 to {0} (or q to cancel)." -f $Options.Count)
     }
