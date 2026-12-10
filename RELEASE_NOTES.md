@@ -10,6 +10,15 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.1.8
+
+- **Select and copy detail text.** Drag across a video title or description, then use **Copy selection** or `Ctrl+C`. Selection supports wrapped text and Unicode, including CJK and right-to-left text.
+- **Manage watch history from video menus.** Mark a video watched or remove it from local history. History removals preserve the current filter and navigation state.
+- **Independent Shorts filters.** Use **Hide Shorts** for general discovery and **Hide Shorts in Feed** for subscriptions. Both default to off. Feed filtering uses InnerTube instead of RSS while enabled, preserving your saved RSS preference.
+- **Optional import of external mpv playback.** Set `"mpv_auto_import": true` to show details and recommendations for YouTube videos opened outside TuiTube in the same mpv host. The option defaults to off; history follows your existing setting, and playback and the queue are preserved.
+- **Reliability and memory improvements.** Navigation snapshots and decoded thumbnails now have memory budgets. Playback tracking survives idle waits, and worker, HTTP, image-decoder, and allocation-failure handling have additional safety coverage.
+- **Clearer installer prompts and results.** Installation choices and completion messages are easier to follow.
+
 ### What's New in v0.1.7
 
 - **Settings in the app.** Adjust appearance, playback quality and codec, SponsorBlock, and watch history from the Settings panel.

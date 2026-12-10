@@ -69,7 +69,7 @@ Both Windows archives include the SQLite DLL. If Linux reports `libsqlite3.so.0`
 Installer flags:
 
 ```bash
-sh install.sh --version v0.1.7      # replace with the release tag you want
+sh install.sh --version v0.1.8      # replace with the release tag you want
 sh install.sh --install-plugin      # also install the mpv plugin
 sh install.sh --install-ffmpeg --yes # install ffmpeg non-interactively
 sh install.sh --yes                 # skip all prompts, accept defaults

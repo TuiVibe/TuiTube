@@ -268,11 +268,11 @@ Run `tuitube --update` to update to the newest eligible stable release. To updat
 a specific release or prerelease, pass its exact tag.
 
 ```sh
-tuitube --update v0.1.7-1
+tuitube --update v0.1.8
 ```
 
-Older TuiTube builds can pin the installer directly with `--version v0.1.7-1` on
-Linux or `-Version v0.1.7-1` on Windows. Both update and uninstall invoke the
+Older TuiTube builds can pin the installer directly with `--version v0.1.8` on
+Linux or `-Version v0.1.8` on Windows. Both update and uninstall invoke the
 platform installer and download it when a local copy is unavailable.
 
 On Linux, a same-version run can skip the archive when the installed executable
