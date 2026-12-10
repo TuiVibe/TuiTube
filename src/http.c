@@ -33,6 +33,7 @@ typedef struct {
     HttpWorkFn work_fn;
     HttpFreeFn free_arg;
     HttpFreeFn free_res;
+    struct ResultNode *terminal;
 } QueuedJob;
 
 typedef struct ResultNode {
@@ -283,8 +284,7 @@ static bool set_nonblock_cloexec(int fd) {
 }
 #endif
 
-static void push_result_locked(HttpPool *pool, HttpResult res) {
-    ResultNode *node = malloc(sizeof(ResultNode));
+static void push_result_locked(HttpPool *pool, HttpResult res, ResultNode *node) {
     if (!node) {
         http_result_free(&res);
         return;
@@ -363,6 +363,7 @@ static void worker_main_impl(HttpPool *pool) {
         }
         if (stale) {
             if (job.free_arg) job.free_arg(job.arg);
+            free(job.terminal);
             continue;
         }
 
@@ -380,10 +381,11 @@ static void worker_main_impl(HttpPool *pool) {
             res.request_gen = job.request_gen;
             res.data = out_data;
             res.free_data = job.free_res;
-            push_result_locked(pool, res);
+            push_result_locked(pool, res, job.terminal);
         } else if (out_data && job.free_res) {
             job.free_res(out_data);
         }
+        if (pool->stop) free(job.terminal);
         pool_unlock(pool);
     }
 
@@ -493,6 +495,7 @@ void http_pool_destroy(HttpPool *pool) {
 
     for (size_t i = 0; i < pool->job_count; i++) {
         if (pool->jobs[i].free_arg) pool->jobs[i].free_arg(pool->jobs[i].arg);
+        free(pool->jobs[i].terminal);
     }
     ResultNode *n = pool->res_head;
     while (n) {
@@ -548,6 +551,7 @@ void http_pool_drain_notify(HttpPool *pool) {
 
 static void remove_queued_job_locked(HttpPool *pool, size_t idx) {
     if (pool->jobs[idx].free_arg) pool->jobs[idx].free_arg(pool->jobs[idx].arg);
+    free(pool->jobs[idx].terminal);
     if (idx + 1 < pool->job_count) {
         memmove(&pool->jobs[idx], &pool->jobs[idx + 1],
                 (pool->job_count - idx - 1) * sizeof(QueuedJob));
@@ -587,15 +591,22 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
         return false;
     }
 
+    ResultNode *terminal = malloc(sizeof(*terminal));
+    if (!terminal) {
+        if (free_arg && arg) free_arg(arg);
+        return false;
+    }
     pool_lock(pool);
     if (pool->stop) {
         pool_unlock(pool);
+        free(terminal);
         if (free_arg && arg) free_arg(arg);
         return false;
     }
 
     if (pool->job_count >= HTTP_JOB_QUEUE_CAP && !evict_one_job_locked(pool)) {
         pool_unlock(pool);
+        free(terminal);
         if (free_arg && arg) free_arg(arg);
         return false;
     }
@@ -607,6 +618,7 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
         .work_fn = work_fn,
         .free_arg = free_arg,
         .free_res = free_res,
+        .terminal = terminal,
     };
     pool_cond_signal(pool);
     pool_unlock(pool);
@@ -681,7 +693,7 @@ void http_pool_post_progress(HttpPool *pool, HttpJobType type, uint64_t gen, con
         res.job_type = type;
         res.request_gen = gen;
         res.progress_text = tt_strdup(msg);
-        push_result_locked(pool, res);
+        push_result_locked(pool, res, malloc(sizeof(ResultNode)));
     }
     pool_unlock(pool);
 }

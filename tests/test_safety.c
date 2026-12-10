@@ -212,7 +212,7 @@ static void test_completed_payload_cleanup(void) {
             .job_type = i == 1 ? JOB_SEARCH : JOB_THUMBNAIL,
             .data = malloc(1), .free_data = count_result_free};
         assert(res.data);
-        push_result_locked(pool, res);
+        push_result_locked(pool, res, malloc(sizeof(ResultNode)));
     }
     pool_unlock(pool);
     http_pool_drop_thumbnails(pool);

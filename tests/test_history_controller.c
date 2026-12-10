@@ -13,6 +13,17 @@ static bool record_history(HistoryStore *s, const MediaItem *i, int64_t t) {
 static bool remove_history(HistoryStore *s, const char *id) {
     return !fail_write && history_store_remove(s, id);
 }
+static int request_allocations, fail_request_allocation=-1;
+static void *request_calloc(size_t n, size_t size) {
+    if (request_allocations++ == fail_request_allocation) return NULL;
+    return calloc(n,size);
+}
+static char *request_strdup(const char *value) {
+    if (value && request_allocations++ == fail_request_allocation) return NULL;
+    return tt_strdup(value);
+}
+#define calloc request_calloc
+#define tt_strdup request_strdup
 #define history_store_load load_history
 #define history_store_record record_history
 #define history_store_remove remove_history
@@ -20,22 +31,27 @@ static bool remove_history(HistoryStore *s, const char *id) {
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../src/app.c"
 #pragma GCC diagnostic pop
+#undef calloc
+#undef tt_strdup
 #undef history_store_load
 #undef history_store_record
 #undef history_store_remove
 struct UiState {
     MediaList list; MediaItem detail; ssize_t selected; double scroll;
-    char status[256], search[128]; int detail_updates; SearchFilter filter;
+    char status[256], search[128]; int detail_updates; SearchFilter filter; bool busy, loading;
 };
 static uint64_t active_detail;
 static int submissions;
+static bool reject_submission;
+static int thumb_retries;
+void ui_on_thumb_request_failed(UiState *u,const char *key) {(void)u;(void)key;thumb_retries++;}
 static char requested_detail[72];
 void http_pool_set_active_gen(HttpPool *p, uint64_t g) {(void)p;(void)g;}
 void http_pool_set_active_detail_gen(HttpPool *p, uint64_t g) {(void)p;active_detail=g;}
 bool http_pool_submit(HttpPool *p,HttpJobType t,uint64_t g,void *a,HttpWorkFn f,HttpFreeFn fa,HttpFreeFn fr) {
     (void)p;(void)g;(void)f;(void)fr; submissions++;
     if(t==JOB_DETAIL)snprintf(requested_detail,sizeof(requested_detail),"%s",((NextJobReq *)a)->video_id);
-    fa(a);return true;
+    fa(a);return !reject_submission;
 }
 bool http_pool_should_cancel(HttpPool *p,uint64_t g) {(void)p;(void)g;return false;}
 bool http_pool_should_cancel_detail(HttpPool *p,uint64_t g) {(void)p;(void)g;return false;}
@@ -54,11 +70,11 @@ void wayland_request_redraw(WaylandApp *w) {(void)w;}
 void ui_set_status(UiState *u,const char *fmt,...) {
     va_list a;va_start(a,fmt);vsnprintf(u->status,sizeof(u->status),fmt,a);va_end(a);
 }
-void ui_set_busy(UiState *u,bool b) {(void)u;(void)b;}
+void ui_set_busy(UiState *u,bool b) {u->busy=b;}
 void ui_set_error(UiState *u,const char *e) {(void)u;(void)e;}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b) {(void)u;(void)k;(void)b;}
 void ui_set_channel_tabs(UiState *u,bool a,bool b) {(void)u;(void)a;(void)b;}
-void ui_set_loading_more(UiState *u,bool b) {(void)u;(void)b;}
+void ui_set_loading_more(UiState *u,bool b) {u->loading=b;}
 MediaList *ui_get_list(UiState *u) {return &u->list;}
 ssize_t ui_get_selected_index(const UiState *u) {return u->selected;}
 double ui_get_list_scroll(const UiState *u) {return u->scroll;}
@@ -170,6 +186,56 @@ int main(void) {
     FavoriteList disk={0};
     assert(favlist_load(&disk,favorite_file) && !disk.count);
     favlist_free(&disk);favlist_free(&a.favs);assert(unlink(favorite_file)==0);free(favorite_file);
+    assert(favlist_add(&a.favs,&favorite));
+    for (int failure=0;failure<2;failure++) {
+        request_allocations=0;fail_request_allocation=failure;
+        int before=submissions;uint64_t generation=a.list_gen;
+        run_feed_internal(&a,false);
+        assert(submissions==before && a.list_gen==generation && !u.busy && !u.loading);
+    }
+    favlist_free(&a.favs);
+    for (int failure=0;failure<5;failure++) {
+        request_allocations=0;fail_request_allocation=failure;
+        int before=submissions,retries=thumb_retries;
+        cb_request_thumb(&a,"key","url");
+        assert(submissions==before && thumb_retries==retries+1);
+    }
+    fail_request_allocation=-1;reject_submission=true;
+    int retries=thumb_retries;cb_request_thumb(&a,"key","url");
+    assert(thumb_retries==retries+1);reject_submission=false;
+    for (int family=0;family<4;family++) {
+        int limit=family==0?8:family==1?5:family==2?4:4;
+        for (int failure=0;failure<limit;failure++) {
+            request_allocations=0;fail_request_allocation=failure;
+            int before=submissions;uint64_t generation=a.list_gen;
+            if (family==0) submit_browse(&a,"browse","params","token","heading",false,false);
+            if (family==1) submit_next(&a,"video","token",true,false,false,MODE_NEXT,false);
+            if (family==2) run_search_query(&a,"query",(SearchFilter){0},false);
+            if (family==3) run_search_query(&a,"https://www.youtube.com/@example",(SearchFilter){0},false);
+            assert(submissions==before && a.list_gen==generation && !u.busy && !u.loading);
+        }
+    }
+    fail_request_allocation=-1;
+    a.view_mode=MODE_SEARCH;
+    u.list.continuation_token=tt_strdup("continuation");
+    for (int failure=0;failure<3;failure++) {
+        request_allocations=0;fail_request_allocation=failure;
+        int before=submissions;uint64_t generation=a.list_gen;
+        cb_next_page(&a);
+        assert(submissions==before && a.list_gen==generation && !u.busy && !u.loading);
+        assert(!strcmp(u.list.continuation_token,"continuation"));
+    }
+    fail_request_allocation=-1;reject_submission=true;
+    run_search_query(&a,"query",(SearchFilter){0},false);
+    assert(!u.busy && !u.loading && !strcmp(a.last_query,"query"));
+    HttpResult null_result={.request_gen=a.list_gen,.job_type=JOB_SEARCH};
+    u.busy=u.loading=true;handle_list_job_result(&a,&null_result);
+    assert(!u.busy && !u.loading);
+    null_result.job_type=JOB_NEXT;u.busy=u.loading=true;handle_next_job_result(&a,&null_result);
+    assert(!u.busy && !u.loading);
+    u.busy=u.loading=true;handle_resolve_job_result(&a,&null_result);
+    assert(!u.busy && !u.loading);
+    reject_submission=false;
     history_free(&persisted);history_free(&a.history);history_store_close(a.history_store);
     nav_stack_free(&a.nav_stack);media_list_free(&u.list);free(a.last_query);
     free(a.last_browse_id);free(a.last_browse_params);free(a.last_next_video_id);free(a.last_heading);

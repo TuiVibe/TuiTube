@@ -1339,6 +1339,11 @@ void ui_mark_video_watched(UiState *ui, const char *video_id) {
     wayland_request_redraw(ui->wl);
 }
 
+void ui_on_thumb_request_failed(UiState *ui, const char *key) {
+    if (!ui || !key) return;
+    str_list_remove(ui->inflight_keys, &ui->inflight_count, key);
+}
+
 void ui_on_thumb_loaded(UiState *ui, const char *key, cairo_surface_t *surf) {
     if (!ui || !key) return;
     str_list_remove(ui->inflight_keys, &ui->inflight_count, key);

@@ -381,22 +381,24 @@ static void *run_feed_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
 }
 
 typedef struct {
-    ThumbCache *cache;
-    char *key;
-    char *url;
-} ThumbJobReq;
-
-typedef struct {
     char *key;
     ImageBuffer img;
     bool ok;
 } ThumbJobRes;
+
+typedef struct {
+    ThumbCache *cache;
+    char *key;
+    char *url;
+    ThumbJobRes *result;
+} ThumbJobReq;
 
 static void free_thumb_req(void *p) {
     ThumbJobReq *r = p;
     if (!r) return;
     free(r->key);
     free(r->url);
+    if (r->result) { free(r->result->key); free(r->result); }
     free(r);
 }
 
@@ -411,9 +413,8 @@ static void free_thumb_res(void *p) {
 static void *run_thumb_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     (void)gen; (void)pool;
     ThumbJobReq *req = arg;
-    ThumbJobRes *res = calloc(1, sizeof(ThumbJobRes));
-    if (!res) return NULL;
-    res->key = tt_strdup(req->key);
+    ThumbJobRes *res = req->result;
+    req->result = NULL;
 
     size_t disk_len = 0;
     uint8_t *disk_bytes = thumb_disk_load(req->cache, req->key, &disk_len);
@@ -457,10 +458,10 @@ static void submit_original_title_job(AppState *app, const char *video_id, uint6
     }
     /* http_pool_submit frees `req` itself on failure; a rejected submit is a
        silent no-op and the row keeps its localized title. */
-    (void)http_pool_submit(app->pool, JOB_ORIGINAL_TITLE, gen, req,
+    if (!http_pool_submit(app->pool, JOB_ORIGINAL_TITLE, gen, req,
                            run_original_title_job,
                            free_original_title_req,
-                           free_original_title_res);
+                           free_original_title_res)) return;
 }
 
 static void enqueue_original_title_jobs_from(AppState *app, size_t start) {
@@ -479,26 +480,43 @@ static void enqueue_original_title_jobs_from(AppState *app, size_t start) {
     }
 }
 
+static void request_failed(AppState *app) {
+    ui_set_busy(app->ui, false);
+    ui_set_loading_more(app->ui, false);
+    ui_set_error(app->ui, "Could not start or complete request; retry");
+    ui_set_status(app->ui, "Could not start or complete request; retry");
+}
+
 static void submit_browse(AppState *app, const char *browse_id, const char *params,
                           const char *continuation, const char *heading,
                           bool append, bool push_nav) {
     BrowseJobReq *req = calloc(1, sizeof(BrowseJobReq));
+    if (!req) { request_failed(app); return; }
     req->browse_id = tt_strdup(browse_id);
     req->params = tt_strdup(params);
     req->continuation = tt_strdup(continuation);
     req->heading = tt_strdup(heading);
+    if ((browse_id && !req->browse_id) || (params && !req->params) || (continuation && !req->continuation) || (heading && !req->heading)) { free_browse_req(req); request_failed(app); return; }
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
     req->hide_shorts = app->cfg.hide_shorts;
 
+    char *retry_id = append ? NULL : tt_strdup(req->browse_id);
+    char *retry_params = append ? NULL : tt_strdup(req->params);
+    char *retry_heading = append ? NULL : tt_strdup(req->heading);
+    if (!append && ((req->browse_id && !retry_id) || (req->params && !retry_params) ||
+                    (req->heading && !retry_heading))) {
+        free(retry_id); free(retry_params); free(retry_heading);
+        free_browse_req(req); request_failed(app); return;
+    }
     if (!append && push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
     app->view_mode = MODE_BROWSE;
     app->has_view = true;
     if (!append) {
-        free(app->last_browse_id); app->last_browse_id = tt_strdup(req->browse_id);
-        free(app->last_browse_params); app->last_browse_params = tt_strdup(req->params);
-        free(app->last_heading); app->last_heading = tt_strdup(req->heading);
+        free(app->last_browse_id); app->last_browse_id = retry_id;
+        free(app->last_browse_params); app->last_browse_params = retry_params;
+        free(app->last_heading); app->last_heading = retry_heading;
         ui_set_error(app->ui, NULL);
         ui_set_busy(app->ui, true);
     }
@@ -506,15 +524,17 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
 
     ui_set_status(app->ui, append ? "Loading more..." : "Loading %s...",
                   req->heading ? req->heading : "list");
-    http_pool_submit(app->pool, JOB_BROWSE, gen, req, run_browse_job, free_browse_req, free_list_res);
+    if (!http_pool_submit(app->pool, JOB_BROWSE, gen, req, run_browse_job, free_browse_req, free_list_res)) request_failed(app);
 }
 
 static void submit_next(AppState *app, const char *video_id, const char *continuation,
                         bool load_list, bool append, bool push_nav, ViewMode mode,
                         bool direct_short) {
     NextJobReq *req = calloc(1, sizeof(NextJobReq));
+    if (!req) { request_failed(app); return; }
     req->video_id = tt_strdup(video_id);
     req->continuation = tt_strdup(continuation);
+    if ((video_id && !req->video_id) || (continuation && !req->continuation)) { free_next_req(req); request_failed(app); return; }
     req->load_list = load_list;
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
@@ -523,6 +543,19 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
     req->direct_video = mode == MODE_VIDEO;
     req->direct_short = direct_short;
 
+    char *retry_id = load_list && !append ? tt_strdup(req->video_id) : NULL;
+    char *retry_heading = load_list && !append ? tt_strdup(req->direct_video ?
+        "Video and recommendations" : "Recommended") : NULL;
+    if (load_list && !append && ((req->video_id && !retry_id) || !retry_heading)) {
+        free(retry_id); free(retry_heading); free_next_req(req); request_failed(app); return;
+    }
+    MediaList pending = {0};
+    if (load_list && !append && req->direct_video) {
+        pending.heading = tt_strdup(retry_heading);
+        if (!pending.heading) {
+            free(retry_id); free(retry_heading); free_next_req(req); request_failed(app); return;
+        }
+    }
     if (load_list && !append && push_nav) push_current_nav(app);
     uint64_t gen = load_list ? bump_list_gen(app) : ++app->detail_gen;
     if (!load_list) {
@@ -533,15 +566,11 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
         app->has_view = true;
         if (!append) {
             free(app->last_next_video_id);
-            app->last_next_video_id = tt_strdup(req->video_id);
+            app->last_next_video_id = retry_id;
             free(app->last_heading);
-            app->last_heading = tt_strdup(req->direct_video ? "Video and recommendations"
-                                                            : "Recommended");
+            app->last_heading = retry_heading;
             ui_set_error(app->ui, NULL);
             if (req->direct_video) {
-                MediaList pending;
-                media_list_init(&pending);
-                pending.heading = tt_strdup(app->last_heading);
                 ui_set_list(app->ui, &pending, false);
                 http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
             }
@@ -552,8 +581,8 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
                                                           : "Loading recommended videos...");
     }
 
-    http_pool_submit(app->pool, load_list ? JOB_NEXT : JOB_DETAIL, gen, req,
-                     run_next_job, free_next_req, free_next_res);
+    if (!http_pool_submit(app->pool, load_list ? JOB_NEXT : JOB_DETAIL, gen, req,
+                     run_next_job, free_next_req, free_next_res)) request_failed(app);
 }
 
 static void sync_selected_item_details(AppState *app) {
@@ -579,6 +608,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             /* Shared playlist links (e.g. YouTube Mixes) are watch+list URLs:
                open the playlist view instead of just the single video. */
             char *vl = tt_asprintf("VL%s", parsed.list_id);
+            if (!vl) { request_failed(app); return; }
             submit_browse(app, vl, NULL, NULL, "Playlist", false, push_nav);
             free(vl);
             return;
@@ -587,6 +617,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             return;
         } else if (parsed.kind == URL_PLAYLIST) {
             char *vl = tt_asprintf("VL%s", parsed.id);
+            if (!vl) { request_failed(app); return; }
             submit_browse(app, vl, NULL, NULL, "Playlist", false, push_nav);
             free(vl);
             return;
@@ -597,47 +628,58 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             return;
         } else if (parsed.kind == URL_HANDLE) {
             char *qcopy = tt_strdup(query);
+            char *heading_copy = tt_strdup(parsed.id);
+            ResolveJobReq *req = calloc(1, sizeof(*req));
+            if (req) req->url = tt_strdup(parsed.resolved_url);
+            if (!qcopy || !heading_copy || !req || !req->url) {
+                free(qcopy); free(heading_copy); free_resolve_req(req); request_failed(app); return;
+            }
             if (push_nav) push_current_nav(app);
             uint64_t gen = bump_list_gen(app);
             app->view_mode = MODE_SEARCH;
             app->has_view = true;
             free(app->last_query); app->last_query = qcopy;
             app->last_filter = filter;
-            free(app->last_heading); app->last_heading = tt_strdup(parsed.id);
+            free(app->last_heading); app->last_heading = heading_copy;
             ui_set_error(app->ui, NULL);
             ui_set_busy(app->ui, true);
             sync_ui_nav(app);
-            ResolveJobReq *req = calloc(1, sizeof(ResolveJobReq));
-            req->url = tt_strdup(parsed.resolved_url);
             req->prefer_live_tab = parsed.prefer_live_tab;
             req->hide_members_only = app->cfg.hide_members_only;
             req->hide_shorts = app->cfg.hide_shorts;
             ui_set_status(app->ui, "Resolving %s...", parsed.id);
-            http_pool_submit(app->pool, JOB_RESOLVE_URL, gen, req,
-                             run_resolve_job, free_resolve_req, free_resolve_res);
+            if (!http_pool_submit(app->pool, JOB_RESOLVE_URL, gen, req,
+                             run_resolve_job, free_resolve_req, free_resolve_res)) request_failed(app);
             return;
         }
     }
 
     SearchJobReq *req = calloc(1, sizeof(SearchJobReq));
+    if (!req) { request_failed(app); return; }
     req->query = tt_strdup(query);
+    if ((query && !req->query)) { free_search_req(req); request_failed(app); return; }
     req->filter = filter;
     req->hide_members_only = app->cfg.hide_members_only;
     req->hide_shorts = app->cfg.hide_shorts;
 
+    char *retry_query = tt_strdup(req->query);
+    char *retry_heading = tt_strdup("Search Results");
+    if ((req->query && !retry_query) || !retry_heading) {
+        free(retry_query); free(retry_heading); free_search_req(req); request_failed(app); return;
+    }
     if (push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
     app->view_mode = MODE_SEARCH;
     app->has_view = true;
-    free(app->last_query); app->last_query = tt_strdup(req->query);
+    free(app->last_query); app->last_query = retry_query;
     app->last_filter = filter;
-    free(app->last_heading); app->last_heading = tt_strdup("Search Results");
+    free(app->last_heading); app->last_heading = retry_heading;
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, true);
     sync_ui_nav(app);
 
     ui_set_status(app->ui, "Searching: %s...", req->query ? req->query : "");
-    http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res);
+    if (!http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res)) request_failed(app);
 }
 
 static void cb_search(void *ctx, const char *query, SearchFilter filter) {
@@ -666,16 +708,20 @@ static void cb_next_page(void *ctx) {
     }
 
     if (app->view_mode == MODE_SEARCH) {
-        uint64_t gen = bump_list_gen(app);
         SearchJobReq *req = calloc(1, sizeof(SearchJobReq));
+        if (!req) { request_failed(app); return; }
         req->query = tt_strdup(app->last_query);
         req->filter = app->last_filter;
         req->continuation = tt_strdup(cur->continuation_token);
+        if ((app->last_query && !req->query) || !req->continuation) {
+            free_search_req(req); request_failed(app); return;
+        }
+        uint64_t gen = bump_list_gen(app);
         req->append = true;
         req->hide_members_only = app->cfg.hide_members_only;
         req->hide_shorts = app->cfg.hide_shorts;
         ui_set_status(app->ui, "Loading next page...");
-        http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res);
+        if (!http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res)) request_failed(app);
     } else if (app->view_mode == MODE_BROWSE) {
         submit_browse(app, app->last_browse_id, app->last_browse_params,
                       cur->continuation_token, app->last_heading, true, false);
@@ -748,21 +794,25 @@ static void run_feed_internal(AppState *app, bool push_nav) {
         ui_set_status(app->ui, "Favorites list is empty — add channels or playlists first");
         return;
     }
+    FeedJobReq *req = calloc(1, sizeof(*req));
+    if (!req) { request_failed(app); return; }
+    for (size_t i = 0; i < app->favs.count; i++) {
+        if (!favlist_add(&req->favs_copy, &app->favs.items[i])) {
+            free_feed_req(req); request_failed(app); return;
+        }
+    }
+    char *heading = tt_strdup("Subscription Feed");
+    if (!heading) { free_feed_req(req); request_failed(app); return; }
     if (push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
     app->view_mode = MODE_FEED;
     app->has_view = true;
     free(app->last_heading);
-    app->last_heading = tt_strdup("Subscription Feed");
+    app->last_heading = heading;
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, true);
     sync_ui_nav(app);
 
-    FeedJobReq *req = calloc(1, sizeof(FeedJobReq));
-    favlist_init(&req->favs_copy);
-    for (size_t i = 0; i < app->favs.count; i++) {
-        favlist_add(&req->favs_copy, &app->favs.items[i]);
-    }
     req->use_rss = app->cfg.feed_use_rss;
     req->max_per_ch = app->cfg.max_feed_videos_per_channel;
     req->max_age_sec = app->cfg.max_feed_age_sec;
@@ -770,7 +820,7 @@ static void run_feed_internal(AppState *app, bool push_nav) {
     req->hide_shorts = app->cfg.feed_hide_shorts;
 
     ui_set_status(app->ui, "loading feed... (%zu items left)", app->favs.count);
-    http_pool_submit(app->pool, JOB_FEED, gen, req, run_feed_job, free_feed_req, free_list_res);
+    if (!http_pool_submit(app->pool, JOB_FEED, gen, req, run_feed_job, free_feed_req, free_list_res)) request_failed(app);
 }
 
 static void cb_show_feed(void *ctx) {
@@ -1788,11 +1838,21 @@ static void cb_clear_cache(void *ctx) {
 static void cb_request_thumb(void *ctx, const char *key, const char *url) {
     AppState *app = ctx;
     ThumbJobReq *req = calloc(1, sizeof(ThumbJobReq));
-    req->cache = app->thumbs;
-    req->key = tt_strdup(key);
-    req->url = tt_strdup(url);
-    http_pool_submit(app->pool, JOB_THUMBNAIL, 0, req,
-                     run_thumb_job, free_thumb_req, free_thumb_res);
+    if (req) {
+        req->cache = app->thumbs;
+        req->key = tt_strdup(key);
+        req->url = tt_strdup(url);
+        req->result = calloc(1, sizeof(*req->result));
+        if (req->result) req->result->key = tt_strdup(key);
+    }
+    if (!req || !req->key || !req->url || !req->result || !req->result->key) {
+        free_thumb_req(req);
+        ui_on_thumb_request_failed(app->ui, key);
+        return;
+    }
+    if (!http_pool_submit(app->pool, JOB_THUMBNAIL, 0, req,
+                          run_thumb_job, free_thumb_req, free_thumb_res))
+        ui_on_thumb_request_failed(app->ui, key);
 }
 
 bool app_init(AppState *app, const char *cli_config_dir, WaylandApp *wl,
@@ -1964,7 +2024,8 @@ void *app_notify_handle(const AppState *app) {
 }
 
 static void handle_list_job_result(AppState *app, const HttpResult *res) {
-    if (res->request_gen != app->list_gen || !res->data) return;
+    if (res->request_gen != app->list_gen) return;
+    if (!res->data) { request_failed(app); return; }
     ListJobRes *lr = res->data;
     ui_set_busy(app->ui, false);
     if (lr->ok) {
@@ -2051,7 +2112,11 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
         presentation.request_gen = app->import_list_gen;
         res = &presentation;
     }
-    if (!nr) return;
+    if (!nr) {
+        if ((res->job_type == JOB_NEXT && res->request_gen == app->list_gen) ||
+            (res->job_type == JOB_DETAIL && res->request_gen == app->detail_gen)) request_failed(app);
+        return;
+    }
     if (nr->load_list && res->request_gen == app->list_gen) {
         ui_set_busy(app->ui, false);
         if (nr->ok) {
@@ -2100,7 +2165,8 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
 
 static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
     ResolveJobRes *rr = res->data;
-    if (res->request_gen != app->list_gen || !rr) return;
+    if (res->request_gen != app->list_gen) return;
+    if (!rr) { request_failed(app); return; }
     if (rr->ok) {
         if (rr->parsed.kind == URL_VIDEO) {
             submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO, rr->parsed.is_short);

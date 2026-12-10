@@ -64,6 +64,7 @@ void ui_mark_video_watched(UiState *ui, const char *video_id);
 void ui_refresh_watched(UiState *ui);
 void ui_clear_text_selection(UiState *ui);
 void ui_on_thumb_loaded(UiState *ui, const char *key, cairo_surface_t *surf);
+void ui_on_thumb_request_failed(UiState *ui, const char *key);
 void ui_set_loading_more(UiState *ui, bool loading);
 void ui_set_nav_state(UiState *ui, UiViewKind view_kind, bool can_go_back);
 void ui_set_channel_tabs(UiState *ui, bool show_tabs, bool live_tab);

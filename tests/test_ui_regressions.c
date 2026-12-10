@@ -82,6 +82,13 @@ static void test_selection_helpers(void) {
     ui.measure_pl = pango_layout_new(pctx);
     g_object_unref(pctx);
 
+    str_list_add(&ui.inflight_keys,&ui.inflight_count,&ui.inflight_cap,"retry");
+    ui_on_thumb_request_failed(&ui,"retry");
+    assert(!ui.inflight_count && !ui.failed_count);
+    str_list_add(&ui.inflight_keys,&ui.inflight_count,&ui.inflight_cap,"retry");
+    assert(ui.inflight_count==1);
+    str_list_free(&ui.inflight_keys,&ui.inflight_count,&ui.inflight_cap);
+
     Layout layout = {0};
     layout.detail_title = (Rect){0.0, 0.0, 92.0, 120.0};
     prepare_detail_selection_layout(&ui, &layout, TEXT_SELECTION_TITLE,
