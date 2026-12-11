@@ -162,6 +162,24 @@ REGRESSION_FLAGS := $(CFLAGS_DEBUG) -D_XOPEN_SOURCE=700 -UNDEBUG -ffunction-sect
 build/test_ui_regressions: build/regression/tests/test_ui_regressions.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/innertube.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
 
+# Optional, unsanitized timings; never reuse regression or production objects.
+PERF_SRCS := tests/test_ui_regressions.c src/model.c src/util.c src/config.c src/player.c src/innertube.c
+PERF_OBJS := $(patsubst %.c,build/perf/%.o,$(PERF_SRCS))
+PERF_FLAGS := $(CFLAGS_RELEASE) -D_XOPEN_SOURCE=700 -UNDEBUG
+.PHONY: bench-ui-text
+build/bench_ui_text: $(PERF_OBJS)
+	$(CC) $(PERF_FLAGS) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/perf/tests/test_ui_regressions.o: src/ui.c src/mpv_plugin.c
+build/perf/%.o: %.c $(GEN_HDRS) | $(VERSION_FILE)
+	@mkdir -p $(dir $@)
+	$(CC) $(PERF_FLAGS) -MMD -MP -c -o $@ $<
+
+-include $(PERF_OBJS:.o=.d)
+bench-ui-text: build/bench_ui_text
+	./build/bench_ui_text --bench-text
+
+
 build/test_history_controller: build/regression/tests/test_history_controller.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o build/regression/src/image.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
 

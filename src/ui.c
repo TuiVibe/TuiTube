@@ -228,6 +228,46 @@ typedef struct UiPlaying {
     char *id, *title;
 } UiPlaying;
 
+enum { TEXT_RENDER_CAP = 128, TEXT_MEASURE_CAP = 64, TEXT_FONT_CAP = 16 };
+typedef struct {
+    double size;
+    PangoWeight weight;
+    int width;
+    PangoAlignment align;
+    bool title;
+} TextStyle;
+typedef struct {
+    PangoLayout *layout;
+    TextStyle style;
+    size_t bytes;
+    uint64_t used;
+} TextRenderEntry;
+typedef struct {
+    char *text;
+    double size;
+    PangoWeight weight;
+    int w, h;
+    size_t bytes;
+    uint64_t used;
+} TextMeasureEntry;
+typedef struct {
+    PangoFontDescription *desc;
+    double size;
+    PangoWeight weight;
+    uint64_t used;
+} TextFontEntry;
+typedef struct {
+    TextRenderEntry render[TEXT_RENDER_CAP];
+    TextMeasureEntry measure[TEXT_MEASURE_CAP];
+    TextFontEntry fonts[TEXT_FONT_CAP];
+    size_t render_bytes, measure_bytes;
+    uint64_t clock;
+    guint context_serial;
+    PangoContext *measure_context; /* borrowed from measure_pl */
+    double measure_resolution;
+    cairo_font_options_t *measure_options;
+} TextCache;
+
 struct UiState {
     TuiTubeConfig *cfg;
     WaylandApp *wl;
@@ -245,6 +285,7 @@ struct UiState {
     wchar_t *win_loaded_font_path;
 #endif
     PangoLayout *measure_pl;
+    TextCache *text_cache;
     PangoLayout *detail_title_layout;
     PangoLayout *detail_desc_layout;
     double detail_layout_scale;
@@ -419,6 +460,108 @@ static PangoFontDescription *make_font_desc(const UiState *ui, double scale_mult
     return make_font_desc_w(ui, scale_mult, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
 }
 
+static double text_font_size(const UiState *ui, double mult) {
+    double size = ui->cfg->font_size * mult;
+    return (size < 7.0 ? 7.0 : size) * PANGO_SCALE;
+}
+
+static void text_cache_clear(TextCache *cache) {
+    if (!cache) return;
+    for (size_t i = 0; i < TEXT_RENDER_CAP; ++i) g_clear_object(&cache->render[i].layout);
+    for (size_t i = 0; i < TEXT_MEASURE_CAP; ++i) free(cache->measure[i].text);
+    for (size_t i = 0; i < TEXT_FONT_CAP; ++i)
+        if (cache->fonts[i].desc) pango_font_description_free(cache->fonts[i].desc);
+    if (cache->measure_options) cairo_font_options_destroy(cache->measure_options);
+    memset(cache, 0, sizeof(*cache));
+}
+
+/* The public-to-this-file font builders still return owned descriptions. */
+static const PangoFontDescription *text_measure_font(const UiState *ui, double mult,
+                                                    PangoWeight weight) {
+    TextCache *c = ui->text_cache;
+    double size = text_font_size(ui, mult);
+    size_t slot = 0;
+    for (size_t i = 0; i < TEXT_FONT_CAP; ++i) {
+        TextFontEntry *e = &c->fonts[i];
+        if (e->desc && e->size == size && e->weight == weight) {
+            e->used = ++c->clock;
+            return e->desc;
+        }
+        if (e->used < c->fonts[slot].used) slot = i;
+    }
+    PangoFontDescription *desc = make_font_desc_w(ui, mult, weight);
+    if (!desc) return NULL;
+    if (c->fonts[slot].desc) pango_font_description_free(c->fonts[slot].desc);
+    c->fonts[slot] = (TextFontEntry){desc, size, weight, ++c->clock};
+    return desc;
+}
+
+static bool text_style_equal(TextStyle a, TextStyle b) {
+    return a.size == b.size && a.weight == b.weight && a.width == b.width &&
+           a.align == b.align && a.title == b.title;
+}
+
+/* Returned layouts are borrowed only when *owned is false. Each entry has its
+ * own Pango context; update it from the current Cairo environment on every use. */
+static PangoLayout *text_render_acquire(const UiState *ui, cairo_t *cr, const char *text,
+                                       double mult, PangoWeight weight, int width,
+                                       PangoAlignment align, bool title, bool *owned) {
+    TextCache *c = ui->text_cache;
+    TextStyle style = {text_font_size(ui, mult), weight, width, align, title};
+    size_t bytes = strlen(text) + 1;
+    *owned = true;
+    if (c && bytes <= 4096) {
+        for (size_t i = 0; i < TEXT_RENDER_CAP; ++i) {
+            TextRenderEntry *e = &c->render[i];
+            if (e->layout && text_style_equal(e->style, style) &&
+                !strcmp(pango_layout_get_text(e->layout), text)) {
+                e->used = ++c->clock;
+                pango_cairo_update_layout(cr, e->layout);
+                *owned = false;
+                return e->layout;
+            }
+        }
+    }
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *desc = make_font_desc_w(ui, mult, weight);
+    pango_layout_set_font_description(layout, desc);
+    pango_font_description_free(desc);
+    pango_layout_set_text(layout, text, -1);
+    pango_layout_set_width(layout, width);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    if (title) {
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_height(layout, -2);
+    } else {
+        pango_layout_set_single_paragraph_mode(layout, TRUE);
+        pango_layout_set_alignment(layout, align);
+    }
+    pango_cairo_update_layout(cr, layout);
+    if (!c || bytes > 4096) return layout;
+    /* Build first, then evict enough old entries for both independent bounds. */
+    size_t slot = 0;
+    for (;;) {
+        slot = 0;
+        for (size_t i = 1; i < TEXT_RENDER_CAP; ++i)
+            if (c->render[i].used < c->render[slot].used) slot = i;
+        TextRenderEntry *e = &c->render[slot];
+        if (e->layout) {
+            c->render_bytes -= e->bytes;
+            g_clear_object(&e->layout);
+            memset(e, 0, sizeof(*e));
+        }
+        if (c->render_bytes + bytes <= 64 * 1024) break;
+        /* Empty slots must not mask the next resident LRU victim. */
+        c->render[slot].used = UINT64_MAX;
+    }
+    for (size_t i = 0; i < TEXT_RENDER_CAP; ++i)
+        if (!c->render[i].layout) c->render[i].used = 0;
+    c->render[slot] = (TextRenderEntry){layout, style, bytes, ++c->clock};
+    c->render_bytes += bytes;
+    *owned = false;
+    return layout;
+}
+
 static void measure_text_size(const UiState *ui, const char *text, double scale_mult,
                               PangoWeight weight, double *out_w, double *out_h) {
     if (!ui || !ui->measure_pl || !text || !text[0]) {
@@ -426,14 +569,68 @@ static void measure_text_size(const UiState *ui, const char *text, double scale_
         if (out_h) *out_h = 0.0;
         return;
     }
-    PangoFontDescription *desc = make_font_desc_w(ui, scale_mult, weight);
+    TextCache *c = ui->text_cache;
+    PangoContext *context = pango_layout_get_context(ui->measure_pl);
+    const cairo_font_options_t *options = pango_cairo_context_get_font_options(context);
+    double resolution = pango_cairo_context_get_resolution(context);
+    if (c && (c->measure_context != context || c->context_serial != pango_context_get_serial(context) ||
+              c->measure_resolution != resolution ||
+              (options && (!c->measure_options || !cairo_font_options_equal(options, c->measure_options))) ||
+              (!options && c->measure_options))) {
+        text_cache_clear(c);
+        c->measure_context = context;
+        c->context_serial = pango_context_get_serial(context);
+        c->measure_resolution = resolution;
+        if (options) c->measure_options = cairo_font_options_copy(options);
+        pango_layout_context_changed(ui->measure_pl);
+    }
+    double size = text_font_size(ui, scale_mult);
+    TextMeasureEntry *hit = NULL;
+    size_t bytes = strlen(text) + 1;
+    if (c && bytes <= 1024) for (size_t i = 0; i < TEXT_MEASURE_CAP; ++i) {
+        TextMeasureEntry *e = &c->measure[i];
+        if (e->text && e->size == size && e->weight == weight && !strcmp(e->text, text)) {
+            hit = e;
+            e->used = ++c->clock;
+            break;
+        }
+    }
+    const PangoFontDescription *desc = c ? text_measure_font(ui, scale_mult, weight) : NULL;
+    bool owned_desc = !desc;
+    if (!desc) desc = make_font_desc_w(ui, scale_mult, weight);
     pango_layout_set_font_description(ui->measure_pl, desc);
-    pango_font_description_free(desc);
+    if (owned_desc) pango_font_description_free((PangoFontDescription *)desc);
     pango_layout_set_width(ui->measure_pl, -1);
     pango_layout_set_single_paragraph_mode(ui->measure_pl, TRUE);
     pango_layout_set_text(ui->measure_pl, text, -1);
     int pw = 0, ph = 0;
-    pango_layout_get_pixel_size(ui->measure_pl, &pw, &ph);
+    if (hit) {
+        pw = hit->w;
+        ph = hit->h;
+    } else {
+        pango_layout_get_pixel_size(ui->measure_pl, &pw, &ph);
+        char *copy = c && bytes <= 1024 ? tt_strdup(text) : NULL;
+        if (copy) {
+            size_t slot;
+            for (;;) {
+                slot = 0;
+                for (size_t i = 1; i < TEXT_MEASURE_CAP; ++i)
+                    if (c->measure[i].used < c->measure[slot].used) slot = i;
+                TextMeasureEntry *e = &c->measure[slot];
+                if (e->text) {
+                    c->measure_bytes -= e->bytes;
+                    free(e->text);
+                    memset(e, 0, sizeof(*e));
+                }
+                if (c->measure_bytes + bytes <= 16 * 1024) break;
+                c->measure[slot].used = UINT64_MAX;
+            }
+            for (size_t i = 0; i < TEXT_MEASURE_CAP; ++i)
+                if (!c->measure[i].text) c->measure[i].used = 0;
+            c->measure[slot] = (TextMeasureEntry){copy, size, weight, pw, ph, bytes, ++c->clock};
+            c->measure_bytes += bytes;
+        }
+    }
     if (out_w) *out_w = (double)pw;
     if (out_h) *out_h = (double)ph;
 }
@@ -443,16 +640,9 @@ static void draw_text_line(cairo_t *cr, const UiState *ui, const char *text,
                            ColorRGBA col, double alpha_mult, double scale_mult,
                            bool bold, PangoAlignment align, bool vcenter) {
     if (!text || !text[0] || max_w <= 2 || max_h <= 2) return;
-    PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *desc = make_font_desc(ui, scale_mult, bold);
-    pango_layout_set_font_description(layout, desc);
-    pango_font_description_free(desc);
-
-    pango_layout_set_text(layout, text, -1);
-    pango_layout_set_width(layout, (int)(max_w * PANGO_SCALE));
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-    pango_layout_set_single_paragraph_mode(layout, TRUE);
-    pango_layout_set_alignment(layout, align);
+    bool owned;
+    PangoLayout *layout = text_render_acquire(ui, cr, text, scale_mult,
+        bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL, (int)(max_w * PANGO_SCALE), align, false, &owned);
 
     int lw = 0, lh = 0;
     pango_layout_get_pixel_size(layout, &lw, &lh);
@@ -462,7 +652,7 @@ static void draw_text_line(cairo_t *cr, const UiState *ui, const char *text,
     cairo_move_to(cr, x, ty);
     pango_cairo_show_layout(cr, layout);
     cairo_new_path(cr);
-    g_object_unref(layout);
+    if (owned) g_object_unref(layout);
 }
 
 static void draw_icon(cairo_t *cr, UiIcon icon, Rect box, ColorRGBA col, double alpha) {
@@ -1221,6 +1411,7 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
     ui->measure_pl = pango_layout_new(pctx);
     g_object_unref(pctx);
 
+    ui->text_cache = calloc(1, sizeof(TextCache));
     ui_reload_font(ui);
     wayland_ime_set_enabled(ui->wl, true);
     ime_sync_surrounding(ui, false);
@@ -1254,6 +1445,8 @@ static void desc_links_reset(UiState *ui) {
 void ui_destroy(UiState *ui) {
     if (ui) while (ui->playing) ui_set_now_playing(ui, ui->playing->session, NULL, NULL);
     if (!ui) return;
+    text_cache_clear(ui->text_cache);
+    free(ui->text_cache);
     detail_layout_cache_clear(ui);
     if (ui->measure_pl) g_object_unref(ui->measure_pl);
 #ifdef _WIN32
@@ -1288,6 +1481,7 @@ static bool font_value_is_path(const char *value) {
 
 void ui_reload_font(UiState *ui) {
     if (!ui) return;
+    text_cache_clear(ui->text_cache);
     detail_layout_cache_clear(ui);
     free(ui->font_family);
     ui->font_family = NULL;
@@ -3946,15 +4140,9 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
         double ty = ry + 6.0;
         const char *disp_title = media_item_display_title_for(it, ui->cfg->original_titles);
         if (disp_title && disp_title[0]) {
-            PangoLayout *tl = pango_cairo_create_layout(cr);
-            PangoFontDescription *td = make_font_desc_w(ui, 0.96, PANGO_WEIGHT_SEMIBOLD);
-            pango_layout_set_font_description(tl, td);
-            pango_font_description_free(td);
-            pango_layout_set_text(tl, disp_title, -1);
-            pango_layout_set_width(tl, (int)(avail_w * PANGO_SCALE));
-            pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
-            pango_layout_set_ellipsize(tl, PANGO_ELLIPSIZE_END);
-            pango_layout_set_height(tl, -2);
+            bool owned;
+            PangoLayout *tl = text_render_acquire(ui, cr, disp_title, 0.96,
+                PANGO_WEIGHT_SEMIBOLD, (int)(avail_w * PANGO_SCALE), PANGO_ALIGN_LEFT, true, &owned);
 
             set_cairo_color(cr, row_text_color(t, rp.fg, bg, dim), 1.0);
             cairo_move_to(cr, tx, ty);
@@ -3962,7 +4150,7 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
             cairo_new_path(cr);
             int pw = 0, ph = 0;
             pango_layout_get_pixel_size(tl, &pw, &ph);
-            g_object_unref(tl);
+            if (owned) g_object_unref(tl);
             ty += ph + 3.0;
         }
 
@@ -6801,6 +6989,7 @@ bool ui_can_escape_internally(const UiState *ui) {
 
 void ui_release_hidden_caches(UiState *ui) {
     if (!ui) return;
+    text_cache_clear(ui->text_cache);
     detail_layout_cache_clear(ui);
     thumb_cache_flush_ram(ui->thumbs);
     str_list_free(&ui->inflight_keys, &ui->inflight_count, &ui->inflight_cap);

@@ -8,6 +8,14 @@ static int quits;
 static void review_quit(WaylandApp *wl) {(void)wl;quits++;}
 #define wayland_request_quit review_quit
 static int font_measurements;
+static bool fail_text_copy, fail_text_cache;
+static void *ui_test_calloc(size_t n,size_t size);
+static char *ui_test_strdup(const char *text);
+static unsigned long text_layouts, text_sets, text_sizes, text_fonts;
+static PangoLayout *counted_layout(cairo_t *cr) { ++text_layouts; return pango_cairo_create_layout(cr); }
+static void counted_text(PangoLayout *p,const char *t,int n) { ++text_sets; pango_layout_set_text(p,t,n); }
+static void counted_size(PangoLayout *p,int *w,int *h) { ++text_sizes; pango_layout_get_pixel_size(p,w,h); }
+static void counted_font(PangoLayout *p,const PangoFontDescription *f) { ++text_fonts; pango_layout_set_font_description(p,f); }
 static bool simulated_download;
 static bool check_theme_labels;
 static bool audit_row_labels, audit_views, audit_age;
@@ -23,6 +31,12 @@ static PangoFontDescription *counted_font_new(void);
 static bool test_download_progress(const char *, double *);
 static size_t test_download_summary(double *, char *, size_t);
 #define pango_font_description_new counted_font_new
+#define calloc ui_test_calloc
+#define tt_strdup ui_test_strdup
+#define pango_cairo_create_layout counted_layout
+#define pango_layout_set_text counted_text
+#define pango_layout_get_pixel_size counted_size
+#define pango_layout_set_font_description counted_font
 #define player_get_download_progress test_download_progress
 #define player_get_active_download_summary test_download_summary
 #define pango_cairo_show_layout checked_show_layout
@@ -44,6 +58,12 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef tt_open_url
 #undef wayland_request_quit
 #undef pango_font_description_new
+#undef calloc
+#undef tt_strdup
+#undef pango_cairo_create_layout
+#undef pango_layout_set_text
+#undef pango_layout_get_pixel_size
+#undef pango_layout_set_font_description
 #undef player_get_download_progress
 #undef player_get_active_download_summary
 #undef pango_cairo_show_layout
@@ -109,6 +129,14 @@ static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
     pango_cairo_show_layout(cr,layout);
 }
 static PangoFontDescription *counted_font_new(void) {font_measurements++;return pango_font_description_new();}
+static void *ui_test_calloc(size_t n,size_t size) {
+    if(fail_text_cache && n==1 && size==sizeof(TextCache))return NULL;
+    return calloc(n,size);
+}
+static char *ui_test_strdup(const char *text) {
+    if(fail_text_copy)return NULL;
+    return tt_strdup(text);
+}
 static bool test_download_progress(const char *id,double *progress) {
     (void)id;if(progress)*progress=0.5;return simulated_download;
 }
@@ -149,6 +177,7 @@ static void set_selection(UiState *ui, int field, size_t start, size_t end) {
 }
 
 cairo_surface_t *thumb_cache_get(ThumbCache *tc,const char *key){(void)tc;(void)key;return NULL;}
+void thumb_cache_flush_ram(ThumbCache *tc){(void)tc;}
 void image_resolve_thumb_url(ItemKind kind,const char *id,const char *raw,char *out,size_t cap){
     (void)kind;(void)id;(void)raw;if(cap)out[0]=0;
 }
@@ -1376,8 +1405,9 @@ static void test_typing_measurements(void) {
     ui_on_key(u,0,XKB_KEY_a,"a",true);ux_key(u,0,XKB_KEY_Left);ux_key(u,0,XKB_KEY_Delete);
     ux_key(u,TT_MOD_SHIFT,XKB_KEY_Shift_L);ux_key(u,TT_MOD_CTRL,XKB_KEY_Control_L);
     assert(font_measurements==0);
-    ux_key(u,0,XKB_KEY_Tab);assert(font_measurements>0);
-    font_measurements=0;ux_key(u,0,XKB_KEY_Return);assert(font_measurements>0);
+    ux_key(u,0,XKB_KEY_Tab);assert(u->focus_id==HIT_BTN_GO);
+    int before=submitted_count;ux_key(u,0,XKB_KEY_Return);
+    assert(submitted_count==before+1 && u->last_layout.search_box.w>0);
     ui_destroy(u);config_free(&cfg);
 }
 static void test_traversal_composition(void) {
@@ -1763,7 +1793,227 @@ static void test_font_reload_contract(void) {
     regression_remove_dir(dir);
 }
 
-int main(void) {
+static void cache_bounds(const TextCache *c) {
+    size_t render_bytes=0,measure_bytes=0;
+    for(size_t i=0;i<TEXT_RENDER_CAP;++i)if(c->render[i].layout) {
+        assert(c->render[i].bytes<=4096);render_bytes+=c->render[i].bytes;
+        assert(c->render[i].bytes==strlen(pango_layout_get_text(c->render[i].layout))+1);
+    }
+    for(size_t i=0;i<TEXT_MEASURE_CAP;++i)if(c->measure[i].text) {
+        assert(c->measure[i].bytes<=1024);measure_bytes+=c->measure[i].bytes;
+    }
+    assert(render_bytes==c->render_bytes && render_bytes<=64*1024);
+    assert(measure_bytes==c->measure_bytes && measure_bytes<=16*1024);
+}
+
+static void test_text_cache(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);assert(u->text_cache);
+    const char *texts[]={"Wrapped title with many words 日本語 العربية é אבג", "é", "مرحبا بالعالم", "Title"};
+    const double scales[]={1,1.25,1.5,2,1.37};
+    for(size_t s=0;s<5;++s)for(size_t t=0;t<4;++t)for(int title=0;title<2;++title)
+    for(int align=0;align<3;++align)for(int options=0;options<2;++options) {
+        cfg.font_size=t%2?19:13;
+        int dims[2][2];cairo_surface_t *surfaces[2];
+        /* A different Cairo context/surface each time; alternate cached and
+         * fresh layout construction in the same machine/font environment. */
+        for(int fresh=0;fresh<2;++fresh) {
+            surfaces[fresh]=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,700,220);
+            cairo_surface_set_device_scale(surfaces[fresh],s%2?1.25:1,s%2?1.25:1);
+            cairo_t *cr=cairo_create(surfaces[fresh]);cairo_scale(cr,scales[s],scales[(s+2)%5]);
+            cairo_font_options_t *fo=cairo_font_options_create();
+            cairo_font_options_set_antialias(fo,options?CAIRO_ANTIALIAS_GRAY:CAIRO_ANTIALIAS_NONE);
+            cairo_font_options_set_hint_metrics(fo,options?CAIRO_HINT_METRICS_OFF:CAIRO_HINT_METRICS_ON);
+            cairo_set_font_options(cr,fo);cairo_font_options_destroy(fo);
+            TextCache *saved=u->text_cache;if(fresh)u->text_cache=NULL;
+            bool owned;PangoLayout *p=text_render_acquire(u,cr,texts[t],title?0.96:0.85,
+                title?PANGO_WEIGHT_SEMIBOLD:PANGO_WEIGHT_NORMAL,137*PANGO_SCALE+31,(PangoAlignment)align,title,&owned);
+            pango_layout_get_pixel_size(p,&dims[fresh][0],&dims[fresh][1]);
+            cairo_set_source_rgb(cr,1,1,1);cairo_move_to(cr,2,2);pango_cairo_show_layout(cr,p);
+            if(owned)g_object_unref(p);
+            u->text_cache=saved;
+            cairo_destroy(cr);cairo_surface_flush(surfaces[fresh]);
+        }
+        assert(dims[0][0]==dims[1][0] && dims[0][1]==dims[1][1]);
+        assert(!memcmp(cairo_image_surface_get_data(surfaces[0]),cairo_image_surface_get_data(surfaces[1]),
+            (size_t)cairo_image_surface_get_stride(surfaces[0])*220));
+        for(int j=0;j<2;++j)cairo_surface_destroy(surfaces[j]);
+        cache_bounds(u->text_cache);
+    }
+    cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,400,100);
+    cairo_t *cr=cairo_create(surface);
+    ui_release_hidden_caches(u);ui_release_hidden_caches(u);
+    for(int pass=0;pass<3;++pass) {
+        unsigned long layouts=text_layouts;int fonts=font_measurements;
+        for(int title=0;title<2;++title) {
+            bool owned;PangoLayout *p=text_render_acquire(u,cr,"warm 日本語",0.96,PANGO_WEIGHT_SEMIBOLD,
+                100*PANGO_SCALE,PANGO_ALIGN_LEFT,title,&owned);
+            assert(!owned);pango_layout_get_pixel_size(p,NULL,NULL);
+        }
+        if(pass)assert(text_layouts==layouts && font_measurements==fonts);
+    }
+    double w,h;
+    for(int pass=0;pass<3;++pass) {
+        unsigned long sizes=text_sizes;int fonts=font_measurements;
+        for(int i=0;i<3;++i) {
+            const char *text=i==0?"Toolbar one":i==1?"Toolbar two":"Toolbar three";
+            measure_text_size(u,text,0.92,PANGO_WEIGHT_BOLD,&w,&h);
+            assert(w>0 && h>0 && !strcmp(pango_layout_get_text(u->measure_pl),text));
+            assert(pango_layout_get_width(u->measure_pl)==-1);
+            assert(pango_layout_get_single_paragraph_mode(u->measure_pl));
+        }
+        if(pass)assert(text_sizes==sizes && font_measurements==fonts);
+    }
+    /* External search-layout mutation and context changes must restore state. */
+    pango_layout_set_text(u->measure_pl,"mutated",-1);pango_layout_set_width(u->measure_pl,1);
+    pango_layout_set_single_paragraph_mode(u->measure_pl,FALSE);
+    measure_text_size(u,"Toolbar one",0.92,PANGO_WEIGHT_BOLD,&w,&h);
+    assert(!strcmp(pango_layout_get_text(u->measure_pl),"Toolbar one") && pango_layout_get_width(u->measure_pl)==-1);
+    unsigned long sizes=text_sizes;
+    pango_cairo_context_set_resolution(pango_layout_get_context(u->measure_pl),120);
+    measure_text_size(u,"Toolbar one",0.92,PANGO_WEIGHT_BOLD,&w,&h);assert(text_sizes>sizes);
+    double old_w=w;cfg.font_size=30;measure_text_size(u,"Toolbar one",0.92,PANGO_WEIGHT_BOLD,&w,&h);assert(w>old_w);
+    cfg.font_size=13;
+    /* Changing text for the same media ID, and previewing/cancelling size and
+     * application scale, must agree with a wholly uncached frame. */
+    for(size_t s=0;s<5;++s) {
+        cfg.scale=scales[s];cfg.font_size=s%2?20:13;
+        free(u->list.items[0].title);u->list.items[0].title=tt_strdup(s%2?"Updated title 日本語":"Original title é");
+        cairo_surface_t *frames[2];
+        for(int fresh=0;fresh<2;++fresh) {
+            frames[fresh]=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,u->win_w,u->win_h);
+            cairo_t *frame=cairo_create(frames[fresh]);TextCache *saved=u->text_cache;
+            if(fresh)u->text_cache=NULL;
+            ui_on_render(u,frame,u->win_w,u->win_h);u->text_cache=saved;cairo_destroy(frame);
+            cairo_surface_flush(frames[fresh]);
+        }
+        assert(!memcmp(cairo_image_surface_get_data(frames[0]),cairo_image_surface_get_data(frames[1]),
+            (size_t)cairo_image_surface_get_stride(frames[0])*u->win_h));
+        for(int j=0;j<2;++j)cairo_surface_destroy(frames[j]);
+    }
+    cfg.scale=1;cfg.font_size=13;
+    char *source=tt_strdup("owned source");bool owned;
+    PangoLayout *p=text_render_acquire(u,cr,source,1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+    assert(!owned);source[0]='X';free(source);assert(!strcmp(pango_layout_get_text(p),"owned source"));
+    size_t before=u->text_cache->measure_bytes;
+    fail_text_copy=true;measure_text_size(u,"copy failure",1,PANGO_WEIGHT_NORMAL,&w,&h);fail_text_copy=false;
+    assert(w>0 && u->text_cache->measure_bytes==before);
+    char large[5000];memset(large,'x',sizeof(large)-1);large[sizeof(large)-1]=0;
+    before=u->text_cache->render_bytes;
+    p=text_render_acquire(u,cr,large,1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+    assert(owned && u->text_cache->render_bytes==before);g_object_unref(p);
+    before=u->text_cache->measure_bytes;measure_text_size(u,large,1,PANGO_WEIGHT_NORMAL,&w,&h);
+    assert(u->text_cache->measure_bytes==before);
+    /* Pressure both byte and entry limits, then verify a recently touched
+     * entry survives while old entries are rebuilt. */
+    for(int i=0;i<300;++i) {
+        memset(large,'a'+i%20,3500);snprintf(large,32,"entry-%d",i);large[strlen(large)]=' ';large[3500]=0;
+        p=text_render_acquire(u,cr,large,1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);assert(!owned);
+        large[900]=0;measure_text_size(u,large,1,PANGO_WEIGHT_NORMAL,&w,&h);cache_bounds(u->text_cache);
+    }
+    text_cache_clear(u->text_cache);
+    for(int i=0;i<129;++i) {
+        char key[32];snprintf(key,sizeof(key),"LRU-%d",i);
+        p=text_render_acquire(u,cr,key,1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+        if(i==127) {
+            p=text_render_acquire(u,cr,"LRU-0",1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+            assert(!strcmp(pango_layout_get_text(p),"LRU-0"));
+        }
+    }
+    unsigned long layouts=text_layouts;
+    text_render_acquire(u,cr,"LRU-0",1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+    assert(text_layouts==layouts);
+    text_render_acquire(u,cr,"LRU-1",1,PANGO_WEIGHT_NORMAL,10000,PANGO_ALIGN_LEFT,false,&owned);
+    assert(text_layouts==layouts+1);
+    ui_reload_font(u);assert(!u->text_cache->render_bytes && !u->text_cache->measure_bytes);
+    measure_text_size(u,NULL,1,PANGO_WEIGHT_NORMAL,&w,&h);assert(w==0 && h==0);
+    measure_text_size(u,"",1,PANGO_WEIGHT_NORMAL,NULL,NULL);
+    cairo_destroy(cr);cairo_surface_destroy(surface);ui_destroy(u);config_free(&cfg);
+    config_init_defaults(&cfg);fail_text_cache=true;
+    u=ui_create(&cfg,NULL,NULL,NULL,NULL,NULL,NULL);fail_text_cache=false;
+    assert(u && !u->text_cache);ux_render(u);ui_destroy(u);config_free(&cfg);
+}
+
+static double bench_now(void) {
+    struct timespec t;assert(clock_gettime(CLOCK_MONOTONIC,&t)==0);
+    return t.tv_sec*1e3+t.tv_nsec/1e6;
+}
+static int bench_compare(const void *a,const void *b) {
+    double x=*(const double *)a,y=*(const double *)b;return (x>y)-(x<y);
+}
+static void bench_text(bool uncached) {
+    const int views[][2]={{640,480},{1366,900}};
+    const char *names[]={"cold","fixed","hover","pointer","warm-scroll","new-scroll"};
+    for(size_t v=0;v<2;++v)for(int hi=0;hi<2;++hi) {
+        TuiTubeConfig cfg;UiState *u=review_ui(&cfg);cfg.show_extra_metadata=true;
+        if(uncached) {text_cache_clear(u->text_cache);free(u->text_cache);u->text_cache=NULL;}
+        media_list_free(&u->list);media_list_init(&u->list);
+        for(int i=0;i<1000;++i) {
+            char id[32],title[256],author[64],age[64];
+            snprintf(id,sizeof(id),"bench-%d",i);
+            snprintf(title,sizeof(title),"Video %d: multilingual 日本語 العربية é — a wrapped title with enough words to ellipsize",i);
+            snprintf(author,sizeof(author),"Channel %d",i);
+            snprintf(age,sizeof(age),"%d days ago",i+1);
+            MediaItem item={.title=title,.author=author,.kind=ITEM_VIDEO,
+                .published_text=age,.view_count_text="42 views",.duration_text="12:34",.watched=i%3==0};
+            snprintf(item.id,sizeof(item.id),"%s",id);
+            assert(media_list_append_copy(&u->list,&item));
+        }
+        StrBuf description;sb_init(&description);
+        for(int i=0;i<60;++i)sb_append(&description,"A long selected description with https://example.org/detail and multilingual 日本語 text.\n");
+        free(u->detail_item.description);u->detail_item.description=sb_take(&description);
+        u->selected_idx=0;ui_set_now_playing(u,1,u->list.items[0].id,"Bench");
+        ui_on_resize(u,views[v][0],views[v][1]);double outer=hi?1.5:1;
+        cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,(int)(u->win_w*outer),(int)(u->win_h*outer));
+        for(int mode=0;mode<6;++mode) {
+            double samples[200];unsigned long checksum=0;
+            size_t peak_render=0,peak_measure=0,peak_entries=0;
+            u->list_scroll_y=0;
+            /* Warm identical fixtures before resetting counters. Cold includes cache release. */
+            for(int warm=0;warm<2;++warm) {
+                cairo_t *cr=cairo_create(surface);cairo_scale(cr,outer,outer);
+                ui_on_render(u,cr,u->win_w,u->win_h);cairo_destroy(cr);
+            }
+            text_layouts=text_sets=text_sizes=text_fonts=0;font_measurements=0;
+            for(int i=0;i<200;++i) {
+                if(mode==0)ui_release_hidden_caches(u);
+                double start=bench_now();
+                if(mode==2)u->hover_idx=i%2;
+                if(mode==3)ui_on_pointer_motion(u,20+(i%2),u->last_layout.list_area.y+20);
+                if(mode==4)u->list_scroll_y=(i%2)*4;
+                if(mode==5)u->list_scroll_y=i*row_height(u);
+                if(mode!=3) {
+                    cairo_t *cr=cairo_create(surface);cairo_scale(cr,outer,outer);
+                    ui_on_render(u,cr,u->win_w,u->win_h);
+                    assert(cairo_status(cr)==CAIRO_STATUS_SUCCESS);cairo_destroy(cr);
+                }
+                samples[i]=bench_now()-start;
+                if(u->text_cache) {
+                    cache_bounds(u->text_cache);
+                    size_t entries=0;
+                    for(size_t e=0;e<TEXT_RENDER_CAP;++e)entries+=u->text_cache->render[e].layout!=NULL;
+                    if(entries>peak_entries)peak_entries=entries;
+                    if(u->text_cache->render_bytes>peak_render)peak_render=u->text_cache->render_bytes;
+                    if(u->text_cache->measure_bytes>peak_measure)peak_measure=u->text_cache->measure_bytes;
+                }
+                cairo_surface_flush(surface);
+                unsigned char *pixels=cairo_image_surface_get_data(surface);
+                size_t n=(size_t)cairo_image_surface_get_stride(surface)*cairo_image_surface_get_height(surface);
+                for(size_t p=0;p<n;p+=4093)checksum=checksum*33+pixels[p];
+            }
+            qsort(samples,200,sizeof(*samples),bench_compare);
+            printf("text-bench %dx%d outer=%.2f %s median=%.4f p95=%.4f ms layouts=%lu desc=%d text=%lu font=%lu size=%lu checksum=%lu entries=%zu render-bytes=%zu measure-bytes=%zu\n",
+                u->win_w,u->win_h,outer,names[mode],samples[100],samples[189],text_layouts,font_measurements,text_sets,text_fonts,text_sizes,checksum,peak_entries,peak_render,peak_measure);
+        }
+        cairo_surface_destroy(surface);ui_destroy(u);config_free(&cfg);
+    }
+}
+
+int main(int argc,char **argv) {
+    if(argc==2 && (!strcmp(argv[1],"--bench-text") || !strcmp(argv[1],"--bench-text-uncached"))) {
+        bench_text(!strcmp(argv[1],"--bench-text-uncached"));pango_cairo_font_map_set_default(NULL);FcFini();return 0;
+    }
+    assert(argc==1);
+    test_text_cache();
     test_settings_geometry_and_activation();
     test_row_preferences();
     test_playing_navigation();
