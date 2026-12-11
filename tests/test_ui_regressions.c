@@ -920,10 +920,11 @@ static void test_keyboard_controls(void) {
 
 static char submitted[256];
 static int submitted_count, filtered_count;
+static char filtered[256];
 static void observe_search(void *ctx,const char *query,SearchFilter f) {
     (void)ctx;(void)f;snprintf(submitted,sizeof(submitted),"%s",query);submitted_count++;
 }
-static void observe_filter(void *ctx,const char *query) {(void)ctx;(void)query;filtered_count++;}
+static void observe_filter(void *ctx,const char *query) {(void)ctx;snprintf(filtered,sizeof(filtered),"%s",query);filtered_count++;}
 static UiState *review_ui(TuiTubeConfig *cfg) {
     config_init_defaults(cfg);cfg->scale=1;cfg->infinite_scroll=false;
     UiCallbacks cbs={.on_search=observe_search,.on_filter_history=observe_filter,
@@ -1199,6 +1200,48 @@ static void test_traversal_composition(void) {
     }
     ui_destroy(u);config_free(&cfg);
 }
+static void test_region_composition(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    const char *text[]={"start","a世界z","","start"};
+    const char *pre[]={"_END","é","世界",""};
+    const char *want[]={"start_END","aé世界z","世界","start"};
+    for(int history=0;history<2;history++) for(int reverse=0;reverse<2;reverse++) {
+        u->view_kind=history ? UI_VIEW_HISTORY : UI_VIEW_SEARCH;
+        uint32_t mods=reverse ? TT_MOD_SHIFT : 0;
+        for(size_t i=0;i<4;i++) for(int legacy=0;legacy<2;legacy++) {
+            /* Compare destination with a freshly rendered, already committed buffer. */
+            composition(u,want[i],strlen(want[i]),"");ux_render(u);
+            ux_key(u,mods,XKB_KEY_F6);HitId destination=u->focus_id;
+            composition(u,text[i],i==1 ? 1 : strlen(text[i]),pre[i]);ux_render(u);
+            if(legacy) u->focus_id=HIT_NONE;
+            int before=submitted_count, filters=filtered_count;
+            ux_key(u,mods,XKB_KEY_F6);
+            assert(u->focus_id==destination && !strcmp(u->search_buf,want[i]));
+            assert(!u->ime_preedit_len && u->search_len==strlen(want[i]));
+            assert(u->search_cursor==(i==1 ? 3 : strlen(want[i])));
+            assert(submitted_count==before);
+            if(history && *pre[i]) {
+                assert(filtered_count==filters+1 && !strcmp(filtered,want[i]));
+            } else assert(filtered_count==filters);
+            ux_key(u,mods,XKB_KEY_F6);
+            assert(!strcmp(u->search_buf,want[i]) && submitted_count==before);
+            assert(filtered_count==filters+(history && *pre[i] ? 1 : 0));
+        }
+        /* A configured binding takes precedence over the new default commit. */
+        KeyBinding *saved=cfg.key_bindings;size_t count=cfg.key_binding_count;
+        KeyBinding binding={.mods=mods,.keysym=XKB_KEY_F6,.action=ACT_TOGGLE_HELP};
+        cfg.key_bindings=&binding;cfg.key_binding_count=1;
+        composition(u,"start",5,"_END");ux_key(u,mods,XKB_KEY_F6);
+        assert(u->show_help && !strcmp(u->search_buf,"start"));
+        toggle_help_modal(u,false);cfg.key_bindings=saved;cfg.key_binding_count=count;
+        /* With no visible detail controls, reverse traversal skips that region. */
+        ui_on_resize(u,640,200);composition(u,"start",5,"_END");ux_render(u);
+        ux_key(u,TT_MOD_SHIFT,XKB_KEY_F6);
+        assert(u->focus_id==HIT_LIST_AREA && !strcmp(u->search_buf,"start_END"));
+        ui_on_resize(u,1366,900);ux_render(u);
+    }
+    ui_destroy(u);config_free(&cfg);
+}
 static int page_requests, downloads;
 static void pending_page(void *ctx){(void)ctx;page_requests++;}
 static void pending_download(void *ctx){(void)ctx;downloads++;simulated_download=true;}
@@ -1231,7 +1274,7 @@ static void test_disabled_focus(void) {
 
 int main(void) {
     test_clear_indicator();test_results_indicator();test_hint_ownership();test_hint_bindings();
-    test_typing_measurements();test_traversal_composition();test_disabled_focus();
+    test_typing_measurements();test_traversal_composition();test_region_composition();test_disabled_focus();
     test_menu_identity();test_go_composition();
     test_suspended_links();test_link_visibility();test_menu_consumption();test_modal_geometry();
     test_regions();test_toolbar_navigation();

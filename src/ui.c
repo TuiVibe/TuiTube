@@ -6225,6 +6225,9 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
     }
     if (binding == ACT_NONE && sym == XKB_KEY_F6 && !(mods & ~TT_MOD_SHIFT)) {
         ui->keyboard_hints = true;
+        if (ui->focus_id == HIT_SEARCH_BOX ||
+            (ui->focus_id == HIT_NONE && ui->focus_zone == FOCUS_SEARCH))
+            ime_commit_preedit_locally(ui);
         FocusTarget targets[100];
         size_t n = focus_targets(ui, targets);
         FocusZone next = ui->focus_zone;

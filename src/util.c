@@ -24,6 +24,8 @@
 #include <wctype.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2047,6 +2049,56 @@ void tt_win32_ensure_dir_in_path(const char *file_path) {
 }
 #endif
 
+#ifndef _WIN32
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Child guard requires lock-free unsigned atomics");
+/* Top two unsigned bits: exclusive reaper, deferred work. Remaining bits count
+ * simultaneous ordinary owners (at most UINT_MAX >> 2), without overflow. */
+#define CHILD_REAPER (UINT_MAX - (UINT_MAX >> 1))
+#define CHILD_DEFERRED (CHILD_REAPER >> 1)
+#define CHILD_OWNERS (CHILD_DEFERRED - 1u)
+static atomic_uint child_wait_state;
+
+bool tt_child_wait_begin(void) {
+    unsigned state = atomic_load(&child_wait_state);
+    for (;;) {
+        if (state & CHILD_REAPER) {
+            state = atomic_load(&child_wait_state);
+            continue;
+        }
+        if ((state & CHILD_OWNERS) == CHILD_OWNERS) return false;
+        if (atomic_compare_exchange_weak(&child_wait_state, &state, state + 1u)) return true;
+    }
+}
+
+bool tt_child_reap_begin(void) {
+    unsigned state = atomic_load(&child_wait_state);
+    for (;;) {
+        bool available = !(state & (CHILD_OWNERS | CHILD_REAPER));
+        unsigned next = available ? (state | CHILD_REAPER) & ~CHILD_DEFERRED :
+                                    state | CHILD_DEFERRED;
+        if (atomic_compare_exchange_weak(&child_wait_state, &state, next)) return available;
+    }
+}
+
+static void child_guard_release(bool reaper) {
+    int saved_errno = errno;
+    unsigned state = atomic_load(&child_wait_state);
+    for (;;) {
+        unsigned next = reaper ? state & ~CHILD_REAPER : state - 1u;
+        bool reschedule = !(next & (CHILD_OWNERS | CHILD_REAPER)) && (next & CHILD_DEFERRED);
+        if (reschedule) next &= ~CHILD_DEFERRED;
+        if (atomic_compare_exchange_weak(&child_wait_state, &state, next)) {
+            if (reschedule) kill(getpid(), SIGCHLD);
+            break;
+        }
+    }
+    errno = saved_errno;
+}
+
+void tt_child_wait_end(void) { child_guard_release(false); }
+void tt_child_reap_end(void) { child_guard_release(true); }
+#endif
+
 bool tt_spawn_capture_stdout(const char *const *argv, size_t max_bytes, StrBuf *out_stdout) {
     if (!argv || !argv[0] || !out_stdout) return false;
     sb_clear(out_stdout);
@@ -2126,8 +2178,14 @@ bool tt_spawn_capture_stdout(const char *const *argv, size_t max_bytes, StrBuf *
     int pfd[2];
     if (pipe(pfd) != 0) return false;
 
+    if (!tt_child_wait_begin()) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
     pid_t pid = fork();
     if (pid < 0) {
+        tt_child_wait_end();
         close(pfd[0]);
         close(pfd[1]);
         return false;
@@ -2160,6 +2218,7 @@ bool tt_spawn_capture_stdout(const char *const *argv, size_t max_bytes, StrBuf *
     int status = 0;
     pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    tt_child_wait_end();
     return captured && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }

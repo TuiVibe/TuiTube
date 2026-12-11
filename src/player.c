@@ -87,9 +87,13 @@ static void player_dl_slots_init_once(void) {
 static void sigchld_handler(int sig) {
     (void)sig;
     int saved_errno = errno;
+    if (!tt_child_reap_begin()) { errno = saved_errno; return; }
     int status = 0;
     pid_t pid;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    for (;;) {
+        pid = waitpid(-1, &status, WNOHANG);
+        if (pid < 0 && errno == EINTR) continue;
+        if (pid <= 0) break;
         for (int i = 0; i < MAX_ACTIVE_DOWNLOADS; i++) {
             if (g_dl_slots[i].active == 1 && g_dl_slots[i].done == 0 &&
                 g_dl_slots[i].pid == (sig_atomic_t)pid) {
@@ -99,6 +103,7 @@ static void sigchld_handler(int sig) {
             }
         }
     }
+    tt_child_reap_end();
     errno = saved_errno;
 }
 #endif
@@ -2377,15 +2382,29 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         return false;
     }
 
+    if (!tt_child_wait_begin()) {
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        free(resolved_ytdlp);
+        free(resolved_ffmpeg);
+        free(ffmpeg_dir);
+        free(dir);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "Child ownership limit reached");
+        return false;
+    }
+
     sigset_t blk, oldmask;
     sigemptyset(&blk);
     sigaddset(&blk, SIGCHLD);
-    sigprocmask(SIG_BLOCK, &blk, &oldmask);
+    bool masked = sigprocmask(SIG_BLOCK, &blk, &oldmask) == 0;
 
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
-        sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        tt_child_wait_end();
+        if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
         close(err_pipe[0]);
         close(err_pipe[1]);
         close(out_pipe[0]);
@@ -2401,7 +2420,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     }
 
     if (pid == 0) {
-        sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
         setsid();
         close(err_pipe[0]);
         close(out_pipe[0]);
@@ -2466,7 +2485,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         memset(&g_dl_slots[slot], 0, sizeof(g_dl_slots[slot]));
         g_dl_slots[slot].out_fd = -1;
         g_dl_slots[slot].progress = -1.0;
-        sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        tt_child_wait_end();
+        if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
         free(dir);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap,
@@ -2489,7 +2509,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     g_dl_slots[slot].progress = -1.0;
     g_dl_slots[slot].line_len = 0;
     g_dl_slots[slot].active = 1;
-    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    tt_child_wait_end();
+    if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
     free(dir);
     return true;
@@ -2542,10 +2563,11 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
     }
     return false;
 #else
+    if (!tt_child_wait_begin()) return false;
     sigset_t blk, oldmask;
     sigemptyset(&blk);
     sigaddset(&blk, SIGCHLD);
-    sigprocmask(SIG_BLOCK, &blk, &oldmask);
+    bool masked = sigprocmask(SIG_BLOCK, &blk, &oldmask) == 0;
 
     for (int i = 0; i < MAX_ACTIVE_DOWNLOADS; i++) {
         if (g_dl_slots[i].active == 1 && g_dl_slots[i].done == 0 && g_dl_slots[i].pid > 0) {
@@ -2582,7 +2604,8 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
             g_dl_slots[i].file_path[0] = '\0';
             g_dl_slots[i].progress = -1.0;
             g_dl_slots[i].line_len = 0;
-            sigprocmask(SIG_SETMASK, &oldmask, NULL);
+            tt_child_wait_end();
+            if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
             out_ev->ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
             out_ev->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
@@ -2590,7 +2613,8 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
         }
     }
 
-    sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    tt_child_wait_end();
+    if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
     return false;
 #endif
 }
@@ -2633,8 +2657,14 @@ bool player_copy_wl_copy(const char *text) {
     int pfd[2];
     if (!make_cloexec_pipe(pfd)) return false;
 
+    if (!tt_child_wait_begin()) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
     pid_t pid = fork();
     if (pid < 0) {
+        tt_child_wait_end();
         close(pfd[0]);
         close(pfd[1]);
         return false;
@@ -2663,6 +2693,7 @@ bool player_copy_wl_copy(const char *text) {
     if (pthread_sigmask(SIG_BLOCK, &blocked, &previous) != 0) {
         close(pfd[1]);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        tt_child_wait_end();
         return false;
     }
     sigpending(&pending);
@@ -2684,6 +2715,7 @@ bool player_copy_wl_copy(const char *text) {
     int status = 0;
     pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    tt_child_wait_end();
     return off == len && waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }

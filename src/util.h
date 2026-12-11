@@ -128,6 +128,18 @@ void tt_win32_ensure_dir_in_path(const char *file_path);
 bool tt_win32_quote_arg(const char *arg, StrBuf *out);
 char *tt_win32_build_cmdline(const char *const *argv);
 bool tt_ttf_read_family_name(const uint8_t *data, size_t len, char *out, size_t out_cap);
+#ifndef _WIN32
+/* Coordinate synchronous child owners with TuiTube's wildcard SIGCHLD reaper.
+ * Pair each successful wait_begin with wait_end in the parent only. Ordinary
+ * entry may retry during a reaper pass; never call it from a signal handler.
+ * Reaper entry is nonblocking and signal-safe. Helpers preserve errno and
+ * neither install a handler nor alter the host's signal mask/disposition. */
+bool tt_child_wait_begin(void);
+void tt_child_wait_end(void);
+bool tt_child_reap_begin(void);
+void tt_child_reap_end(void);
+#endif
+
 bool tt_spawn_capture_stdout(const char *const *argv, size_t max_bytes, StrBuf *out_stdout);
 
 bool tt_resolve_paths(const char *cli_config_dir,
