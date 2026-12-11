@@ -68,8 +68,16 @@ tuitube-debug.exe: $(DBG_OBJS_WIN) $(WIN_RESOURCE_OBJ)
 build/test_runner.exe: $(TST_OBJS_WIN)
 	$(CC) $(WIN_CFLAGS_DEBUG) -o $@ $^ $(WIN_PKG_LIBS) $(WIN_SYS_LIBS)
 
-test: build/test_runner.exe tuitube.dll tuitube-plugin.dll tuitube.exe tuitube-debug.exe
+build/test_idle_wait.exe: build/win-test/tests/test_idle_wait.o
+	$(CC) $(WIN_CFLAGS_DEBUG) -UNDEBUG -o $@ $^
+
+build/win-test/tests/test_idle_wait.o: tests/test_idle_wait.c src/wayland_wait.inc src/win32_wait.inc
+	@mkdir -p $(dir $@)
+	$(CC) $(WIN_CFLAGS_DEBUG) -UNDEBUG -MMD -MP -c -o $@ $<
+
+test: build/test_runner.exe build/test_idle_wait.exe tuitube.dll tuitube-plugin.dll tuitube.exe tuitube-debug.exe
 	./build/test_runner.exe
+	./build/test_idle_wait.exe
 	objdump -p ./tuitube.dll | grep -qE '\bmpv_open_cplugin\b'
 	objdump -p ./tuitube.dll | grep -qE '\bpfn_mpv_wait_event\b'
 	objdump -p ./tuitube-plugin.dll | grep -qE '\bmpv_open_cplugin\b'
@@ -78,6 +86,7 @@ test: build/test_runner.exe tuitube.dll tuitube-plugin.dll tuitube.exe tuitube-d
 	! objdump -p ./tuitube-plugin.dll | grep -qiE 'DLL Name:.*(mpv|wayland|fontconfig|xkbcommon)'
 
 lint: $(VERSION_FILE)
+	$(CC) $(WIN_CFLAGS_BASE) -UNDEBUG -Werror -fsyntax-only tests/test_idle_wait.c
 	$(CC) $(WIN_CFLAGS_BASE) -Werror -fsyntax-only $(ALL_SRCS_WIN) tests/test_runner.c
 	$(CC) $(WIN_CFLAGS_BASE) -DMPV_CPLUGIN_DYNAMIC_SYM -Werror -fsyntax-only src/mpv_plugin.c src/mpv_plugin_win_loader.c
 
@@ -102,6 +111,8 @@ build/win-test/%.o: %.c | $(VERSION_FILE)
 	$(CC) $(WIN_CFLAGS_DEBUG) -MMD -MP -c -o $@ $<
 
 -include $(REL_OBJS_WIN:.o=.d) $(DBG_OBJS_WIN:.o=.d) $(PLG_OBJS_WIN:.o=.d) $(TST_OBJS_WIN:.o=.d)
+-include build/win-test/tests/test_idle_wait.d
+build/win-release/src/win32.o build/win-debug/src/win32.o: src/win32_wait.inc
 
 else
 
@@ -155,12 +166,18 @@ tuitube-debug: $(DBG_OBJS)
 build/test_runner: $(TST_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)
 
-REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c tests/test_process_regressions.c
+REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c tests/test_process_regressions.c tests/test_idle_wait.c
 REGRESSION_BINS := $(patsubst tests/%.c,build/%,$(REGRESSION_SRCS))
 REGRESSION_FLAGS := $(CFLAGS_DEBUG) -D_XOPEN_SOURCE=700 -UNDEBUG -ffunction-sections -fdata-sections
 
 build/test_ui_regressions: build/regression/tests/test_ui_regressions.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/innertube.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
+build/test_idle_wait: build/regression/tests/test_idle_wait.o
+	$(CC) $(LDFLAGS_DEBUG) -o $@ $^
+
+build/regression/tests/test_idle_wait.o: src/wayland_wait.inc src/win32_wait.inc
+build/release/src/wayland.o build/debug/src/wayland.o: src/wayland_wait.inc
 
 # Optional, unsanitized timings; never reuse regression or production objects.
 PERF_SRCS := tests/test_ui_regressions.c src/model.c src/util.c src/config.c src/player.c src/innertube.c
@@ -178,7 +195,6 @@ build/perf/%.o: %.c $(GEN_HDRS) | $(VERSION_FILE)
 -include $(PERF_OBJS:.o=.d)
 bench-ui-text: build/bench_ui_text
 	./build/bench_ui_text --bench-text
-
 
 build/test_history_controller: build/regression/tests/test_history_controller.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o build/regression/src/image.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
@@ -243,6 +259,7 @@ test: build/test_runner tuitube.so $(REGRESSION_BINS)
 	./build/test_mpv_import
 	./build/test_http_dispatch
 	./build/test_process_regressions
+	./build/test_idle_wait
 	@ulimit -c 0; if ./build/test_mpv_import --assert-failure >/dev/null 2>&1; then echo "Assertions disabled"; exit 1; fi
 	nm -D --defined-only ./tuitube.so | grep -q ' mpv_open_cplugin$$'
 	! readelf -d ./tuitube.so | grep -qE 'NEEDED.*(libmpv|libwayland)'
