@@ -725,6 +725,26 @@ static ColorRGBA readable_color(const Theme *t, ColorRGBA accent, ColorRGBA surf
     return color_contrast(black, surface) > color_contrast(white, surface) ? black : white;
 }
 
+/* Correct contrast only over a known opaque row surface. Translucent rows
+ * retain the theme's colors and dimming over the host's unknown backdrop. */
+static ColorRGBA row_text_color(const Theme *t, ColorRGBA fg, ColorRGBA bg, double alpha) {
+    fg.a = (uint8_t)lround(fg.a * alpha);
+    if (bg.a != 255) return fg;
+    if (color_contrast(opaque_over(fg, bg), bg) >= 4.5) return fg;
+    int low = fg.a, high = 255;
+    fg.a = 255;
+    /* Leave room for Cairo's 8-bit compositing quantization. */
+    if (color_contrast(fg, bg) < 4.55) return readable_color(t, fg, bg, 4.55);
+    while (high - low > 1) {
+        int mid = (low + high) / 2;
+        fg.a = (uint8_t)mid;
+        if (color_contrast(opaque_over(fg, bg), bg) >= 4.55) high = mid;
+        else low = mid;
+    }
+    fg.a = (uint8_t)high;
+    return fg;
+}
+
 static void focus_outline(cairo_t *cr, const UiState *ui, Rect r, ColorRGBA bg) {
     if (r.w <= 2 || r.h <= 2 || ui->show_help || ui->settings.mode != SETTINGS_CLOSED) return;
     double x1, y1, x2, y2;
@@ -1835,7 +1855,7 @@ static void compute_right_action_rects(const UiState *ui, const Layout *L, const
 static void draw_badge_pill(cairo_t *cr, const UiState *ui, double x, double y,
                             double max_w, const char *text,
                             double r, double g, double b, double a,
-                            bool align_right_edge, double right_x) {
+                            bool align_right_edge, double right_x, ColorRGBA fg) {
     if (!text || !text[0] || max_w < 14.0) return;
     double tw = 0.0, th = 0.0;
     measure_text_size(ui, text, 0.78, PANGO_WEIGHT_BOLD, &tw, &th);
@@ -1848,7 +1868,7 @@ static void draw_badge_pill(cairo_t *cr, const UiState *ui, double x, double y,
     cairo_set_source_rgba(cr, r, g, b, a);
     cairo_fill(cr);
     draw_text_line(cr, ui, text, br.x + 4.0, br.y, br.w - 8.0, br.h,
-                   (ColorRGBA){255, 255, 255, 255}, 1.0, 0.78, true,
+                   fg, 1.0, 0.78, true,
                    PANGO_ALIGN_CENTER, true);
 }
 
@@ -3827,6 +3847,13 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
     bool hovered = (!selected && (ssize_t)idx == ui->hover_idx);
 
     ThemePair rp = selected ? t->elem_selected : (hovered ? t->text_hover : t->text_normal);
+    ColorRGBA bg = opaque_over(t->text_normal.bg,
+        opaque_over(t->base.bg, (ColorRGBA){0, 0, 0, 255}));
+    if (selected || hovered) bg = opaque_over(rp.bg, bg);
+    /* opaque_over discards alpha; its RGB is valid only if an actual painted
+     * layer hides the backdrop completely. Do not infer opacity by rounding. */
+    if (t->base.bg.a != 255 && t->text_normal.bg.a != 255 &&
+        (!(selected || hovered) || rp.bg.a != 255)) bg.a = 0;
     Rect card = {L->list_area.x + 6.0, ry + 2.0, L->list_area.w - 12.0, rh - 4.0};
 
     if (selected || hovered) {
@@ -3863,7 +3890,8 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
     /* Watched pill (top-left) */
     if (it->watched && ui->cfg->dim_watched_videos) {
         draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + 4.0, tb.w - 8.0,
-                        "WATCHED", 0.06, 0.06, 0.08, 0.80, false, 0.0);
+                        "WATCHED", 0.06, 0.06, 0.08, 0.80, false, 0.0,
+                        (ColorRGBA){255, 255, 255, 255});
     }
 
     /* Bottom-right Duration / LIVE / Kind badge */
@@ -3875,10 +3903,12 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
         double bh_est = ui->cfg->font_size * 0.95 + 4.0;
         if (it->is_live) {
             draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
-                            badge, 0.85, 0.16, 0.16, 0.94, true, tb.x + tb.w - 4.0);
+                            badge, 0.85, 0.16, 0.16, 0.94, true, tb.x + tb.w - 4.0,
+                            (ColorRGBA){255, 255, 255, 255});
         } else {
             draw_badge_pill(cr, ui, tb.x + 4.0, tb.y + tb.h - bh_est - 4.0, tb.w - 8.0,
-                            badge, 0.06, 0.06, 0.08, 0.84, true, tb.x + tb.w - 4.0);
+                            badge, 0.06, 0.06, 0.08, 0.84, true, tb.x + tb.w - 4.0,
+                            (ColorRGBA){255, 255, 255, 255});
         }
     }
 
@@ -3905,7 +3935,10 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
         draw_badge_pill(cr, ui, bx, by, bw, "PLAYING",
                         t->elem_selected.bg.r / 255.0, t->elem_selected.bg.g / 255.0,
                         t->elem_selected.bg.b / 255.0,
-                        1.0, false, 0.0);
+                        1.0, false, 0.0,
+                        readable_color(t, t->elem_selected.fg,
+                                       (ColorRGBA){t->elem_selected.bg.r, t->elem_selected.bg.g,
+                                                   t->elem_selected.bg.b, 255}, 4.55));
     }
 
     /* Title (constant SEMIBOLD weight for zero reflow jitter) */
@@ -3923,7 +3956,7 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
             pango_layout_set_ellipsize(tl, PANGO_ELLIPSIZE_END);
             pango_layout_set_height(tl, -2);
 
-            set_cairo_color(cr, rp.fg, dim);
+            set_cairo_color(cr, row_text_color(t, rp.fg, bg, dim), 1.0);
             cairo_move_to(cr, tx, ty);
             pango_cairo_show_layout(cr, tl);
             cairo_new_path(cr);
@@ -3957,13 +3990,13 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
         bool meta_drawn = false;
         if (has_author && author_w > 2.0) {
             draw_text_line(cr, ui, it->author, tx, ty, author_w, meta_line_h,
-                           rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_LEFT, false);
+                           row_text_color(t, rp.fg, bg, dim * 0.80), 1.0, 0.85, false, PANGO_ALIGN_LEFT, false);
             meta_drawn = true;
         }
         if (fresh_shown) {
             draw_text_line(cr, ui, fresh_text, tx + avail_w - fresh_draw_w, ty,
                            fresh_draw_w, meta_line_h,
-                           rp.fg, dim * 0.80, 0.85, false, PANGO_ALIGN_RIGHT, false);
+                           row_text_color(t, rp.fg, bg, dim * 0.80), 1.0, 0.85, false, PANGO_ALIGN_RIGHT, false);
             meta_drawn = true;
         }
         if (meta_drawn) ty += meta_advance;
@@ -3983,7 +4016,7 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
                     snprintf(extra, sizeof(extra), "%s", extra_pub);
                 }
                 draw_text_line(cr, ui, extra, tx, ty, avail_w, ui->cfg->font_size * 1.3,
-                               rp.fg, dim * 0.70, 0.80, false, PANGO_ALIGN_LEFT, false);
+                               row_text_color(t, rp.fg, bg, dim * 0.70), 1.0, 0.80, false, PANGO_ALIGN_LEFT, false);
             }
         }
     }

@@ -12,6 +12,10 @@ static bool simulated_download;
 static bool check_theme_labels;
 static bool audit_row_labels, audit_views, audit_age;
 static double audit_title_alpha;
+static bool audit_translucent;
+static ColorRGBA audit_preferred;
+static double audit_dim;
+static int audit_text_count;
 static bool check_playing_labels;
 static int playing_labels, playing_footers;
 static void checked_show_layout(cairo_t *, PangoLayout *);
@@ -44,6 +48,27 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef player_get_active_download_summary
 #undef pango_cairo_show_layout
 static Rect playing_label, watched_label, duration_label;
+/* Compose the actual text source over its painted background without relying
+ * on font-specific antialiasing or comparing a helper with itself. */
+static double rendered_text_contrast(cairo_t *cr) {
+    double x,y;cairo_get_current_point(cr,&x,&y);
+    cairo_surface_t *target=cairo_get_target(cr);
+    cairo_surface_flush(target);
+    int px=(int)x,py=(int)y;
+    assert(px>=0 && py>=0 && px<cairo_image_surface_get_width(target) && py<cairo_image_surface_get_height(target));
+    uint32_t rgb=*(uint32_t *)(cairo_image_surface_get_data(target)+py*cairo_image_surface_get_stride(target)+px*4);
+    ColorRGBA bg={(rgb>>16)&255,(rgb>>8)&255,rgb&255,255};
+    cairo_surface_t *pixel=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,1,1);
+    cairo_t *p=cairo_create(pixel);
+    set_cairo_color(p,bg,1);cairo_paint(p);
+    cairo_set_source(p,cairo_get_source(cr));cairo_paint(p);
+    cairo_surface_flush(pixel);
+    rgb=*(uint32_t *)cairo_image_surface_get_data(pixel);
+    ColorRGBA fg={(rgb>>16)&255,(rgb>>8)&255,rgb&255,255};
+    double ratio=theme_contrast_ratio(fg,bg);
+    cairo_destroy(p);cairo_surface_destroy(pixel);
+    return ratio;
+}
 static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
     if(audit_row_labels) {
         const char *text=pango_layout_get_text(layout);
@@ -52,6 +77,19 @@ static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
         }
         audit_views|=strstr(text,"42 views")!=NULL;
         audit_age|=strstr(text,"2 days ago")!=NULL;
+        if(!strcmp(text,"Audit row") || !strcmp(text,"Audit author") ||
+           strstr(text,"42 views") || strstr(text,"2 days ago")) {
+            ++audit_text_count;
+            if(audit_translucent) {
+                double r,g,b,a;
+                assert(cairo_pattern_get_rgba(cairo_get_source(cr),&r,&g,&b,&a)==CAIRO_STATUS_SUCCESS);
+                assert(fabs(r-audit_preferred.r/255.0)<0.001);
+                assert(fabs(g-audit_preferred.g/255.0)<0.001);
+                assert(fabs(b-audit_preferred.b/255.0)<0.001);
+                double factor=!strcmp(text,"Audit row")?1:strstr(text,"42 views")?0.70:0.80;
+                assert(fabs(a-lround(audit_preferred.a*audit_dim*factor)/255.0)<0.001);
+            } else assert(rendered_text_contrast(cr)>=4.5);
+        }
     }
     if(check_theme_labels && !strncmp(pango_layout_get_text(layout),"Catppuccin Mocha",15)) {
         assert(!pango_layout_is_ellipsized(layout));
@@ -60,7 +98,10 @@ static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
         const char *text=pango_layout_get_text(layout);
         Rect r={0};int w,h;cairo_get_current_point(cr,&r.x,&r.y);
         pango_layout_get_pixel_size(layout,&w,&h);r.w=w;r.h=h;
-        if(!strcmp(text,"PLAYING")) {playing_label=r;++playing_labels;}
+        if(!strcmp(text,"PLAYING")) {
+            playing_label=r;++playing_labels;
+            assert(rendered_text_contrast(cr)>=4.5);
+        }
         if(!strcmp(text,"WATCHED")) watched_label=r;
         if(!strcmp(text,"12:34")) duration_label=r;
         if(!strncmp(text,"Now playing: ",13)) ++playing_footers;
@@ -1462,18 +1503,27 @@ static void test_playing_state(void) {
     cfg.dim_watched_videos=true;
     const int sizes[][4]={{1366,900,96,13},{640,480,36,13},{900,600,36,24}};
     check_playing_labels=true;
-    for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
-        cfg.thumb_size=sizes[i][2];cfg.font_size=sizes[i][3];
-        ui_on_resize(u,sizes[i][0],sizes[i][1]);
-        playing_labels=playing_footers=0;ux_render(u);
-        assert(playing_labels==1 && playing_footers==1);
-        const Rect others[]={watched_label,duration_label};
-        for(size_t j=0;j<2;++j)
-            assert(playing_label.x+playing_label.w<=others[j].x ||
-                   others[j].x+others[j].w<=playing_label.x ||
-                   playing_label.y+playing_label.h<=others[j].y ||
-                   others[j].y+others[j].h<=playing_label.y);
-        assert(u->selected_idx==selected && u->list.items==items);
+    const char *themes[]={"dark","light","yuuka","catppuccin-mocha"};
+    for(size_t k=0;k<sizeof(themes)/sizeof(*themes)+1;++k) {
+        assert(config_apply_theme(&cfg,themes[k%4]));
+        if(k==4) {
+            /* Custom translucent theme with an unreadable preferred label. */
+            cfg.theme.elem_selected.bg=(ColorRGBA){128,128,128,96};
+            cfg.theme.elem_selected.fg=cfg.theme.text_normal.fg=cfg.theme.elem_selected.bg;
+        }
+        for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+            cfg.thumb_size=sizes[i][2];cfg.font_size=sizes[i][3];
+            ui_on_resize(u,sizes[i][0],sizes[i][1]);
+            playing_labels=playing_footers=0;ux_render(u);
+            assert(playing_labels==1 && playing_footers==1);
+            const Rect others[]={watched_label,duration_label};
+            for(size_t j=0;j<2;++j)
+                assert(playing_label.x+playing_label.w<=others[j].x ||
+                       others[j].x+others[j].w<=playing_label.x ||
+                       playing_label.y+playing_label.h<=others[j].y ||
+                       others[j].y+others[j].h<=playing_label.y);
+            assert(u->selected_idx==selected && u->list.items==items);
+        }
     }
     check_playing_labels=false;
     ui_destroy(u);config_free(&cfg);
@@ -1548,23 +1598,65 @@ static void test_playing_navigation(void) {
 static void test_row_preferences(void) {
     TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
     media_list_free(&u->list);
-    MediaItem row={.kind=ITEM_VIDEO,.id="row",.title="Audit row",.view_count_text="42 views",.published_text="2 days ago"};
+    MediaItem row={.kind=ITEM_VIDEO,.id="row",.title="Audit row",.author="Audit author",.view_count_text="42 views",.published_text="2 days ago"};
     assert(media_list_append_copy(&u->list,&row));
     cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,1366,900);
     cairo_t *cr=cairo_create(surface);Layout l;compute_layout(u,&l);
     audit_row_labels=true;
-    for(int watched=0;watched<2;watched++)for(int dim=0;dim<2;dim++)for(int selected=0;selected<2;selected++) {
-        u->list.items[0].watched=watched;cfg.dim_watched_videos=dim;u->selected_idx=selected?0:-1;
-        audit_title_alpha=-1;
-        render_list_row(u,cr,&l,0,row_height(u),128,72);
-        double expected=watched && dim && !selected?0.56:1;
-        assert(fabs(audit_title_alpha-expected)<0.001);
+    const char *themes[]={"dark","light","yuuka","catppuccin-mocha"};
+    for(size_t k=0;k<sizeof(themes)/sizeof(*themes)+2;++k) {
+        assert(config_apply_theme(&cfg,themes[k%4]));
+        if(k>=4) {
+            /* Exercise source alpha, layered surfaces, and fallback when the
+             * preferred RGB itself cannot reach the readability threshold. */
+            cfg.theme.base.bg=(ColorRGBA){20,30,40,255};
+            cfg.theme.text_normal.bg=(ColorRGBA){100,110,120,128};
+            cfg.theme.text_hover.bg=(ColorRGBA){70,80,90,128};
+            cfg.theme.elem_selected.bg=(ColorRGBA){130,140,150,128};
+            ColorRGBA fg=k==4?(ColorRGBA){240,245,250,64}:(ColorRGBA){100,110,120,64};
+            cfg.theme.text_normal.fg=cfg.theme.text_hover.fg=cfg.theme.elem_selected.fg=fg;
+        }
+        for(int watched=0;watched<2;watched++)for(int dim=0;dim<2;dim++)for(int state=0;state<3;state++)for(int extra=0;extra<2;extra++) {
+            u->list.items[0].watched=watched;cfg.dim_watched_videos=dim;
+            u->selected_idx=state==2?0:-1;u->hover_idx=state==1?0:-1;
+            cfg.show_extra_metadata=extra;audit_views=audit_age=false;audit_text_count=0;
+            cairo_set_source_rgb(cr,0,0,0);cairo_paint(cr);
+            set_cairo_color(cr,cfg.theme.base.bg,1);cairo_paint(cr);
+            set_cairo_color(cr,cfg.theme.text_normal.bg,1);cairo_paint(cr);
+            audit_title_alpha=-1;
+            render_list_row(u,cr,&l,0,row_height(u),128,72);
+            assert(audit_title_alpha>0 && audit_title_alpha<=1);
+            if(k<4 && (!watched || !dim || state==2)) assert(fabs(audit_title_alpha-1)<0.001);
+            /* Keep the preferred title dimming when it already passes. */
+            if(k==0 && watched && dim && state==0) assert(fabs(audit_title_alpha-0.56)<0.005);
+            assert(audit_text_count==3+extra);
+            assert(audit_views==(bool)extra && audit_age);
+        }
     }
-    for(int extra=0;extra<2;extra++) {
-        cfg.show_extra_metadata=extra;audit_views=audit_age=false;
+    /* A bright/dark host backdrop must not cause translucent themes to lose
+     * their chosen foreground or watched/metadata dimming. An opaque layer at
+     * any level makes contrast correction valid again. */
+    cfg.show_extra_metadata=true;
+    for(int light=0;light<2;light++)for(int opaque=0;opaque<4;opaque++)
+    for(int watched=0;watched<2;watched++)for(int dim=0;dim<2;dim++)for(int state=0;state<3;state++) {
+        uint8_t shade=light?255:0;
+        cfg.theme.base.bg=(ColorRGBA){shade,shade,shade,opaque==1?255:0};
+        cfg.theme.text_normal.bg=(ColorRGBA){shade,shade,shade,opaque==2?255:64};
+        cfg.theme.text_hover.bg=cfg.theme.elem_selected.bg=(ColorRGBA){shade,shade,shade,opaque==3?255:64};
+        audit_preferred=(ColorRGBA){255-shade,255-shade,255-shade,light?255:160};
+        cfg.theme.text_normal.fg=cfg.theme.text_hover.fg=cfg.theme.elem_selected.fg=audit_preferred;
+        u->list.items[0].watched=watched;cfg.dim_watched_videos=dim;
+        u->selected_idx=state==2?0:-1;u->hover_idx=state==1?0:-1;
+        audit_dim=watched && dim && state!=2?0.56:1;
+        audit_translucent=opaque==0 || (opaque==3 && state==0);
+        audit_text_count=0;
+        cairo_set_source_rgb(cr,light,light,light);cairo_paint(cr);
+        set_cairo_color(cr,cfg.theme.base.bg,1);cairo_paint(cr);
+        set_cairo_color(cr,cfg.theme.text_normal.bg,1);cairo_paint(cr);
         render_list_row(u,cr,&l,0,row_height(u),128,72);
-        assert(audit_views==(bool)extra && audit_age);
+        assert(audit_text_count==4);
     }
+    audit_translucent=false;
     audit_row_labels=false;cairo_destroy(cr);cairo_surface_destroy(surface);
     ui_destroy(u);config_free(&cfg);
 }
