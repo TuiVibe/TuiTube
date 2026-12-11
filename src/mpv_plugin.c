@@ -74,6 +74,7 @@ struct WaylandApp {
     size_t fb_cap;
     AppState *app;
     char client_name[64];
+    bool queue_version_known, queue_version_supported;
 };
 
 #ifdef _WIN32
@@ -484,9 +485,9 @@ void wayland_ime_set_cursor_rect(WaylandApp *wl, int32_t x, int32_t y,
 }
 
 /* Playback hook */
-static bool mpv_host_advance(void *play_ctx, const TuiTubeConfig *cfg,
+static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
                                 const MediaItem *video,
-                                char *err_buf, size_t err_cap) {
+                                char *err_buf, size_t err_cap, bool append) {
     WaylandApp *wl = play_ctx;
     if (!wl || !wl->mpv || !cfg || !video || !video->id[0]) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
@@ -575,7 +576,7 @@ static bool mpv_host_advance(void *play_ctx, const TuiTubeConfig *cfg,
     cmd_num++;
 
     cmd_vals[cmd_num].format = MPV_FORMAT_STRING;
-    cmd_vals[cmd_num].u.string = "replace";
+    cmd_vals[cmd_num].u.string = append ? "append" : "replace";
     cmd_num++;
 
     if (mpv_client_api_version() >= MPV_MAKE_VERSION(2, 3)) {
@@ -607,8 +608,13 @@ static bool mpv_host_advance(void *play_ctx, const TuiTubeConfig *cfg,
     }
 
     int pause_flag = 0;
-    mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
+    if (!append) mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
     return true;
+}
+
+static bool mpv_host_advance(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
+                             char *error, size_t cap) {
+    return mpv_host_load(ctx, cfg, item, error, cap, false);
 }
 
 static bool mpv_host_play_video(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
@@ -621,13 +627,23 @@ static bool mpv_host_play_video(void *ctx, const TuiTubeConfig *cfg, const Media
 static bool host_string(WaylandApp *wl, const char *name, char *out, size_t cap) {
     char *value = NULL;
     if (mpv_get_property(wl->mpv, name, MPV_FORMAT_STRING, &value) < 0 || !value) return false;
-    snprintf(out, cap, "%s", value);
+    bool fits = strlen(value) < cap;
+    if (fits) memcpy(out, value, strlen(value) + 1);
     mpv_free(value);
-    return true;
+    return fits;
 }
 
 static bool host_playback_sample(void *ctx, PlayerPlayback *out, bool sponsor_fields) {
     WaylandApp *wl = ctx;
+    if (!wl->queue_version_known) {
+        char version[256];
+        wl->queue_version_supported = host_string(wl, "mpv-version", version, sizeof(version)) &&
+            player_queue_version_supported(version);
+        wl->queue_version_known = true;
+    }
+    out->version_known = true;
+    out->version_supported = wl->queue_version_supported;
+    out->queue_result = 1;
     int64_t count = 0, position = -1;
     int eof = 0;
     double time_pos;
@@ -653,17 +669,91 @@ static bool host_playback_sample(void *ctx, PlayerPlayback *out, bool sponsor_fi
         out->seeking = mpv_get_property(wl->mpv, "seeking", MPV_FORMAT_FLAG, &flag) < 0 || flag;
         out->seekable = mpv_get_property(wl->mpv, "seekable", MPV_FORMAT_FLAG, &flag) >= 0 && flag;
     }
+    out->queue_valid = count > 0 && count <= TT_PLAYER_QUEUE_CAP;
+    if (out->queue_valid) for (int64_t i = 0; i < count; ++i) {
+        PlayerQueueEntry *row = &out->queue[i];
+        char key[64];
+        int64_t id = 0;
+        snprintf(key, sizeof(key), "playlist/%lld/id", (long long)i);
+        if (mpv_get_property(wl->mpv, key, MPV_FORMAT_INT64, &id) < 0 || id <= 0)
+            out->queue_valid = false;
+        row->id = id;
+        snprintf(key, sizeof(key), "playlist/%lld/filename", (long long)i);
+        if (!host_string(wl, key, row->url, sizeof(row->url))) out->queue_valid = false;
+        snprintf(key, sizeof(key), "playlist/%lld/title", (long long)i);
+        char *title = NULL;
+        if (mpv_get_property(wl->mpv, key, MPV_FORMAT_STRING, &title) >= 0 && title) {
+            if (strlen(title) >= sizeof(row->title)) out->queue_valid = false;
+            else memcpy(row->title, title, strlen(title) + 1);
+            mpv_free(title);
+        }
+        ++out->queue_count;
+    }
     int64_t confirmed_position = -1, confirmed_entry = 0;
     if (out->entry && (mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &confirmed_position) < 0 ||
                        confirmed_position != position ||
                        mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &confirmed_entry) < 0 ||
                        confirmed_entry != out->entry))
         return false;
-    out->single = count == 1 &&
+    out->loops_off =
                   host_string(wl, "options/loop-file", loop_file, sizeof(loop_file)) &&
                   host_string(wl, "options/loop-playlist", loop_playlist, sizeof(loop_playlist)) &&
                   strcmp(loop_file, "no") == 0 && strcmp(loop_playlist, "no") == 0;
+    out->single = count == 1 && out->loops_off;
     return true;
+}
+
+static int host_queue(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueCommand *cmd) {
+    WaylandApp *wl = ctx;
+    PlayerPlayback state = {0};
+    bool title = cmd->action == PLAYER_QUEUE_TITLE;
+    if (title) {
+        /* A title is tied to its entry, not the playing position. EOF may
+           advance between the controller sample and this command. */
+        int64_t count = 0;
+        bool owned_current = false;
+        if (mpv_get_property(wl->mpv, "playlist-count", MPV_FORMAT_INT64, &count) < 0 ||
+            count <= 0 || count > TT_PLAYER_QUEUE_CAP) return -1;
+        for (int64_t n = 0; n < count; ++n) {
+            char key[64];
+            int64_t id = 0;
+            snprintf(key, sizeof(key), "playlist/%lld/id", (long long)n);
+            if (mpv_get_property(wl->mpv, key, MPV_FORMAT_INT64, &id) < 0 || id <= 0) return -1;
+            state.queue[n].id = id;
+            if (id == cmd->current) owned_current = true;
+        }
+        if (!owned_current) return -1;
+        state.queue_count = (size_t)count;
+    } else if (!host_playback_sample(ctx, &state, false) || !state.queue_valid ||
+               state.entry != cmd->current) return -1;
+    size_t i = 0;
+    while (i < state.queue_count && state.queue[i].id != cmd->entry) ++i;
+    if (i == state.queue_count) return -1;
+    if (cmd->action == PLAYER_QUEUE_APPEND)
+        return mpv_host_load(ctx, cfg, cmd->item, NULL, 0, true) ? 1 : -1;
+    char property[64];
+    int64_t verified_id = 0, verified_position = -1;
+    snprintf(property, sizeof(property), "playlist/%zu/id", i);
+    if (mpv_get_property(wl->mpv, property, MPV_FORMAT_INT64, &verified_id) < 0 ||
+        verified_id != cmd->entry ||
+        (!title && (mpv_get_property(wl->mpv, "playlist-playing-pos", MPV_FORMAT_INT64, &verified_position) < 0 ||
+        verified_position < 0 || (size_t)verified_position >= state.queue_count ||
+        state.queue[verified_position].id != cmd->current))) return -1;
+    snprintf(property, sizeof(property), "playlist/%zu/title", i);
+    if (title) {
+        const char *value = cmd->title;
+        if (!value || mpv_set_property(wl->mpv, property, MPV_FORMAT_STRING, &value) < 0)
+            return -1;
+        char value_title[512];
+        return host_string(wl, property, value_title, sizeof(value_title)) && !strcmp(value_title, cmd->title) ? 1 : -1;
+    }
+    if (cmd->action == PLAYER_QUEUE_REMOVE) {
+        char number[32];
+        snprintf(number, sizeof(number), "%zu", i);
+        return cmd->entry != cmd->current &&
+            mpv_command(wl->mpv, (const char *[]){"playlist-remove", number, NULL}) >= 0 ? 1 : -1;
+    }
+    return mpv_command(wl->mpv, (const char *[]){"playlist-next", "weak", NULL}) >= 0 ? 1 : -1;
 }
 
 static bool host_sponsor_prompt(void *ctx, const char *configured) {
@@ -1185,7 +1275,7 @@ static void mpv_wakeup_cb(void *d) {
 
 /* Read the original path without PlayerPlayback's fixed-size path buffer. */
 static void reconcile_host_file(WaylandApp *wl) {
-    if (!wl->app || !wl->app->cfg.mpv_auto_import) return;
+    if (!wl->app) return;
     int64_t position = -1, confirmed_position = -1, entry = 0, confirmed_entry = 0;
     double time_pos;
     char property[64];
@@ -1308,6 +1398,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         .sample = host_playback_sample,
         .keep_open = host_keep_open,
         .advance = mpv_host_advance,
+        .queue = host_queue,
         .sponsor_prompt = host_sponsor_prompt,
         .sponsor_clear = host_sponsor_clear,
         .sponsor_markers = host_sponsor_markers,

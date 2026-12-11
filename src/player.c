@@ -2782,7 +2782,7 @@ void player_sponsor_seek_arg(double end, char out[64]) {
 enum {
     OBS_OWNER = 1, OBS_PATH, OBS_KEEP, OBS_ENTRY, OBS_EOF, OBS_COUNT,
     OBS_LOOP_FILE, OBS_LOOP_PLAYLIST, OBS_LOADED, OBS_KEEP_SET, OBS_LOAD, OBS_RESUME,
-    OBS_DURATION, OBS_PAUSE, OBS_SEEKING, OBS_SEEKABLE, OBS_CLIENT,
+    OBS_DURATION, OBS_PAUSE, OBS_SEEKING, OBS_SEEKABLE, OBS_CLIENT, OBS_VERSION,
     OBS_SPONSOR_FIRST_REQUEST = 100,
 };
 
@@ -2802,12 +2802,14 @@ struct PlayerObserver {
     bool seek_succeeded;
     bool section_active;
     long long section_entry;
-    long long cached_entry;
     int sponsor_request;
     int binding_request;
     int chapter_request;
     const SponsorSegments *chapter_segments;
     double chapter_duration;
+    long long chapter_entry;
+    int chapter_guard_request;
+    char *chapter_command;
     int seek_request;
     uint64_t prompt_deadline;
     uint64_t seek_deadline;
@@ -2815,6 +2817,13 @@ struct PlayerObserver {
     char section[80];
     char key[48];
     PlayerPlayback sample;
+    bool version_known, version_supported;
+    bool queue_pending;
+    int queue_result, queue_request;
+    bool queue_guard;
+    long long queue_current;
+    char queue_command[8192];
+    uint64_t queue_deadline;
     char output[8192];
     size_t output_len;
     size_t sent;
@@ -2826,6 +2835,32 @@ struct PlayerObserver {
     bool reading;
 #endif
 };
+
+bool player_queue_version_supported(const char *version) {
+    if (!version || strncmp(version, "mpv ", 4)) return false;
+    const char *p = version + 4;
+    if (*p == 'v') ++p;
+    unsigned parts[3] = {0};
+    for (int i = 0; i < 3; ++i) {
+        if (!g_ascii_isdigit(*p)) return false;
+        do {
+            unsigned digit = (unsigned)(*p++ - '0');
+            if (parts[i] > (UINT_MAX - digit) / 10) return false;
+            parts[i] = parts[i] * 10 + digit;
+        } while (g_ascii_isdigit(*p));
+        if (i < 2 && *p++ != '.') return false;
+    }
+    if (*p && *p != '-' && *p != '+' && *p != ' ') return false;
+    if (*p && !g_ascii_isalnum(p[1])) return false;
+    char *suffix = g_ascii_strdown(p, -1);
+    if (!suffix) return false;
+    bool release = !strstr(suffix, "rc") && !strstr(suffix, "dev") &&
+        !strstr(suffix, "alpha") && !strstr(suffix, "beta") &&
+        !strstr(suffix, "pre") && !strstr(suffix, "git") &&
+        !strstr(suffix, "nightly") && !strstr(suffix, "snapshot");
+    g_free(suffix);
+    return release && (parts[0] > 0 || parts[1] >= 42);
+}
 
 uint64_t player_clock_ms(void) {
 #ifdef _WIN32
@@ -2887,6 +2922,7 @@ void player_observer_destroy(PlayerObserver *observer) {
 #endif
         reuse_ipc_close(&observer->ipc);
     }
+    free(observer->chapter_command);
     free(observer);
 }
 
@@ -3018,7 +3054,10 @@ static int observer_sponsor_request(PlayerObserver *obs) {
 void player_observer_sponsor_markers(PlayerObserver *obs, const SponsorSegments *segments,
                                      double duration) {
     obs->chapter_segments = NULL;
+    free(obs->chapter_command);
+    obs->chapter_command = NULL;
     if (!obs->owned || !segments) return;
+    obs->chapter_entry = obs->sample.entry;
     obs->chapter_request = observer_sponsor_request(obs);
     if (observer_command(obs, obs->chapter_request, (const char *[]){"get_property", "chapter-list", NULL})) {
         obs->chapter_segments = segments;
@@ -3060,7 +3099,14 @@ static void observer_chapter_reply(PlayerObserver *obs, yyjson_val *data) {
                 (!merged[j].title || yyjson_mut_obj_add_str(doc, map, "title", merged[j].title));
         }
         char *encoded = ok ? yyjson_mut_write(doc, 0, NULL) : NULL;
-        if (encoded) observer_queue(obs, encoded);
+        if (encoded) {
+            obs->chapter_guard_request = observer_sponsor_request(obs);
+            if (observer_command(obs, obs->chapter_guard_request,
+                                 (const char *[]){"get_property", "playlist", NULL})) {
+                obs->chapter_command = encoded;
+                encoded = NULL;
+            }
+        }
         free(encoded);
         yyjson_mut_doc_free(doc);
     }
@@ -3110,11 +3156,12 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
     const char *event = yyjson_get_str(yyjson_obj_get(root, "event"));
     if (event && (strcmp(event, "shutdown") == 0 || strcmp(event, "queue-overflow") == 0))
         return -1;
-    if (obs->sponsor && event) {
+    if (event) {
         if (strcmp(event, "start-file") == 0 || strcmp(event, "end-file") == 0) {
             obs->invalid_sample = true;
-            obs->cached_entry = 0;
             obs->chapter_segments = NULL;
+            free(obs->chapter_command);
+            obs->chapter_command = NULL;
             obs->seek_pending = obs->seek_succeeded = false;
             player_observer_sponsor_clear(obs);
         } else if (strcmp(event, "client-message") == 0 && obs->section_active &&
@@ -3126,9 +3173,49 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
     int64_t id = yyjson_get_sint(yyjson_obj_get(root, "request_id"));
     yyjson_val *data = yyjson_obj_get(root, "data");
     const char *value = yyjson_get_str(data);
+    if (id < 0) {
+        if (id == obs->queue_request && obs->queue_pending) {
+            bool success = yyjson_equals_str(yyjson_obj_get(root, "error"), "success");
+            if (obs->queue_guard) {
+                bool matches = success && yyjson_is_arr(data) &&
+                    yyjson_arr_size(data) == obs->sample.queue_count;
+                long long current = 0;
+                for (size_t i = 0; matches && i < obs->sample.queue_count; ++i) {
+                    yyjson_val *row = yyjson_arr_get(data, i);
+                    const char *url = yyjson_get_str(yyjson_obj_get(row, "filename"));
+                    matches = yyjson_get_sint(yyjson_obj_get(row, "id")) == obs->sample.queue[i].id &&
+                        url && !strcmp(url, obs->sample.queue[i].url);
+                    if (yyjson_get_bool(yyjson_obj_get(row, "playing")))
+                        current = yyjson_get_sint(yyjson_obj_get(row, "id"));
+                }
+                obs->queue_guard = false;
+                /* Titles belong to stable entries, regardless of which owned
+                   entry starts while this guard is in flight. Transport still
+                   requires the original current entry and a valid sample. */
+                if (matches && (!obs->queue_current ||
+                    (!obs->invalid_sample && current == obs->queue_current)) &&
+                    observer_queue(obs, obs->queue_command)) return 0;
+                success = false;
+            }
+            obs->queue_pending = false;
+            obs->queue_result = success ? 1 : -1;
+        }
+        return 0;
+    }
     if (id >= OBS_SPONSOR_FIRST_REQUEST) {
         if (id == obs->binding_request) observer_prompt(obs, data);
         if (id == obs->chapter_request) observer_chapter_reply(obs, data);
+        if (id == obs->chapter_guard_request && obs->chapter_command) {
+            long long current = 0;
+            size_t i, count; yyjson_val *row;
+            yyjson_arr_foreach(data, i, count, row)
+                if (yyjson_get_bool(yyjson_obj_get(row, "playing")))
+                    current = yyjson_get_sint(yyjson_obj_get(row, "id"));
+            if (!obs->invalid_sample && current == obs->chapter_entry)
+                observer_queue(obs, obs->chapter_command);
+            free(obs->chapter_command);
+            obs->chapter_command = NULL;
+        }
         if (id == obs->seek_request && obs->seek_pending) {
             obs->seek_pending = false;
             if (!obs->invalid_sample && yyjson_equals_str(yyjson_obj_get(root, "error"), "success")) {
@@ -3139,6 +3226,10 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
         return 0;
     }
     switch (id) {
+        case OBS_VERSION:
+            obs->version_known = true;
+            obs->version_supported = player_queue_version_supported(value);
+            break;
         case OBS_OWNER:
             obs->owned = reuse_reply_script_opt_matches(line, obs->target.marker);
             return obs->owned ? 0 : -1;
@@ -3151,9 +3242,23 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
         case OBS_ENTRY: {
             size_t idx, count;
             yyjson_val *item;
+            obs->sample.queue_valid = yyjson_is_arr(data) && yyjson_arr_size(data) <= TT_PLAYER_QUEUE_CAP;
             yyjson_arr_foreach(data, idx, count, item) {
                 if (yyjson_get_bool(yyjson_obj_get(item, "playing")))
                     obs->sample.entry = yyjson_get_sint(yyjson_obj_get(item, "id"));
+                if (!obs->sample.queue_valid) continue;
+                PlayerQueueEntry *row = &obs->sample.queue[idx];
+                row->id = yyjson_get_sint(yyjson_obj_get(item, "id"));
+                const char *url = yyjson_get_str(yyjson_obj_get(item, "filename"));
+                const char *title = yyjson_get_str(yyjson_obj_get(item, "title"));
+                if (row->id <= 0 || !url || strlen(url) >= sizeof(row->url) ||
+                    (title && strlen(title) >= sizeof(row->title))) {
+                    obs->sample.queue_valid = false;
+                    continue;
+                }
+                snprintf(row->url, sizeof(row->url), "%s", url);
+                snprintf(row->title, sizeof(row->title), "%s", title ? title : "");
+                obs->sample.queue_count = idx + 1;
             }
             break;
         }
@@ -3162,7 +3267,7 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
             break;
         case OBS_LOOP_FILE:
         case OBS_LOOP_PLAYLIST:
-            if (!value || strcmp(value, "no") != 0) obs->sample.single = false;
+            if (!value || strcmp(value, "no") != 0) obs->sample.single = obs->sample.loops_off = false;
             break;
         case OBS_EOF:
             obs->sample.eof = yyjson_get_bool(data);
@@ -3183,7 +3288,9 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
             obs->sampling = false;
             obs->sample.position = obs->sample.loaded ? yyjson_get_num(data) : NAN;
             if (obs->invalid_sample) return 0;
-            obs->cached_entry = obs->sample.entry;
+            obs->sample.version_known = obs->version_known;
+            obs->sample.version_supported = obs->version_supported;
+            obs->sample.queue_result = obs->queue_pending ? 0 : obs->queue_result;
             obs->sample.skip_requested = obs->skip_requested && obs->sample.entry == obs->section_entry;
             obs->skip_requested = false;
             obs->sample.sponsor_seek_succeeded = obs->seek_succeeded;
@@ -3206,17 +3313,24 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
         obs->connected = reuse_ipc_connect(&obs->ipc, obs->target.endpoint, false);
         if (!obs->connected) return now < obs->deadline ? 0 : -1;
         observer_queue(obs, "{\"command\":[\"get_property\",\"options/script-opts\"],\"request_id\":1}");
+        observer_command(obs, OBS_VERSION, (const char *[]){"get_property", "mpv-version", NULL});
+    }
+    if (obs->queue_pending && now >= obs->queue_deadline) {
+        obs->queue_pending = false;
+        obs->queue_guard = false;
+        obs->queue_result = -1;
     }
     if (obs->seek_pending && now >= obs->seek_deadline) obs->seek_pending = false;
     if (obs->prompt_pending && now >= obs->prompt_deadline) observer_prompt(obs, NULL);
     if ((!obs->owned || obs->sampling) && now >= obs->deadline) return -1;
-    if (obs->owned && !obs->sampling) {
+    if (obs->owned && !obs->sampling && !obs->queue_guard) {
         static const char *const properties[] = {
             "path", "options/keep-open", "playlist", "eof-reached", "playlist-count",
             "options/loop-file", "options/loop-playlist", "time-pos",
         };
         memset(&obs->sample, 0, sizeof(obs->sample));
         obs->invalid_sample = false;
+        obs->sample.loops_off = true;
         if (obs->sponsor) {
             observer_command(obs, OBS_DURATION, (const char *[]){"get_property", "duration", NULL});
             observer_command(obs, OBS_PAUSE, (const char *[]){"get_property", "pause", NULL});
@@ -3224,10 +3338,6 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
             observer_command(obs, OBS_SEEKABLE, (const char *[]){"get_property", "seekable", NULL});
         }
         for (size_t i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
-            if (obs->sponsor && obs->cached_entry && i + OBS_PATH == OBS_ENTRY) {
-                obs->sample.entry = obs->cached_entry;
-                continue;
-            }
             char command[128];
             snprintf(command, sizeof(command),
                      "{\"command\":[\"%s\",\"%s\"],\"request_id\":%zu}",
@@ -3286,4 +3396,55 @@ bool player_observer_load(PlayerObserver *obs, const TuiTubeConfig *cfg, const M
     return observer_queue(obs, command) &&
            observer_queue(obs, "{\"command\":[\"set_property\",\"pause\",false],\"request_id\":12}") &&
            observer_flush(obs) >= 0;
+}
+
+bool player_observer_queue(PlayerObserver *obs, const TuiTubeConfig *cfg,
+                           const PlayerQueueCommand *cmd) {
+    if (!obs->owned || obs->sampling || obs->invalid_sample || obs->queue_pending ||
+        !obs->sample.queue_valid || obs->sample.entry != cmd->current) return false;
+    size_t index = 0;
+    while (index < obs->sample.queue_count && obs->sample.queue[index].id != cmd->entry) ++index;
+    if (index == obs->sample.queue_count) return false;
+    if (obs->queue_request == INT_MIN) return false;
+    --obs->queue_request;
+    char command[8192], property[64];
+    size_t original_len = obs->output_len;
+    bool ok = false;
+    snprintf(property, sizeof(property), "playlist/%zu/title", index);
+    if (cmd->action == PLAYER_QUEUE_TITLE) {
+        ok = cmd->title && observer_command(obs, obs->queue_request,
+            (const char *[]){"set_property", property, cmd->title, NULL});
+    } else if (cmd->action == PLAYER_QUEUE_APPEND) {
+        ok = build_ipc_load_command(cmd->item, cfg, obs->queue_request, command, sizeof(command));
+        if (ok) {
+            char *flag = strstr(command, "\"replace\"");
+            if (!flag) return false;
+            /* Shorten the flag by one byte, retaining the options position. */
+            memmove(flag + 8, flag + 9, strlen(flag + 9) + 1);
+            memcpy(flag, "\"append\"", 8);
+            ok = observer_queue(obs, command);
+        }
+    } else if (cmd->action == PLAYER_QUEUE_REMOVE) {
+        char number[32];
+        snprintf(number, sizeof(number), "%zu", index);
+        ok = cmd->entry != cmd->current && observer_command(obs, obs->queue_request,
+            (const char *[]){"playlist-remove", number, NULL});
+    } else if (cmd->action == PLAYER_QUEUE_NEXT) {
+        ok = observer_command(obs, obs->queue_request,
+            (const char *[]){"playlist-next", "weak", NULL});
+    }
+    if (!ok) return false;
+    size_t length = obs->output_len - original_len - 1; /* omit newline; observer_queue adds it */
+    if (length >= sizeof(obs->queue_command)) { obs->output_len = original_len; return false; }
+    memcpy(obs->queue_command, obs->output + original_len, length);
+    obs->queue_command[length] = 0;
+    obs->output_len = original_len;
+    if (!observer_command(obs, obs->queue_request,
+                          (const char *[]){"get_property", "playlist", NULL})) return false;
+    obs->queue_guard = true;
+    obs->queue_current = cmd->action == PLAYER_QUEUE_TITLE ? 0 : cmd->current;
+    obs->queue_pending = true;
+    obs->queue_result = 0;
+    obs->queue_deadline = player_clock_ms() + 2500;
+    return observer_flush(obs) >= 0;
 }

@@ -9,6 +9,11 @@
 #include <string.h>
 #include <time.h>
 
+static bool queue_shape(const AppPlayback *play, const PlayerPlayback *state, bool appended);
+static void follow_detach(AppState *app);
+static void follow_confirm(AppState *app, AppPlayback *play);
+static void follow_bind_route(AppState *app);
+
 static UiViewKind view_mode_to_ui_kind(ViewMode m) {
     switch (m) {
         case MODE_SEARCH:    return UI_VIEW_SEARCH;
@@ -176,6 +181,8 @@ typedef struct {
     bool direct_video;
     bool direct_short;
     bool host_import;
+    bool bind_route;
+    uint64_t follow_session, follow_epoch, follow_detail_gen;
     long long host_entry;
 } NextJobReq;
 
@@ -185,6 +192,8 @@ typedef struct {
     bool append;
     MediaItem details;
     MediaList recommended;
+    bool bind_route;
+    uint64_t follow_session, follow_epoch, follow_detail_gen;
     long long host_entry;
     char host_video_id[sizeof(((MediaItem *)0)->id)];
     char error[256];
@@ -212,9 +221,13 @@ static void *run_next_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     if (!res) return NULL;
     res->load_list = req->load_list;
     res->append = req->append;
+    res->bind_route = req->bind_route;
     media_list_init(&res->recommended);
+    res->follow_session = req->follow_session;
+    res->follow_epoch = req->follow_epoch;
+    res->follow_detail_gen = req->follow_detail_gen;
     res->host_entry = req->host_entry;
-    if (req->host_import)
+    if (req->host_import || req->follow_session)
         snprintf(res->host_video_id, sizeof(res->host_video_id), "%s", req->video_id);
     res->recommended.heading = tt_strdup(req->direct_video ? "Video and recommendations"
                                                            : "Recommended");
@@ -542,6 +555,7 @@ static void submit_next(AppState *app, const char *video_id, const char *continu
     req->original_titles = app->cfg.original_titles;
     req->direct_video = mode == MODE_VIDEO;
     req->direct_short = direct_short;
+    req->bind_route = load_list && !append && push_nav;
 
     char *retry_id = load_list && !append ? tt_strdup(req->video_id) : NULL;
     char *retry_heading = load_list && !append ? tt_strdup(req->direct_video ?
@@ -684,6 +698,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
 
 static void cb_search(void *ctx, const char *query, SearchFilter filter) {
     AppState *app = ctx;
+    follow_detach(app);
     if (app->view_mode == MODE_HISTORY && !query[0]) {
         push_current_nav(app);
         bump_list_gen(app);
@@ -701,6 +716,7 @@ static void cb_search(void *ctx, const char *query, SearchFilter filter) {
 
 static void cb_next_page(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     MediaList *cur = ui_get_list(app->ui);
     if (!cur || !cur->continuation_token || !cur->continuation_token[0]) {
         ui_set_loading_more(app->ui, false);
@@ -771,6 +787,7 @@ static void refresh_favorites(AppState *app, const char *selected_id,
 
 static void cb_show_favorites(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     if (!(app->has_view && app->view_mode == MODE_FAVORITES)) {
         push_current_nav(app);
     }
@@ -824,6 +841,7 @@ static void run_feed_internal(AppState *app, bool push_nav) {
 }
 
 static void cb_show_feed(void *ctx) {
+    follow_detach(ctx);
     run_feed_internal((AppState *)ctx, true);
 }
 
@@ -863,6 +881,7 @@ static void show_history_results_preserving(AppState *app, const char *query,
 
 static void cb_filter_history(void *ctx, const char *query) {
     AppState *app = ctx;
+    follow_detach(app);
     if (app->view_mode != MODE_HISTORY ||
         (app->last_query && strcmp(app->last_query, query) == 0)) return;
     char *copy = tt_strdup(query);
@@ -952,6 +971,7 @@ static void cb_remove_history(void *ctx, const char *video_id) {
 
 static void cb_show_history(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     if (!(app->has_view && app->view_mode == MODE_HISTORY)) {
         push_current_nav(app);
     }
@@ -977,6 +997,7 @@ static void cb_select_item(void *ctx, size_t index) {
     AppState *app = ctx;
     MediaList *ml = ui_get_list(app->ui);
     if (!ml || index >= ml->count) return;
+    follow_detach(app);
     const MediaItem *it = &ml->items[index];
     if (it->kind == ITEM_VIDEO && it->id[0]) {
         submit_next(app, it->id, NULL, false, false, false, MODE_NEXT, false);
@@ -992,6 +1013,23 @@ struct AppPlayback {
     PlayerTarget target;
     MediaItem current;
     MediaItem successor;
+    PlayerMode mode;
+    MediaItem retained[TT_PLAYER_QUEUE_CAP];
+    long long retained_ids[TT_PLAYER_QUEUE_CAP];
+    size_t retained_count;
+    unsigned forward_count;
+    int queue_stage, queue_ack;
+    long long queue_entry, mutation_current;
+    uint64_t capability_deadline, mutation_deadline, session;
+    char probe_title[512];
+    bool extension_stopped, compatibility_noticed;
+    uint64_t route_round;
+    bool route_done, route_valid;
+    long long cleanup_entry;
+    bool cleanup_off;
+    bool retained_played[TT_PLAYER_QUEUE_CAP];
+    long long late_advance_entry;
+
     char visited[TT_PLAYER_REPLACEMENT_LIMIT + 1][sizeof(((MediaItem *)0)->id)];
     size_t visited_count;
     long long entry;
@@ -1016,6 +1054,248 @@ struct AppPlayback {
     SponsorSegment *sponsor_interval;
     SponsorSegment *sponsor_seek_interval;
 };
+
+static void follow_drop_result(AppState *app) {
+    if (app->follow_result_present && app->follow_result.data && app->follow_result.free_data)
+        app->follow_result.free_data(app->follow_result.data);
+    memset(&app->follow_result, 0, sizeof(app->follow_result));
+    app->follow_result_present = false;
+}
+
+static void follow_detach(AppState *app) {
+    app->follow_intent_session = 0;
+    app->follow_round_active = false;
+    follow_drop_result(app);
+    ++app->follow_epoch;
+    if (!app->follow_session) return;
+    app->follow_session = 0;
+    /* Also cancel a route request bound before its initial response. */
+    bump_list_gen(app);
+    http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+    app->follow_pending = false;
+    app->follow_attempted = false;
+    app->follow_entry = 0;
+    app->follow_video_id[0] = 0;
+    ui_set_busy(app->ui, false);
+    ui_set_loading_more(app->ui, false);
+}
+
+static void cb_browse(void *ctx) { follow_detach(ctx); }
+
+static AppPlayback *follow_find(AppState *app, uint64_t session) {
+    for (AppPlayback *p = app->playback; p; p = p->next)
+        if (p->session == session) return p;
+    return NULL;
+}
+
+static bool follow_live(const AppPlayback *play, const PlayerPlayback *state) {
+    char url[128];
+    return play && play->entry > 0 && state->loaded && state->entry == play->entry &&
+        player_build_playback_url(&play->current, url, sizeof(url)) && !strcmp(url, state->path) &&
+        (play->mode != PLAYER_MODE_QUEUE || queue_shape(play, state, false) ||
+         (play->queue_stage == 2 && queue_shape(play, state, true)));
+}
+
+static bool queue_confirm_current(AppState *app, AppPlayback *play, const PlayerPlayback *state, size_t current);
+static void follow_sample(AppState *app, AppPlayback *play, const PlayerPlayback *state);
+static void follow_host_sample(AppState *app, AppPlayback *play);
+static void follow_finish_round(AppState *app);
+static void apply_next_job_result(AppState *app, const HttpResult *res);
+
+static bool follow_route_matches(AppState *app, const char *id) {
+    const MediaItem *it = ui_get_detail_item(app->ui);
+    return (app->view_mode == MODE_VIDEO || app->view_mode == MODE_NEXT) &&
+        app->last_next_video_id && !strcmp(app->last_next_video_id, id) &&
+        it && !strcmp(it->id, id);
+}
+
+static void follow_bind_route(AppState *app) {
+    if (app->follow_session || app->follow_intent_session) return;
+    ++app->follow_round;
+    app->follow_round_active = true;
+    app->follow_round_list = app->list_gen;
+    app->follow_round_detail = app->detail_gen;
+    for (AppPlayback *p = app->playback; p; p = p->next) {
+        if (!p->session || !follow_route_matches(app, p->current.id)) continue;
+        p->route_round = app->follow_round;
+        p->route_done = p->route_valid = false;
+    }
+    for (AppPlayback *p = app->playback; p; p = p->next)
+        if (p->route_round == app->follow_round) follow_host_sample(app, p);
+    follow_finish_round(app);
+}
+
+static void follow_present(AppState *app, AppPlayback *play, bool push) {
+    follow_drop_result(app);
+    ++app->follow_epoch;
+    if (app->follow_pending) {
+        bump_list_gen(app);
+        http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+        app->follow_pending = false;
+        ui_set_busy(app->ui, false);
+    }
+    NextJobReq *req = calloc(1, sizeof(*req));
+    MediaList basic = {0};
+    char *id = tt_strdup(play->current.id);
+    char *heading = tt_strdup("Video and recommendations");
+    if (req) req->video_id = tt_strdup(play->current.id);
+    basic.heading = tt_strdup("Video and recommendations");
+    if (!req || !req->video_id || !id || !heading || !basic.heading ||
+        !media_list_append_copy(&basic, &play->current)) {
+        free_next_req(req); free(id); free(heading); media_list_free(&basic);
+        request_failed(app); return;
+    }
+    if (!basic.items[0].title) basic.items[0].title = tt_strdup(play->current.id);
+    if (!basic.items[0].title) {
+        free_next_req(req); free(id); free(heading); media_list_free(&basic);
+        request_failed(app); return;
+    }
+    req->load_list = req->direct_video = true;
+    req->direct_short = play->current.is_short;
+    req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.hide_shorts;
+    req->original_titles = app->cfg.original_titles;
+    req->follow_session = play->session;
+    req->follow_epoch = app->follow_epoch;
+    req->host_entry = play->entry;
+    req->follow_detail_gen = app->detail_gen + 1;
+    uint64_t gen = app->list_gen + 1;
+    /* Submission owns req even on failure. Stage everything before changing the page. */
+    if (!http_pool_submit(app->pool, JOB_NEXT, gen, req, run_next_job,
+                          free_next_req, free_next_res)) {
+        free(id); free(heading); media_list_free(&basic); request_failed(app); return;
+    }
+    if (push) push_current_nav(app);
+    bump_list_gen(app);
+    http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
+    app->follow_list_gen = gen;
+    app->follow_detail_gen = app->detail_gen;
+    app->follow_pending = true;
+    app->view_mode = MODE_VIDEO;
+    app->has_view = true;
+    free(app->last_next_video_id); app->last_next_video_id = id;
+    free(app->last_heading); app->last_heading = heading;
+    sync_ui_nav(app);
+    ui_present_playing(app->ui, &basic, &play->current);
+    ui_set_error(app->ui, NULL);
+    ui_set_busy(app->ui, true);
+    ui_set_status(app->ui, "Loading playing video's recommendations...");
+}
+
+static void follow_confirm(AppState *app, AppPlayback *play) {
+    if (app->follow_intent_session || !app->follow_session || app->follow_session != play->session || play->entry <= 0) return;
+    if (app->follow_entry == play->entry && !strcmp(app->follow_video_id, play->current.id) &&
+        app->follow_attempted) return;
+    /* Dedup even staging failures; Retry explicitly refreshes the latest identity. */
+    app->follow_entry = play->entry;
+    snprintf(app->follow_video_id, sizeof(app->follow_video_id), "%s", play->current.id);
+    app->follow_attempted = true;
+    follow_present(app, play, false);
+}
+
+static void follow_finish_round(AppState *app) {
+    if (!app->follow_round_active) return;
+    if (app->follow_round_list != app->list_gen || app->follow_round_detail != app->detail_gen) {
+        app->follow_round_active = false;
+        return;
+    }
+    AppPlayback *match = NULL;
+    size_t count = 0;
+    for (AppPlayback *p = app->playback; p; p = p->next) {
+        if (p->route_round != app->follow_round) continue;
+        if (!p->route_done) return;
+        if (p->route_valid && follow_route_matches(app, p->current.id)) { match = p; ++count; }
+    }
+    app->follow_round_active = false;
+    if (count == 1) {
+        app->follow_session = match->session;
+        app->follow_entry = match->entry;
+        snprintf(app->follow_video_id, sizeof(app->follow_video_id), "%s", match->current.id);
+        app->follow_attempted = true;
+    }
+}
+
+static void follow_sample(AppState *app, AppPlayback *play, const PlayerPlayback *state) {
+    bool valid = follow_live(play, state);
+    if (app->follow_round_active && play->route_round == app->follow_round) {
+        play->route_done = true;
+        play->route_valid = valid;
+    }
+    if (app->follow_intent_session == play->session) {
+        bool current = app->follow_intent_epoch == app->follow_epoch &&
+            app->follow_intent_list == app->list_gen && app->follow_intent_detail == app->detail_gen;
+        bool retry = app->follow_retry;
+        app->follow_intent_session = 0;
+        if (current && valid) {
+            bool same = app->follow_session == play->session &&
+                follow_route_matches(app, play->current.id) && app->follow_entry == play->entry &&
+                app->follow_attempted;
+            bool push = !retry && !follow_route_matches(app, play->current.id);
+            app->follow_session = play->session;
+            app->follow_entry = play->entry;
+            snprintf(app->follow_video_id, sizeof(app->follow_video_id), "%s", play->current.id);
+            app->follow_attempted = true;
+            if (retry || !same) follow_present(app, play, push);
+        } else if (current) ui_set_status(app->ui, "Playing session is no longer available");
+    }
+    if (app->follow_intent_session || app->follow_session != play->session) return;
+    if (!valid) {
+        follow_drop_result(app);
+        if (app->follow_pending) {
+            app->follow_pending = false;
+            app->follow_attempted = false;
+            ++app->follow_epoch;
+            ui_set_busy(app->ui, false);
+        }
+        return;
+    }
+    follow_confirm(app, play);
+    if (app->follow_result_present) {
+        HttpResult result = app->follow_result;
+        memset(&app->follow_result, 0, sizeof(app->follow_result));
+        app->follow_result_present = false;
+        apply_next_job_result(app, &result);
+        if (result.data && result.free_data) result.free_data(result.data);
+    }
+}
+
+/* Host callbacks can supply one fresh synchronous sample. IPC is consumed only
+   by playback_tick; a pending demand keeps its scalar identity until then. */
+static void follow_host_sample(AppState *app, AppPlayback *play) {
+    if (!play || play->observer || !app->host.sample) return;
+    PlayerPlayback state = {0};
+    if (!app->host.sample(app->play_ctx, &state, false)) return;
+    if (play->mode == PLAYER_MODE_QUEUE && state.loaded &&
+        (queue_shape(play, &state, false) || (play->queue_stage == 2 && queue_shape(play, &state, true)))) {
+        for (size_t i = 0; i < play->retained_count; ++i) {
+            if (play->retained_ids[i] != state.entry || state.entry == play->entry) continue;
+            if (queue_confirm_current(app, play, &state, i)) return;
+            break;
+        }
+    }
+    follow_sample(app, play, &state);
+}
+
+static void follow_intent(AppState *app, uint64_t session, bool retry) {
+    AppPlayback *play = follow_find(app, session);
+    if (!play) {
+        app->follow_intent_session = 0;
+        ui_set_status(app->ui, "Playing session is no longer available"); return;
+    }
+    if (app->follow_result_present) app->follow_attempted = false;
+    follow_drop_result(app);
+    app->follow_round_active = false;
+    app->follow_intent_session = session;
+    app->follow_intent_epoch = app->follow_epoch;
+    app->follow_intent_list = app->list_gen;
+    app->follow_intent_detail = app->detail_gen;
+    app->follow_retry = retry;
+    follow_host_sample(app, play);
+}
+
+static void cb_now_playing(void *ctx, uint64_t session) {
+    follow_intent(ctx, session, false);
+}
 
 struct AppChild {
     AppChild *next;
@@ -1055,11 +1335,12 @@ static void remember_owned_host(AppState *app, const MediaItem *item, long long 
 }
 
 void app_host_file_loaded(AppState *app, long long entry, const char *original_path) {
-    if (!app || !app->cfg.mpv_auto_import || !app->player_label[0] ||
-        !app->host.sample || entry <= 0 || !original_path || entry == app->import_seen_entry)
+    if (!app || !app->player_label[0] ||
+        !app->host.sample || entry <= 0 || !original_path ||
+        (app->cfg.mpv_auto_import && entry == app->import_seen_entry))
         return;
     app_host_file_invalidated(app);
-    app->import_seen_entry = entry;
+    if (app->cfg.mpv_auto_import) app->import_seen_entry = entry;
     ParsedUrl parsed;
     bool valid = innertube_parse_input_url(original_path, &parsed) && parsed.kind == URL_VIDEO &&
         parsed.id[0] && strlen(parsed.id) < sizeof(app->import_video_id);
@@ -1075,7 +1356,11 @@ void app_host_file_loaded(AppState *app, long long entry, const char *original_p
         bool pending = valid && !play->entry && !play->host_load_entry &&
             player_clock_ms() < play->deadline && entry != play->previous_entry &&
             strcmp(parsed.id, play->current.id) == 0;
-        owned |= play->entry == entry || play->host_load_entry == entry || pending;
+        bool retained = false;
+        for (size_t i = 0; i < play->retained_count; ++i)
+            retained |= valid && play->retained_ids[i] == entry && !strcmp(play->retained[i].id, parsed.id);
+        bool appending = valid && play->queue_stage == 2 && !strcmp(play->successor.id, parsed.id);
+        owned |= play->entry == entry || play->host_load_entry == entry || pending || retained || appending;
         if (!play->entry && !play->host_load_entry && entry != play->previous_entry)
             play->host_load_entry = pending ? entry : -1;
     }
@@ -1085,7 +1370,7 @@ void app_host_file_loaded(AppState *app, long long entry, const char *original_p
     }
     app->owned_entry = 0;
     app->owned_video_id[0] = 0;
-    if (!valid) return;
+    if (!valid || !app->cfg.mpv_auto_import) return;
     NextJobReq *req = calloc(1, sizeof(*req));
     char *video_id = tt_strdup(parsed.id);
     char *heading = tt_strdup("Video and recommendations");
@@ -1273,19 +1558,26 @@ static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
 
 static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
     AppPlayback *play = *link;
+    if (app->follow_intent_session == play->session) {
+        app->follow_intent_session = 0;
+        ui_set_status(app->ui, "Playing session is no longer available");
+    }
+    if (app->follow_session == play->session) follow_detach(app);
     *link = play->next;
     sponsor_reset(app, play);
     play->sponsor_done = true;
     playback_suspend(app, play, restore);
     player_observer_destroy(play->observer);
     play->observer = NULL;
+    ui_set_now_playing(app->ui, play->session, NULL, NULL);
+    for (size_t i = 0; i < play->retained_count; ++i) media_item_free_fields(&play->retained[i]);
     media_item_free_fields(&play->current);
     free(play);
 }
 
 typedef struct {
     char id[sizeof(((MediaItem *)0)->id)];
-    bool hide_members_only;
+    bool hide_members_only, original_titles;
 } AutoplayRequest;
 
 static void free_autoplay_result(void *data) {
@@ -1299,7 +1591,26 @@ static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) 
     (void)pool;
     AutoplayRequest *req = data;
     MediaItem *item = calloc(1, sizeof(*item));
-    if (item && innertube_autoplay(curl, req->id, req->hide_members_only, item)) return item;
+    if (item && innertube_autoplay(curl, req->id, req->hide_members_only, item)) {
+        if (!item->title || !item->title[0]) {
+            MediaItem detail = {0};
+            if (innertube_next(curl, item->id, NULL, &detail, NULL, NULL, 0) &&
+                !strcmp(detail.id, item->id) && detail.title && detail.title[0]) {
+                free(item->title);
+                item->title = detail.title;
+                detail.title = NULL;
+            }
+            media_item_free_fields(&detail);
+        }
+        if (req->original_titles) {
+            char title[4096];
+            if (innertube_resolve_original_title(curl, item->id, title, sizeof(title))) {
+                char *copy = tt_strdup(title);
+                if (copy) { free(item->original_title); item->original_title = copy; }
+            }
+        }
+        return item;
+    }
     free_autoplay_result(item);
     return NULL;
 }
@@ -1309,6 +1620,7 @@ static bool request_autoplay(AppState *app, AppPlayback *play) {
     if (!req) return false;
     snprintf(req->id, sizeof(req->id), "%s", play->current.id);
     req->hide_members_only = app->cfg.hide_members_only;
+    req->original_titles = app->cfg.original_titles;
     play->generation = ++app->play_gen;
     play->deadline = player_clock_ms() + 20000;
     return http_pool_submit(app->pool, JOB_AUTOPLAY, play->generation, req,
@@ -1330,6 +1642,228 @@ static void handle_autoplay_result(AppState *app, const HttpResult *res) {
     }
 }
 
+static bool queue_command(AppState *app, AppPlayback *play, PlayerQueueAction action,
+                           long long entry, const MediaItem *item, const char *title, int stage) {
+    PlayerQueueCommand cmd = {action, play->mutation_current ? play->mutation_current : play->entry, entry, item, title};
+    int result = play->observer ?
+        (player_observer_queue(play->observer, &app->cfg, &cmd) ? 0 : -1) :
+        (app->host.queue ? app->host.queue(app->play_ctx, &app->cfg, &cmd) : -1);
+    if (result < 0) return false;
+    play->queue_stage = stage;
+    play->queue_ack = result;
+    play->queue_entry = entry;
+    play->mutation_deadline = player_clock_ms() + 2500;
+    return true;
+}
+
+static void queue_notice(AppState *app, AppPlayback *play, bool titles) {
+    if (play->compatibility_noticed || !app->cfg.autoplay) return;
+    play->compatibility_noticed = true;
+    ui_set_playback_notice(app->ui, titles ? "Autoplay on; playlist titles unavailable" :
+                  "Autoplay on; playlist history requires mpv 0.42+");
+}
+
+static bool queue_shape(const AppPlayback *play, const PlayerPlayback *state, bool appended) {
+    if (!state->queue_valid || state->queue_count != play->retained_count + (appended ? 1 : 0))
+        return false;
+    for (size_t i = 0; i < play->retained_count; ++i) {
+        char url[128];
+        if (!player_build_playback_url(&play->retained[i], url, sizeof(url)) ||
+            state->queue[i].id != play->retained_ids[i] || strcmp(state->queue[i].url, url)) return false;
+    }
+    return true;
+}
+
+static bool queue_confirm_current(AppState *app, AppPlayback *play,
+                                  const PlayerPlayback *state, size_t current) {
+    char url[128];
+    if (!player_build_playback_url(&play->retained[current], url, sizeof(url)) ||
+        strcmp(state->path, url)) return false;
+    if (play->entry != state->entry) {
+        MediaItem copy = {0};
+        if (!media_item_copy(&copy, &play->retained[current])) return false;
+        media_item_free_fields(&play->current);
+        play->current = copy;
+        sponsor_reset(app, play);
+        play->entry = state->entry;
+        play->generation = 0;
+        play->pending = false;
+        play->retained_played[current] = true;
+        record_play(app, &play->current);
+        if (!play->observer) app->owned_entry = state->entry;
+    }
+    ui_set_now_playing(app->ui, play->session, play->current.id,
+                       player_video_title_for(&play->current, app->cfg.original_titles));
+    follow_sample(app, play, state);
+    sponsor_tick(app, play, state);
+    return true;
+}
+
+/* Only call after ownership reconciliation and with no mutation outstanding.
+   A rejected restore keeps the saved value for a later coherent snapshot. */
+static void queue_restore(AppState *app, AppPlayback *play, const PlayerPlayback *state) {
+    if (!play->queue_stage && follow_live(play, state) && play->keep_open[0] &&
+        playback_keep_open(app, play, play->keep_open, state->eof)) play->keep_open[0] = 0;
+}
+
+static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *state, uint64_t now) {
+    int stage = play->queue_stage;
+    if (app->cfg.autoplay) { play->cleanup_off = false; play->cleanup_entry = 0; }
+    else if (!play->cleanup_off) { play->cleanup_off = true; play->cleanup_entry = 0; }
+    play->eof = state->eof;
+    play->mutation_current = state->entry;
+    if (!queue_shape(play, state, stage == 2)) {
+        /* An append can still be pending. Never issue a second mutation. */
+        if (stage == 2 && queue_shape(play, state, false)) {
+            if (now >= play->mutation_deadline) {
+                play->queue_stage = 0;
+                play->extension_stopped = true;
+            }
+            if (!state->loaded) {
+                ui_set_now_playing(app->ui, play->session, NULL, NULL);
+                return true;
+            }
+            for (size_t i = 0; i < play->retained_count; ++i)
+                if (play->retained_ids[i] == state->entry && state->loaded)
+                    {
+                        bool valid = queue_confirm_current(app, play, state, i);
+                        if (valid && play->extension_stopped) queue_restore(app, play, state);
+                        return valid;
+                    }
+            return false;
+        }
+        if (stage == 4 && state->queue_count + 1 == play->retained_count &&
+            state->entry != play->queue_entry) {
+            --play->retained_count;
+            if (play->visited_count) --play->visited_count;
+            media_item_free_fields(&play->retained[play->retained_count]);
+            play->queue_stage = 0;
+            if (!queue_shape(play, state, false)) return false;
+        } else return false;
+    }
+    if (stage == 4 && state->entry == play->queue_entry) {
+        /* It began playing before removal: retain it and stop mutations. */
+        play->extension_stopped = true;
+    }
+    bool published = false;
+    for (size_t i = 0; i < play->retained_count; ++i) {
+        if (play->retained_ids[i] == state->entry && state->loaded) {
+            if (!queue_confirm_current(app, play, state, i)) return false;
+            published = true;
+        }
+    }
+    if (!state->loaded) {
+        ui_set_now_playing(app->ui, play->session, NULL, NULL);
+        follow_sample(app, play, state);
+    }
+    if (play->queue_stage) {
+        int ack = play->queue_ack ? play->queue_ack : state->queue_result;
+        if (!ack && now < play->mutation_deadline) return true;
+        if (ack < 1) {
+            play->extension_stopped = true;
+            queue_notice(app, play, true);
+            play->queue_stage = 0;
+            if (stage != 2 || !queue_shape(play, state, true)) {
+                queue_restore(app, play, state);
+                return true;
+            }
+        }
+        if (stage == 2) {
+            size_t i = play->retained_count;
+            char url[128];
+            if (!player_build_playback_url(&play->successor, url, sizeof(url)) ||
+                strcmp(state->queue[i].url, url) || !media_item_copy(&play->retained[i], &play->successor))
+                return false;
+            play->retained_ids[i] = state->queue[i].id;
+            ++play->retained_count;
+            ++play->forward_count;
+            memcpy(play->visited[play->visited_count++], play->retained[i].id, sizeof(play->visited[0]));
+            media_item_free_fields(&play->successor);
+            const char *title = player_video_title_for(&play->retained[i], app->cfg.original_titles);
+            if (!title || !*title) title = play->retained[i].id;
+            if (!play->extension_stopped && !queue_command(app, play, PLAYER_QUEUE_TITLE, play->retained_ids[i], NULL, title, 3)) {
+                play->extension_stopped = true;
+                play->queue_stage = 0;
+                queue_notice(app, play, true);
+            }
+            if (play->extension_stopped) queue_restore(app, play, state);
+            return true;
+        }
+        if (stage == 3) {
+            const char *title = player_video_title_for(&play->retained[play->retained_count - 1], app->cfg.original_titles);
+            if (!title || !*title) title = play->retained[play->retained_count - 1].id;
+            if (strcmp(state->queue[play->retained_count - 1].title, title)) {
+                play->extension_stopped = true;
+                queue_notice(app, play, true);
+            }
+        }
+        play->queue_stage = 0;
+    }
+    /* During loading, path and playing-entry properties can describe different
+       files. The unchanged owned queue is sufficient to keep observing; only
+       a loaded, matching entry may publish metadata or extend the queue. */
+    if (!state->loaded) return true;
+    size_t current = 0;
+    while (current < play->retained_count && play->retained_ids[current] != state->entry) ++current;
+    if (current == play->retained_count) return false;
+    char url[128];
+    if (!player_build_playback_url(&play->retained[current], url, sizeof(url)) || strcmp(state->path, url))
+        return false;
+    if (!published && !queue_confirm_current(app, play, state, current)) return false;
+    if (!state->loops_off) play->extension_stopped = true;
+    if (!app->cfg.autoplay) {
+        play->generation = 0; play->pending = false;
+        media_item_free_fields(&play->successor);
+        long long tail = play->retained_ids[play->retained_count - 1];
+        if (!play->retained_played[play->retained_count - 1] && current + 1 < play->retained_count &&
+            play->cleanup_entry != tail) {
+            play->cleanup_entry = tail; /* A failed attempt must not storm each poll. */
+            queue_command(app, play, PLAYER_QUEUE_REMOVE, tail, NULL, NULL, 4);
+        }
+        queue_restore(app, play, state);
+        return true;
+    }
+    if (play->generation && !play->pending && !play->successor.id[0] && current + 1 == play->retained_count)
+        play->extension_stopped = true;
+    if (play->extension_stopped) { queue_restore(app, play, state); return true; }
+    if (current + 1 < play->retained_count) {
+        if (state->eof && current + 2 == play->retained_count && play->late_advance_entry != play->entry) {
+            play->late_advance_entry = play->entry;
+            queue_command(app, play, PLAYER_QUEUE_NEXT, play->entry, NULL, NULL, 5);
+        }
+        return true;
+    }
+    if (play->retained_count >= TT_PLAYER_QUEUE_CAP || play->forward_count >= TT_PLAYER_REPLACEMENT_LIMIT ||
+        play->visited_count >= TT_PLAYER_QUEUE_CAP) {
+        play->extension_stopped = true;
+        queue_restore(app, play, state);
+        return true;
+    }
+    if (play->pending && now >= play->deadline) {
+        play->pending = false; play->extension_stopped = true;
+        queue_restore(app, play, state);
+        return true;
+    }
+    if (!play->generation) {
+        if (strcmp(state->keep_open, "yes") && state->keep_open[0]) {
+            if (!playback_keep_open(app, play, "yes", false)) return false;
+            snprintf(play->keep_open, sizeof(play->keep_open), "%s", state->keep_open);
+        }
+        play->pending = request_autoplay(app, play);
+        if (!play->pending) play->extension_stopped = true;
+    } else if (!play->pending && play->successor.id[0]) {
+        if (play->target.reusable && !player_target_count_load(&play->target, &app->cfg)) {
+            play->extension_stopped = true;
+            queue_restore(app, play, state);
+            return true;
+        }
+        if (!queue_command(app, play, PLAYER_QUEUE_APPEND, play->entry, &play->successor, NULL, 2))
+            play->extension_stopped = true;
+    }
+    if (play->extension_stopped) queue_restore(app, play, state);
+    return true;
+}
+
 static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     PlayerPlayback state = {0};
     int ready = play->observer ? player_observer_poll(play->observer, &state) :
@@ -1344,15 +1878,63 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     if (!play->entry) {
         if (state.entry <= 0 || state.entry == play->previous_entry ||
             (play->target.entry_id > 0 && state.entry != play->target.entry_id) ||
-            strcmp(state.path, expected) != 0 || !state.loaded)
+            strcmp(state.path, expected) != 0 || !state.loaded) {
+            ui_set_now_playing(app->ui, play->session, NULL, NULL);
             return now < play->deadline;
-        if (play->automatic) record_play(app, &play->current);
+        }
+        record_play(app, &play->current);
         play->entry = state.entry;
     }
 
+    if (play->mode == PLAYER_MODE_QUEUE) {
+        bool valid = queue_tick(app, play, &state, now);
+        if (!valid) *restore = false;
+        return valid;
+    }
     if (state.entry != play->entry || strcmp(state.path, expected) != 0) {
         *restore = false;
         return false;
+    }
+    if (!state.loaded) { ui_set_now_playing(app->ui, play->session, NULL, NULL); follow_sample(app, play, &state); return true; }
+    ui_set_now_playing(app->ui, play->session, play->current.id,
+                       player_video_title_for(&play->current, app->cfg.original_titles));
+    follow_sample(app, play, &state);
+    if (play->mode == PLAYER_MODE_PENDING && !play->capability_deadline)
+        play->capability_deadline = now + 2500;
+    if (play->mode == PLAYER_MODE_PENDING && app->cfg.autoplay) {
+        if (!state.single) return false;
+        if (play->queue_stage == 1) {
+            int ack = play->queue_ack ? play->queue_ack : state.queue_result;
+            if (!ack && now < play->capability_deadline) return true;
+            bool confirmed = ack == 1 && state.queue_valid && state.queue_count == 1 &&
+                state.queue[0].id == play->entry && !strcmp(state.queue[0].title, play->probe_title);
+            play->queue_stage = 0;
+            if (confirmed && media_item_copy(&play->retained[0], &play->current)) {
+                play->retained_ids[0] = play->entry;
+                play->retained_count = 1;
+                play->retained_played[0] = true;
+                play->mode = PLAYER_MODE_QUEUE;
+                snprintf(play->visited[play->visited_count++], sizeof(play->visited[0]), "%s", play->current.id);
+                return queue_tick(app, play, &state, now);
+            }
+            play->mode = PLAYER_MODE_FALLBACK;
+            queue_notice(app, play, true);
+        } else if (now >= play->capability_deadline || (state.version_known && !state.version_supported)) {
+            play->mode = PLAYER_MODE_FALLBACK;
+            queue_notice(app, play, false);
+        } else if (state.version_supported && state.queue_valid && state.queue_count == 1 &&
+                   state.queue[0].id == play->entry) {
+            const char *title = state.queue[0].title[0] ? state.queue[0].title :
+                player_video_title_for(&play->current, app->cfg.original_titles);
+            if (!title || !*title) title = play->current.id;
+            snprintf(play->probe_title, sizeof(play->probe_title), "%s", title);
+            if (queue_command(app, play, PLAYER_QUEUE_TITLE, play->entry, NULL, play->probe_title, 1)) return true;
+            play->mode = PLAYER_MODE_FALLBACK;
+            queue_notice(app, play, true);
+        } else if (now >= play->capability_deadline) {
+            play->mode = PLAYER_MODE_FALLBACK;
+            queue_notice(app, play, false);
+        } else return true;
     }
     play->eof = state.eof;
     *restore = true;
@@ -1418,9 +2000,9 @@ bool app_poll_playback(AppState *app) {
     for (AppPlayback **link = &app->playback; *link;) {
         AppPlayback *play = *link;
         bool restore = false;
-        if ((play->dormant && !sponsor_tracking(play) && !play->observer) || playback_tick(app, play, &restore)) {
+        if (playback_tick(app, play, &restore)) {
             release_idle_observer(play);
-            tracking |= !play->dormant || sponsor_tracking(play) || play->observer != NULL;
+            tracking = true;
             link = &play->next;
         } else {
             if (app->cfg.autoplay && !play->entry && !play->automatic)
@@ -1428,6 +2010,7 @@ bool app_poll_playback(AppState *app) {
             playback_remove(app, link, restore);
         }
     }
+    follow_finish_round(app);
     for (AppChild **link = &app->children; *link;) {
         AppChild *child = *link;
         if (player_child_running(child->pid)) link = &child->next;
@@ -1454,12 +2037,17 @@ static void track_playback(AppState *app, const MediaItem *item, const PlayerTar
         if (app->cfg.autoplay) ui_set_status(app->ui, "Autoplay is unavailable");
         return;
     }
+    play->session = ++app->play_gen;
     play->sponsor_mode = app->cfg.sponsorblock;
     if (target && sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
     play->deadline = player_clock_ms() + 15000;
     play->previous_entry = previous_entry;
     play->next = app->playback;
     app->playback = play;
+    if (follow_route_matches(app, item->id)) {
+        follow_detach(app);
+        app->follow_session = play->session;
+    }
 }
 
 static void cancel_target(AppState *app, const char *endpoint) {
@@ -1476,7 +2064,11 @@ static void cb_toggle_autoplay(void *ctx) {
     app->cfg.autoplay = !app->cfg.autoplay;
     for (AppPlayback **link = &app->playback; *link;) {
         AppPlayback *play = *link;
-        if (!app->cfg.autoplay) {
+        if (play->mode == PLAYER_MODE_QUEUE) {
+            play->generation = 0;
+            play->pending = false;
+            if (play->queue_stage != 2) media_item_free_fields(&play->successor);
+        } else if (!app->cfg.autoplay) {
             if (play->entry && !play->dormant) playback_suspend(app, play, true);
         } else if (play->dormant) {
             if (play->target.endpoint[0] && !play->observer) {
@@ -1551,7 +2143,7 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
         } else {
             ui_set_status(app->ui, "Launched %s: %s", pname, vtitle);
         }
-        record_play(app, it);
+        if (!host && player_is_vlc(app->cfg.player_path) && !separate) record_play(app, it);
         if ((host && app->host.sample) || (!host && !player_is_vlc(app->cfg.player_path)) || separate)
             track_playback(app, it, host ? NULL : &target, host, previous.entry);
     } else {
@@ -1572,8 +2164,10 @@ static void cb_activate_item(void *ctx, size_t index) {
     if (it->kind == ITEM_VIDEO) {
         play_video(app, it, false);
     } else if (it->kind == ITEM_CHANNEL) {
+        follow_detach(app);
         submit_browse(app, it->id, INNERTUBE_CHAN_VIDEOS_PARAMS, NULL, it->title, false, true);
     } else if (it->kind == ITEM_PLAYLIST) {
+        follow_detach(app);
         char *vl = (strncmp(it->id, "VL", 2) == 0) ? tt_strdup(it->id) : tt_asprintf("VL%s", it->id);
         submit_browse(app, vl, NULL, NULL, it->title, false, true);
         free(vl);
@@ -1649,6 +2243,7 @@ static void cb_download_video(void *ctx) {
 
 static void cb_view_channel(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     const MediaItem *it = ui_get_detail_item(app->ui);
     if (!it) return;
     const char *cid = (it->kind == ITEM_CHANNEL) ? it->id : it->author_id;
@@ -1662,6 +2257,7 @@ static void cb_view_channel(void *ctx) {
 
 static void cb_switch_channel_tab(void *ctx, bool live_tab) {
     AppState *app = ctx;
+    follow_detach(app);
     if (!app || app->view_mode != MODE_BROWSE || !app->last_browse_id || !app->last_browse_id[0]) {
         return;
     }
@@ -1672,6 +2268,7 @@ static void cb_switch_channel_tab(void *ctx, bool live_tab) {
 
 static void cb_view_recommended(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     const MediaItem *it = ui_get_detail_item(app->ui);
     if (!it || it->kind != ITEM_VIDEO || !it->id[0]) return;
     submit_next(app, it->id, NULL, true, false, true, MODE_NEXT, false);
@@ -1679,6 +2276,7 @@ static void cb_view_recommended(void *ctx) {
 
 static void cb_navigate_back(void *ctx) {
     AppState *app = ctx;
+    follow_detach(app);
     NavEntry entry = {0};
     if (!nav_stack_pop(&app->nav_stack, &entry)) {
         sync_ui_nav(app);
@@ -1742,6 +2340,10 @@ static void cb_navigate_back(void *ctx) {
 
 static void cb_retry(void *ctx) {
     AppState *app = ctx;
+    if (app->follow_session) {
+        follow_intent(app, app->follow_session, true);
+        return;
+    }
     if (!app->has_view) return;
     switch (app->view_mode) {
         case MODE_SEARCH:
@@ -1930,6 +2532,8 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_request_thumb = cb_request_thumb,
         .on_navigate_back = cb_navigate_back,
         .on_retry = cb_retry,
+        .on_browse = cb_browse,
+        .on_now_playing = cb_now_playing,
         .on_switch_channel_tab = cb_switch_channel_tab,
     };
 
@@ -1981,6 +2585,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
 
 void app_destroy(AppState *app) {
     if (!app) return;
+    follow_drop_result(app);
     while (app->playback) playback_remove(app, &app->playback, true);
     while (app->children) {
         AppChild *child = app->children;
@@ -2087,8 +2692,35 @@ static void handle_original_title_result(AppState *app, const HttpResult *res) {
     if (applied) wayland_request_redraw(app->wl);
 }
 
-static void handle_next_job_result(AppState *app, const HttpResult *res) {
+static void apply_next_job_result(AppState *app, const HttpResult *res) {
     NextJobRes *nr = res->data;
+    bool followed = res->job_type == JOB_NEXT && app->follow_pending &&
+        res->request_gen == app->follow_list_gen;
+    if (nr && nr->follow_session && !followed) return;
+    if (followed) {
+        AppPlayback *play = follow_find(app, app->follow_session);
+        if (res->request_gen != app->list_gen || app->detail_gen != app->follow_detail_gen ||
+            !play || play->entry != app->follow_entry ||
+            strcmp(play->current.id, app->follow_video_id) ||
+            !follow_route_matches(app, play->current.id)) return;
+        if (nr && (nr->follow_session != app->follow_session ||
+            nr->follow_epoch != app->follow_epoch || nr->follow_detail_gen != app->detail_gen ||
+            nr->host_entry != play->entry || strcmp(nr->host_video_id, play->current.id))) return;
+        app->follow_pending = false;
+        ui_set_busy(app->ui, false);
+        if (!nr || !nr->ok) {
+            const char *message = nr && nr->error[0] ? nr->error :
+                "Could not load recommendations; retry";
+            ui_set_error(app->ui, message);
+            ui_set_status(app->ui, "%s", message);
+            return;
+        }
+        ui_present_playing(app->ui, &nr->recommended, &nr->details);
+        enqueue_original_title_jobs_from(app, 0);
+        ui_set_error(app->ui, NULL);
+        ui_set_status(app->ui, "Playing video selected");
+        return;
+    }
     bool imported = res->job_type == JOB_HOST_VIDEO;
     HttpResult presentation = *res;
     NextJobRes failed = {.load_list = true};
@@ -2135,6 +2767,7 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
             }
             if (imported && app->cfg.save_history)
                 ui_mark_video_watched(app->ui, nr->details.id);
+            if (!imported && nr->bind_route) follow_bind_route(app);
             enqueue_original_title_jobs_from(app, title_start);
             if (app->view_mode == MODE_VIDEO && !nr->append) {
                 ui_set_status(app->ui, "Linked video selected");
@@ -2161,6 +2794,20 @@ static void handle_next_job_result(AppState *app, const HttpResult *res) {
             ui_set_detail_item(app->ui, &nr->details);
         }
     }
+}
+
+static void handle_next_job_result(AppState *app, HttpResult *res) {
+    if (res->job_type == JOB_NEXT && app->follow_pending && res->request_gen == app->follow_list_gen) {
+        follow_drop_result(app);
+        app->follow_result = *res;
+        app->follow_result.progress_text = NULL;
+        app->follow_result_present = true; /* NULL is also a completed response. */
+        res->data = NULL;
+        res->free_data = NULL;
+        follow_host_sample(app, follow_find(app, app->follow_session));
+        return;
+    }
+    apply_next_job_result(app, res);
 }
 
 static void handle_resolve_job_result(AppState *app, const HttpResult *res) {

@@ -80,6 +80,7 @@ typedef enum {
     HIT_BTN_CHAN_LIVE,
     HIT_BTN_NEXT_PAGE,
     HIT_BTN_RETRY,
+    HIT_NOW_PLAYING,
     HIT_SPLITTER,
     HIT_SCROLLBAR,
     HIT_LIST_ITEM,
@@ -171,7 +172,7 @@ typedef struct {
     Rect detail_thumb, detail_title, detail_author;
     Rect act_play, act_autoplay, act_playlist, act_download, act_channel, act_recommended, act_fav, act_copy;
     Rect desc_area, desc_scrollbar;
-    Rect status_bar;
+    Rect status_bar, now_playing;
     Rect help_modal_box, help_close_btn;
 } Layout;
 
@@ -220,6 +221,12 @@ typedef struct {
     Rect box, body, heading, back, save;
     double row, row_content, control, pad, text_scale;
 } SettingsLayout;
+
+typedef struct UiPlaying {
+    struct UiPlaying *next;
+    uint64_t session;
+    char *id, *title;
+} UiPlaying;
 
 struct UiState {
     TuiTubeConfig *cfg;
@@ -295,11 +302,14 @@ struct UiState {
     bool loading_more;
 
     char status_text[256];
+    UiPlaying *playing;
 
     double ptr_x;
     double ptr_y;
     HitId hover_id;
     HitId pressed_id;
+    uint64_t pressed_session, key_session;
+    xkb_keysym_t playing_key;
     bool dragging_splitter;
     double splitter_drag_offset;
     bool dragging_scrollbar;
@@ -930,6 +940,10 @@ static void compute_layout(const UiState *ui, Layout *L) {
 
     double status_h = fmax(26.0, align4(ui->cfg->font_size * 1.8));
     L->status_bar = (Rect){0, H - status_h, W, status_h};
+    if (ui->playing) {
+        double pw = fmin(W - SP_MD * 2, fmax(W * 0.48, ui->cfg->font_size * 9.0));
+        L->now_playing = (Rect){SP_MD, H - status_h, pw, status_h};
+    }
     double body_h = H - y - status_h;
     if (body_h < 60.0) body_h = 60.0;
 
@@ -967,7 +981,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
     L->list_area = (Rect){0, y + hdr_h, lw - sb_bar_w, body_h - hdr_h};
     L->scrollbar = (Rect){lw - sb_bar_w, y + hdr_h, sb_bar_w, body_h - hdr_h};
 
-    if (ui->list.count == 0 && ui->error_text[0] != '\0') {
+    if (ui->error_text[0] != '\0') {
         double rw = measure_btn_width(ui, true, "Retry", 92.0);
         double rh_btn = fmax(32.0, align4(ui->cfg->font_size * 2.1));
         L->btn_retry = (Rect){
@@ -1218,6 +1232,7 @@ static void desc_links_reset(UiState *ui) {
 }
 
 void ui_destroy(UiState *ui) {
+    if (ui) while (ui->playing) ui_set_now_playing(ui, ui->playing->session, NULL, NULL);
     if (!ui) return;
     detail_layout_cache_clear(ui);
     if (ui->measure_pl) g_object_unref(ui->measure_pl);
@@ -1299,6 +1314,44 @@ void ui_reload_font(UiState *ui) {
     if (ui->measure_pl) pango_layout_context_changed(ui->measure_pl);
 }
 
+void ui_set_now_playing(UiState *ui, uint64_t session, const char *id, const char *title) {
+    if (!ui || !session) return;
+    UiPlaying **link = &ui->playing;
+    while (*link && (*link)->session > session) link = &(*link)->next;
+    UiPlaying *old = *link && (*link)->session == session ? *link : NULL;
+    if (!id || !*id) {
+        if (!old) return;
+        *link = old->next;
+        free(old->id); free(old->title); free(old);
+    } else {
+        if (!title || !*title) title = id;
+        if (old && !strcmp(old->id, id) && !strcmp(old->title, title)) return;
+        char *new_id = tt_strdup(id), *new_title = tt_strdup(title);
+        UiPlaying *row = old ? old : calloc(1, sizeof(*row));
+        if (!new_id || !new_title || !row) {
+            free(new_id); free(new_title);
+            if (!old) free(row);
+            return;
+        }
+        if (!old) { row->next = *link; *link = row; row->session = session; }
+        free(row->id); free(row->title);
+        row->id = new_id; row->title = new_title;
+    }
+    if (!ui->playing || ui->playing->session != ui->pressed_session) ui->pressed_session = 0;
+    if (!ui->playing || ui->playing->session != ui->key_session) ui->key_session = 0;
+    if (!ui->playing && ui->focus_id == HIT_NOW_PLAYING) set_focus_zone(ui, FOCUS_LIST);
+    wayland_request_redraw(ui->wl);
+}
+
+void ui_set_playback_notice(UiState *ui, const char *notice) {
+    if (!ui || !notice || ui->error_text[0]) return;
+    if (!ui->status_text[0] || !strcmp(ui->status_text, "Ready") ||
+        !strncmp(ui->status_text, "Autoplay ", 9) ||
+        !strncmp(ui->status_text, "Playing ", 8) ||
+        (!strncmp(ui->status_text, "Launched ", 9) && !strstr(ui->status_text, "(warning:")))
+        ui_set_status(ui, "%s", notice);
+}
+
 void ui_set_status(UiState *ui, const char *fmt, ...) {
     if (!ui || !fmt) return;
     va_list ap;
@@ -1368,6 +1421,44 @@ void ui_set_list(UiState *ui, MediaList *new_list, bool append) {
     }
     if (append) mark_watched_from_history(ui, ui->list.items, ui->list.count);
     wayland_request_redraw(ui->wl);
+}
+
+void ui_present_playing(UiState *ui, MediaList *list, const MediaItem *detail) {
+    FocusZone zone = ui->focus_zone;
+    HitId focus = ui->focus_id;
+    CtxMenu menu = ui->ctx_menu;
+    FocusZone modal_zone = ui->modal_zone;
+    HitId modal_focus = ui->modal_focus;
+    ui_set_list(ui, list, false);
+    if (detail && detail->id[0]) ui_set_detail_item(ui, detail);
+    ui->ctx_menu = menu;
+    ui->modal_zone = modal_zone;
+    ui->modal_focus = modal_focus == HIT_DESC_LINK ? HIT_ACT_PLAY : modal_focus;
+    if (modal_focus == HIT_DESC_LINK) ui->modal_link = -1;
+    ui->focus_zone = zone;
+    bool list_focus_valid = focus == HIT_LIST_AREA || focus == HIT_BTN_RETRY ||
+        focus == HIT_BTN_NEXT_PAGE || focus == HIT_BTN_BACK || focus == HIT_NOW_PLAYING;
+    bool detail_focus_valid = (focus >= HIT_ACT_PLAY && focus <= HIT_ACT_COPY_URL) ||
+        focus == HIT_DETAIL_DESCRIPTION;
+    if (!control_enabled(ui, focus) && focus != HIT_ACT_DOWNLOAD)
+        detail_focus_valid = false;
+    if (focus == HIT_DETAIL_DESCRIPTION) {
+        const MediaItem *item = ui_get_detail_item(ui);
+        const char *desc = media_item_display_description_for(item, ui->cfg->original_titles);
+        detail_focus_valid = desc && desc[0];
+    }
+    if (modal_zone == FOCUS_DETAIL && !control_enabled(ui, ui->modal_focus)) {
+        ui->modal_focus = HIT_ACT_PLAY;
+        ui->modal_link = -1;
+    }
+    ui->focus_id = focus == HIT_DESC_LINK ? HIT_ACT_PLAY :
+        zone == FOCUS_LIST && !list_focus_valid ? HIT_LIST_AREA :
+        zone == FOCUS_DETAIL && !detail_focus_valid ? HIT_ACT_PLAY : focus;
+    ui->focus_link = -1;
+    ui->focus_invalidated = false;
+    const MediaItem *it = ui_get_detail_item(ui);
+    snprintf(ui->focus_item_id, sizeof(ui->focus_item_id), "%s", it ? it->id : "");
+    snprintf(ui->modal_item_id, sizeof(ui->modal_item_id), "%s", it ? it->id : "");
 }
 
 void ui_set_detail_item(UiState *ui, const MediaItem *detail) {
@@ -2922,6 +3013,7 @@ static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) 
         case HIT_BTN_CHAN_LIVE: return "Channel live streams";
         case HIT_BTN_NEXT_PAGE: *action = ACT_NEXT_PAGE; return "Next page";
         case HIT_BTN_RETRY: return "Retry";
+        case HIT_NOW_PLAYING: return "Show playing video";
         case HIT_LIST_AREA: {
             static char hint[160];
             char regions[48], menu[48];
@@ -3779,9 +3871,33 @@ static void render_list_row(UiState *ui, cairo_t *cr, const Layout *L,
         }
     }
 
-    /* Title (constant SEMIBOLD weight for zero reflow jitter) */
+    bool playing = false;
+    for (UiPlaying *row = ui->playing; row; row = row->next)
+        playing |= it->kind == ITEM_VIDEO && !strcmp(row->id, it->id);
     double tx = tb.x + tb.w + SP_SM;
     double avail_w = (card.x + card.w) - tx - SP_SM;
+    if (playing) {
+        double by = tb.y + 4.0;
+        if (it->watched && ui->cfg->dim_watched_videos) by += ui->cfg->font_size + 8.0;
+        double pw = 0.0, ph = 0.0;
+        measure_text_size(ui, "PLAYING", 0.78, PANGO_WEIGHT_BOLD, &pw, &ph);
+        double bx = tb.x + 4.0, bw = tb.w - 8.0;
+        double bottom = tb.y + tb.h - 4.0;
+        if (badge) bottom -= ui->cfg->font_size * 0.95 + 8.0;
+        if (by + ph + 4.0 > bottom) {
+            /* Small thumbnails cannot fit watched, playing and duration pills. */
+            bw = fmin(pw + 10.0, fmax(0.0, avail_w));
+            bx = tx + avail_w - bw;
+            by = ry + 6.0;
+            avail_w -= bw + SP_SM;
+        }
+        draw_badge_pill(cr, ui, bx, by, bw, "PLAYING",
+                        t->elem_selected.bg.r / 255.0, t->elem_selected.bg.g / 255.0,
+                        t->elem_selected.bg.b / 255.0,
+                        1.0, false, 0.0);
+    }
+
+    /* Title (constant SEMIBOLD weight for zero reflow jitter) */
     if (avail_w > 10.0) {
         double ty = ry + 6.0;
         const char *disp_title = media_item_display_title_for(it, ui->cfg->original_titles);
@@ -4033,6 +4149,10 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     }
     cairo_restore(cr);
 
+    if (ui->list.count && ui->error_text[0])
+        draw_button_ex(cr, ui, L.btn_retry, ICON_RETRY, "Retry",
+                       HIT_BTN_RETRY, false, true, true);
+
     /* List Scrollbar */
     set_cairo_color(cr, t->scrollbar_normal.bg, 1.0);
     cairo_rectangle(cr, L.scrollbar.x, L.scrollbar.y, L.scrollbar.w, L.scrollbar.h);
@@ -4079,10 +4199,12 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
         bool bound = hint_action != ACT_NONE && config_format_action_shortcut(ui->cfg, hint_action, shortcut, sizeof(shortcut));
         snprintf(right_info, sizeof(right_info), "%s%s%s", hint, bound ? " — " : "", bound ? shortcut : "");
     }
+    double footer_start = ui->playing ? L.now_playing.x + L.now_playing.w + SP_SM : SP_MD;
+    double footer_room = fmax(0, st.w - footer_start - SP_SM);
     double rw_info = 0.0;
     if (right_info[0]) {
         measure_text_size(ui, right_info, 0.85, PANGO_WEIGHT_NORMAL, &rw_info, NULL);
-        rw_info = fmin(rw_info + SP_MD, st.w * 0.55);
+        rw_info = fmin(rw_info + SP_MD, footer_room * 0.55);
         draw_text_line(cr, ui, right_info, st.w - rw_info - SP_SM, st.y, rw_info, st.h,
                        t->elem_normal.fg, 0.78, 0.85, false, PANGO_ALIGN_RIGHT, true);
     }
@@ -4090,7 +4212,7 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
     double dl_prog = -1.0;
     size_t dl_cnt = player_get_active_download_summary(&dl_prog, NULL, 0);
     double dl_block_w = 0.0;
-    if (dl_cnt > 0 && st.w - rw_info > 260.0) {
+    if (dl_cnt > 0 && footer_room - rw_info > 180.0) {
         char dl_txt[48];
         if (dl_prog >= 0.0) {
             int pct = (int)lround(dl_prog * 100.0);
@@ -4128,9 +4250,18 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
                        true, PANGO_ALIGN_LEFT, true);
     }
 
-    double status_w = st.w - rw_info - dl_block_w - SP_LG - SP_SM;
+    double status_w = footer_room - rw_info - dl_block_w - SP_SM;
+    if (ui->playing) {
+        size_t count = 0;
+        for (UiPlaying *row = ui->playing->next; row; row = row->next) ++count;
+        char text[1024], extra[64] = "";
+        if (count) snprintf(extra, sizeof(extra), " (+%zu windows)", count);
+        snprintf(text, sizeof(text), "Now playing:%s %s", extra, ui->playing->title);
+        draw_button_ex(cr, ui, L.now_playing, ICON_NONE, text, HIT_NOW_PLAYING,
+                       false, control_enabled(ui, HIT_NOW_PLAYING), false);
+    }
     if (status_w > 40.0) {
-        draw_text_line(cr, ui, ui->status_text, SP_MD, st.y, status_w, st.h,
+        draw_text_line(cr, ui, ui->status_text, footer_start, st.y, status_w, st.h,
                        t->elem_normal.fg, 0.92, 0.88, false, PANGO_ALIGN_LEFT, true);
     }
 
@@ -4196,6 +4327,7 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
         if (pt_in_rect(x, y, L->csd_min)) return HIT_CSD_MIN;
         if (pt_in_rect(x, y, L->csd_bar)) return HIT_CSD_TITLEBAR;
     }
+    if (ui->playing && pt_in_rect(x, y, L->now_playing)) return HIT_NOW_PLAYING;
     if (pt_in_rect(x, y, L->btn_back)) return HIT_BTN_BACK;
     if ((ui->search_len > 0 || ui->ime_preedit_len > 0) && pt_in_rect(x, y, L->btn_search_clear)) {
         return HIT_BTN_SEARCH_CLEAR;
@@ -4321,6 +4453,7 @@ static TtCursorShape cursor_for_hit(const UiState *ui, HitId h) {
         case HIT_BTN_CHAN_VIDEOS:
         case HIT_BTN_CHAN_LIVE:
         case HIT_BTN_NEXT_PAGE:
+        case HIT_NOW_PLAYING:
         case HIT_BTN_RETRY:
         case HIT_LIST_ITEM:
         case HIT_DETAIL_THUMB:
@@ -4515,6 +4648,7 @@ static void open_desc_link_index(UiState *ui, ssize_t link_index) {
     char url[2048];
     TtTextSpan span = ui->desc_link_spans[link_index];
     if (!tt_url_from_span(desc, span, url, sizeof(url))) return;
+    if (ui->cbs.on_browse) ui->cbs.on_browse(ui->user_ctx);
     char err[256] = {0};
     if (!tt_open_url(url, err, sizeof(err))) {
         ui_set_status(ui, "Could not open link: %s", err[0] ? err : "unknown error");
@@ -4527,6 +4661,7 @@ static void select_list_row(UiState *ui, size_t idx) {
     ui->selected_idx = (ssize_t)idx;
     const MediaItem *it = &ui->list.items[idx];
     if (changed) {
+        if (ui->cbs.on_browse) ui->cbs.on_browse(ui->user_ctx);
         sync_detail_from_selection(ui);
     }
     if ((changed || (it->kind == ITEM_VIDEO && !it->details_loaded)) &&
@@ -5339,6 +5474,7 @@ static bool control_enabled(const UiState *ui, HitId id) {
         case HIT_BTN_HISTORY: return ui->cbs.on_show_history != NULL;
         case HIT_BTN_CHAN_VIDEOS: case HIT_BTN_CHAN_LIVE: return ui->cbs.on_switch_channel_tab != NULL;
         case HIT_BTN_NEXT_PAGE: return !ui->loading_more && ui->cbs.on_next_page;
+        case HIT_NOW_PLAYING: return ui->playing && ui->cbs.on_now_playing;
         case HIT_BTN_RETRY: return ui->cbs.on_retry != NULL;
         case HIT_ACT_PLAY: return it && it->id[0] && ui->cbs.on_activate_item && ui->selected_idx >= 0 &&
             (size_t)ui->selected_idx < ui->list.count && !strcmp(ui->list.items[ui->selected_idx].id, it->id);
@@ -5425,6 +5561,8 @@ static size_t focus_targets_mode(UiState *ui, FocusTarget *out, bool include_dis
             }
         }
     }
+    clip = (Rect){0, 0, w, h};
+    ADD(HIT_NOW_PLAYING, l.now_playing, ui->playing && ui->cbs.on_now_playing);
 #undef ADD
     return n;
 }
@@ -5496,7 +5634,7 @@ static void traverse_focus(UiState *ui, bool reverse) {
 }
 
 static bool activate_control(UiState *ui, HitId id) {
-    bool button = (id >= HIT_BTN_BACK && id <= HIT_BTN_RETRY && id != HIT_SEARCH_BOX) ||
+    bool button = (id >= HIT_BTN_BACK && id <= HIT_NOW_PLAYING && id != HIT_SEARCH_BOX) ||
                   (id >= HIT_ACT_PLAY && id <= HIT_ACT_COPY_URL);
     if (!button || !control_enabled(ui, id)) return false;
     if (id == HIT_BTN_GO) ime_commit_preedit_locally(ui);
@@ -5574,6 +5712,9 @@ static bool activate_control(UiState *ui, HitId id) {
                 ui->loading_more = true;
                 ui->cbs.on_next_page(ui->user_ctx);
             }
+            break;
+        case HIT_NOW_PLAYING:
+            ui->cbs.on_now_playing(ui->user_ctx, ui->playing->session);
             break;
         case HIT_BTN_RETRY:
             if (ui->cbs.on_retry) ui->cbs.on_retry(ui->user_ctx);
@@ -5671,6 +5812,14 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
     if (btn != TT_BTN_LEFT) return;
 
     if (!pressed) {
+        if (ui->pressed_id == HIT_NOW_PLAYING) {
+            Layout release; compute_layout(ui, &release);
+            if (!ui->show_help && !ui->ctx_menu.open && ui->playing &&
+                ui->playing->session == ui->pressed_session &&
+                hit_test(ui, &release, lx, ly) == HIT_NOW_PLAYING)
+                activate_control(ui, HIT_NOW_PLAYING);
+            ui->pressed_session = 0;
+        }
         if (ui->text_selection_dragging) {
             Layout release_layout;
             compute_layout(ui, &release_layout);
@@ -5730,6 +5879,11 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
     }
 
     ui->pressed_id = h;
+    if (h == HIT_NOW_PLAYING) {
+        ui->pressed_session = ui->playing ? ui->playing->session : 0;
+        wayland_request_redraw(ui->wl);
+        return;
+    }
     if (activate_control(ui, h)) return;
 
     switch (h) {
@@ -5777,12 +5931,14 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             ui->splitter_drag_offset = lx - L.splitter.x;
             break;
         case HIT_SCROLLBAR: {
+            if (ui->cbs.on_browse) ui->cbs.on_browse(ui->user_ctx);
             Rect tr = scrollbar_thumb_rect(ui, &L);
             ui->dragging_scrollbar = true;
             ui->scrollbar_drag_offset = pt_in_rect(lx, ly, tr) ? (ly - tr.y) : (tr.h * 0.5);
             break;
         }
         case HIT_DESC_SCROLLBAR: {
+            if (ui->cbs.on_browse) ui->cbs.on_browse(ui->user_ctx);
             Rect tr = desc_scrollbar_thumb_rect(ui, L.desc_scrollbar);
             ui->dragging_desc_scrollbar = true;
             ui->desc_sb_drag_offset = pt_in_rect(lx, ly, tr) ? (ly - tr.y) : (tr.h * 0.5);
@@ -5868,6 +6024,9 @@ void ui_on_pointer_axis(void *ctx, double dx, double dy) {
     Layout L;
     compute_layout(ui, &L);
 
+    if (dy && (pt_in_rect(ui->ptr_x, ui->ptr_y, L.right_pane) ||
+               pt_in_rect(ui->ptr_x, ui->ptr_y, L.left_pane)) && ui->cbs.on_browse)
+        ui->cbs.on_browse(ui->user_ctx);
     if (pt_in_rect(ui->ptr_x, ui->ptr_y, L.right_pane)) {
         ui->desc_scroll_y += step;
         if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
@@ -6087,6 +6246,7 @@ static void move_selection(UiState *ui, ssize_t delta) {
 }
 
 static void scroll_desc(UiState *ui, double delta) {
+    if (delta && ui->cbs.on_browse) ui->cbs.on_browse(ui->user_ctx);
     ui->desc_scroll_y += delta;
     if (ui->desc_scroll_y < 0.0) ui->desc_scroll_y = 0.0;
     if (ui->desc_scroll_y > ui->desc_max_scroll) ui->desc_scroll_y = ui->desc_max_scroll;
@@ -6193,7 +6353,22 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         settings_key(ui, mods, sym, utf8, pressed);
         return;
     }
+    if (!pressed && ui->playing_key == sym) {
+        if (!ui->show_help && !ui->ctx_menu.open && ui->focus_id == HIT_NOW_PLAYING &&
+            ui->playing && ui->playing->session == ui->key_session)
+            activate_control(ui, HIT_NOW_PLAYING);
+        ui->playing_key = 0; ui->key_session = 0;
+        return;
+    }
     if (!pressed) return;
+    if (!mods && !ui->show_help && !ui->ctx_menu.open && ui->focus_id == HIT_NOW_PLAYING &&
+        (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space)) {
+        if (!ui->playing_key) {
+            ui->playing_key = sym;
+            ui->key_session = ui->playing ? ui->playing->session : 0;
+        }
+        return;
+    }
     if (!ui->show_help && !ui->ctx_menu.open && mods == TT_MOD_CTRL && sym == XKB_KEY_comma &&
         config_match_keybinding(ui->cfg, mods, sym) == ACT_NONE) {
         settings_open(ui);

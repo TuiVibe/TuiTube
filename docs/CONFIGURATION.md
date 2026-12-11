@@ -269,7 +269,40 @@ disabled. Raw selectors retain their own behavior.
 | `autoplay` | `boolean` | `false` | `true` / `false` | Startup choice. The Autoplay button in video details saves the current value in `playback-state.json` in the resolved TuiTube config directory. A saved boolean there takes precedence on startup. |
 
 Use the **Autoplay** button beside **Play**. Autoplay is retained as a detail control and is not an item context-menu action.
-Turning it off lets current videos finish and cancels pending advances.
+For mpv 0.42+ releases, TuiTube checks the running player's version and tests
+playlist-title support before enabling a native queue. It retains at most 41
+entries and follows only YouTube's designated Up next, with one unplayed successor.
+Playlist entries have titles and watch URLs; mpv Previous/Next and Playlist
+selection replay the retained path. The existing 40-forward-load/reused-player
+limits still apply. Older, unknown, prerelease or title-incompatible players use
+EOF replacement autoplay; a one-time status explains the compatibility limit.
+Turning it off cancels pending extensions and removes only a still-owned unplayed
+prefetched tail. Played history remains manually navigable with Previous/Next.
+Turning it back on can extend the current tail. Foreign playlist edits or loop
+settings stop extension; TuiTube does not replace a foreign queue.
+
+Rows show **PLAYING** independently of selection and **WATCHED**. The footer's
+**Now playing** shows confirmed playback. Activate it by pointer release or with
+Tab/Shift+Tab and Enter/Space to show that exact window's current video and
+recommendations, without restarting playback. It resumes following that session,
+even with autoplay off. A matching Play from a video/recommendations route also
+binds that view. Opening an owned current-video route binds only if one live
+session matches; ambiguous windows require the explicit Now playing action.
+
+Following replaces the current video and recommendations after a confirmed load;
+it does not add Back entries on automatic transitions. Selecting another result,
+scrolling the list or description, paging, opening a link/destination, or Back
+suspends following and cancels pending presentation. Search, channels, history,
+favorites and unrelated video views remain available while playback continues.
+Back restores the existing static browsing snapshot. A closed session detaches
+without jumping to another window. Failed recommendations retain basic current
+metadata and offer Retry; playback continues. Modals retain input and focus.
+
+The most recent active explicit launch has footer priority, and other active
+windows are counted. Automatic transitions do not reorder that priority or retarget
+a view following another window. Autoplay controls queue extension independently;
+external import remains a separate, default-off feature. Action/status feedback
+keeps its own footer space.
 Each window advances independently while its originating TuiTube app or F12
 plugin is running.
 

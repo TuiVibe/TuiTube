@@ -72,8 +72,31 @@ typedef struct {
     int load_count;
 } PlayerTarget;
 
+typedef enum { PLAYER_MODE_PENDING, PLAYER_MODE_FALLBACK, PLAYER_MODE_QUEUE } PlayerMode;
+#define TT_PLAYER_QUEUE_CAP (TT_PLAYER_REPLACEMENT_LIMIT + 1)
+typedef struct {
+    long long id;
+    char url[256];
+    char title[512];
+} PlayerQueueEntry;
+typedef enum { PLAYER_QUEUE_TITLE, PLAYER_QUEUE_APPEND, PLAYER_QUEUE_REMOVE,
+               PLAYER_QUEUE_NEXT } PlayerQueueAction;
+/* 0 = accepted/pending, 1 = acknowledged, -1 = rejected/unknown. A fresh
+   snapshot is required after any completed operation, including failures. */
+typedef struct {
+    PlayerQueueAction action;
+    long long current, entry;
+    const MediaItem *item;
+    const char *title;
+} PlayerQueueCommand;
+bool player_queue_version_supported(const char *version);
 typedef struct PlayerObserver PlayerObserver;
 typedef struct {
+    PlayerQueueEntry queue[TT_PLAYER_QUEUE_CAP];
+    size_t queue_count;
+    bool queue_valid, loops_off;
+    bool version_known, version_supported;
+    int queue_result;
     char path[256];
     char keep_open[8];
     long long entry;
@@ -105,6 +128,8 @@ bool player_observer_sponsor_seek(PlayerObserver *observer, double end);
 uint64_t player_clock_ms(void);
 PlayerObserver *player_observer_create(const PlayerTarget *target);
 void player_observer_destroy(PlayerObserver *observer);
+bool player_observer_queue(PlayerObserver *observer, const TuiTubeConfig *cfg,
+                           const PlayerQueueCommand *command);
 int player_observer_poll(PlayerObserver *observer, PlayerPlayback *playback);
 bool player_observer_keep_open(PlayerObserver *observer, const char *value, bool resume);
 bool player_observer_load(PlayerObserver *observer, const TuiTubeConfig *cfg,

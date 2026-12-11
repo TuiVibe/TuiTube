@@ -67,6 +67,10 @@ ssize_t ui_get_selected_index(const UiState *u){(void)u;return -1;}
 double ui_get_list_scroll(const UiState *u){(void)u;return 0;}
 void ui_set_busy(UiState *u,bool b){(void)u;(void)b;}
 void ui_set_error(UiState *u,const char *s){(void)u;(void)s;}
+void ui_set_playback_notice(UiState *u, const char *s) {(void)u;(void)s;}
+void ui_set_now_playing(UiState *u, uint64_t session, const char *id, const char *title) {
+    (void)u; (void)session; (void)id; (void)title;
+}
 void ui_set_status(UiState *u,const char *fmt,...){(void)u;(void)fmt;}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b){(void)u;(void)k;(void)b;}
 void ui_set_channel_tabs(UiState *u,bool a,bool b){(void)u;(void)a;(void)b;}
@@ -170,4 +174,8 @@ int main(void){
     favlist_free(&a.favs);free(a.last_query);free(a.last_heading);
     free(a.last_browse_id);free(a.last_browse_params);free(a.last_next_video_id);
     return 0;
+}
+
+void ui_present_playing(UiState *u, MediaList *list, const MediaItem *detail) {
+    (void)detail; ui_set_list(u, list, false);
 }

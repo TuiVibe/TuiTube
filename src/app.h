@@ -36,6 +36,7 @@ typedef struct {
     bool (*sample)(void *ctx, PlayerPlayback *out, bool sponsor_fields);
     bool (*keep_open)(void *ctx, const char *value, bool resume);
     AppPlayVideoFn advance;
+    int (*queue)(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueCommand *command);
     bool (*sponsor_prompt)(void *ctx, const char *key);
     void (*sponsor_clear)(void *ctx);
     void (*sponsor_markers)(void *ctx, const SponsorSegments *segments, double duration,
@@ -71,6 +72,19 @@ typedef struct {
     bool import_finished;
     long long owned_previous_entry, owned_entry;
     char owned_video_id[sizeof(((MediaItem *)0)->id)];
+
+    /* Transient presentation identity; never stored in navigation snapshots. */
+    uint64_t follow_session, follow_epoch, follow_list_gen, follow_detail_gen;
+    long long follow_entry;
+    char follow_video_id[sizeof(((MediaItem *)0)->id)];
+    bool follow_pending, follow_attempted;
+    /* One main-thread validation demand/result; route markers live on sessions. */
+    uint64_t follow_intent_session, follow_intent_epoch;
+    uint64_t follow_intent_list, follow_intent_detail;
+    bool follow_retry, follow_result_present;
+    HttpResult follow_result;
+    uint64_t follow_round, follow_round_list, follow_round_detail;
+    bool follow_round_active;
 
     uint64_t list_gen;
     uint64_t detail_gen;

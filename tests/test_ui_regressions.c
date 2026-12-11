@@ -10,11 +10,15 @@ static void review_quit(WaylandApp *wl) {(void)wl;quits++;}
 static int font_measurements;
 static bool simulated_download;
 static bool check_theme_labels;
+static bool check_playing_labels;
+static int playing_labels, playing_footers;
 static void checked_show_layout(cairo_t *, PangoLayout *);
 static PangoFontDescription *counted_font_new(void);
 static bool test_download_progress(const char *, double *);
+static size_t test_download_summary(double *, char *, size_t);
 #define pango_font_description_new counted_font_new
 #define player_get_download_progress test_download_progress
+#define player_get_active_download_summary test_download_summary
 #define pango_cairo_show_layout checked_show_layout
 bool test_wayland_clipboard_copy(WaylandApp *, const char *);
 void test_wayland_request_redraw(WaylandApp *);
@@ -35,16 +39,32 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef wayland_request_quit
 #undef pango_font_description_new
 #undef player_get_download_progress
+#undef player_get_active_download_summary
 #undef pango_cairo_show_layout
+static Rect playing_label, watched_label, duration_label;
 static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
     if(check_theme_labels && !strncmp(pango_layout_get_text(layout),"Catppuccin Mocha",15)) {
         assert(!pango_layout_is_ellipsized(layout));
+    }
+    if(check_playing_labels) {
+        const char *text=pango_layout_get_text(layout);
+        Rect r={0};int w,h;cairo_get_current_point(cr,&r.x,&r.y);
+        pango_layout_get_pixel_size(layout,&w,&h);r.w=w;r.h=h;
+        if(!strcmp(text,"PLAYING")) {playing_label=r;++playing_labels;}
+        if(!strcmp(text,"WATCHED")) watched_label=r;
+        if(!strcmp(text,"12:34")) duration_label=r;
+        if(!strncmp(text,"Now playing: ",13)) ++playing_footers;
     }
     pango_cairo_show_layout(cr,layout);
 }
 static PangoFontDescription *counted_font_new(void) {font_measurements++;return pango_font_description_new();}
 static bool test_download_progress(const char *id,double *progress) {
     (void)id;if(progress)*progress=0.5;return simulated_download;
+}
+static size_t test_download_summary(double *progress,char *title,size_t cap) {
+    if(progress)*progress=0.5;
+    if(title && cap)title[0]=0;
+    return simulated_download ? 1 : 0;
 }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -1397,7 +1417,127 @@ static void test_disabled_focus(void) {
     ui_destroy(u);config_free(&cfg);
 }
 
+static void test_playing_state(void) {
+    TuiTubeConfig cfg; UiState *u=review_ui(&cfg);
+    ssize_t selected=u->selected_idx; double scroll=u->list_scroll_y;
+    FocusZone focus=u->focus_zone; MediaItem *items=u->list.items;
+    char *detail_title=u->detail_item.title,*detail_description=u->detail_item.description;
+    double detail_scroll=u->desc_scroll_y;
+    UiViewKind view=u->view_kind;bool back=u->can_go_back;
+    SearchFilter filter=u->filter;
+    ui_set_status(u,"Actionable error");
+    ui_set_playback_notice(u,"Autoplay compatibility");
+    ui_set_now_playing(u,1,"video-one","First");
+    ui_set_now_playing(u,2,"video-two","Second");
+    ui_set_now_playing(u,1,"video-three","Automatic");
+    assert(u->playing->session==2 && !strcmp(u->playing->title,"Second"));
+    assert(!strcmp(u->playing->next->title,"Automatic"));
+    ux_render(u);
+    assert(u->selected_idx==selected && u->list_scroll_y==scroll && u->focus_zone==focus);
+    assert(u->list.items==items && !strcmp(u->status_text,"Actionable error"));
+    assert(u->detail_item.title==detail_title && u->detail_item.description==detail_description);
+    assert(u->desc_scroll_y==detail_scroll && u->view_kind==view && u->can_go_back==back);
+    assert(!memcmp(&u->filter,&filter,sizeof(filter)));
+    ui_set_now_playing(u,2,NULL,NULL);
+    assert(u->playing->session==1);
+    ui_set_now_playing(u,1,NULL,NULL);assert(!u->playing);
+    ui_set_status(u,"Launched mpv: Review");
+    ui_set_playback_notice(u,"Autoplay compatibility");
+    assert(!strcmp(u->status_text,"Autoplay compatibility"));
+    ui_set_status(u,"Launched mpv: Review (warning: yt-dlp not found)");
+    ui_set_playback_notice(u,"Autoplay compatibility");
+    assert(strstr(u->status_text,"warning:"));
+    ui_set_now_playing(u,3,"review","A long playing title that must fit at narrow widths");
+    u->list.items[0].watched=true;u->list.items[0].duration_text=tt_strdup("12:34");
+    cfg.dim_watched_videos=true;
+    const int sizes[][4]={{1366,900,96,13},{640,480,36,13},{900,600,36,24}};
+    check_playing_labels=true;
+    for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+        cfg.thumb_size=sizes[i][2];cfg.font_size=sizes[i][3];
+        ui_on_resize(u,sizes[i][0],sizes[i][1]);
+        playing_labels=playing_footers=0;ux_render(u);
+        assert(playing_labels==1 && playing_footers==1);
+        const Rect others[]={watched_label,duration_label};
+        for(size_t j=0;j<2;++j)
+            assert(playing_label.x+playing_label.w<=others[j].x ||
+                   others[j].x+others[j].w<=playing_label.x ||
+                   playing_label.y+playing_label.h<=others[j].y ||
+                   others[j].y+others[j].h<=playing_label.y);
+        assert(u->selected_idx==selected && u->list.items==items);
+    }
+    check_playing_labels=false;
+    ui_destroy(u);config_free(&cfg);
+}
+
+static uint64_t navigated_session;
+static int playing_navigations, browsing_notices;
+static void playing_navigate(void *ctx,uint64_t session) {
+    (void)ctx;navigated_session=session;++playing_navigations;
+}
+static void browsing_notice(void *ctx) {(void)ctx;++browsing_notices;}
+static void test_playing_navigation(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    u->cbs.on_now_playing=playing_navigate;u->cbs.on_browse=browsing_notice;
+    cfg.font_size=24;ui_on_resize(u,640,480);
+    ui_set_now_playing(u,1,"review","Very long current title that needs truncation");
+    simulated_download=true;ux_render(u);simulated_download=false;
+    Layout l;compute_layout(u,&l);assert(rect_inside(l.now_playing,l.status_bar));
+    assert(l.now_playing.w>cfg.font_size*8);
+    double x=l.now_playing.x+10,y=l.now_playing.y+10;
+    assert(hit_test(u,&l,x,y)==HIT_NOW_PLAYING);
+    FocusTarget targets[100];size_t n=focus_targets(u,targets);assert(n<100);
+    assert(targets[n-1].id==HIT_NOW_PLAYING);
+    focus_target(u,targets[n-1]);traverse_focus(u,false);traverse_focus(u,true);
+    assert(u->focus_id==HIT_NOW_PLAYING);
+    ui_on_pointer_button(u,TT_BTN_LEFT,true,false,x,y);assert(!playing_navigations);
+    ui_on_pointer_button(u,TT_BTN_LEFT,false,false,x,y);
+    assert(playing_navigations==1 && navigated_session==1);
+    ui_on_pointer_button(u,TT_BTN_LEFT,true,false,x,y);
+    ui_set_now_playing(u,2,"second","Second");
+    ui_on_pointer_button(u,TT_BTN_LEFT,false,false,x,y);assert(playing_navigations==1);
+    for(size_t i=0;i<2;++i) {
+        xkb_keysym_t key=i?XKB_KEY_space:XKB_KEY_Return;
+        u->focus_id=HIT_NOW_PLAYING;
+        ui_on_key(u,0,key,NULL,true);assert(playing_navigations==(int)i+1);
+        ui_on_key(u,0,key,NULL,false);assert(playing_navigations==(int)i+2);
+    }
+    ui_on_key(u,0,XKB_KEY_space,NULL,true);ui_set_now_playing(u,2,NULL,NULL);
+    ui_on_key(u,0,XKB_KEY_space,NULL,false);assert(playing_navigations==3);
+    u->show_help=true;ui_on_pointer_button(u,TT_BTN_LEFT,true,false,x,y);
+    ui_on_pointer_button(u,TT_BTN_LEFT,false,false,x,y);assert(playing_navigations==3);
+    u->show_help=false;
+    ui_set_now_playing(u,3,"third","Third");
+    u->ctx_menu.open=true;
+    ui_on_pointer_button(u,TT_BTN_LEFT,true,false,x,y);
+    ui_on_pointer_button(u,TT_BTN_LEFT,false,false,x,y);assert(playing_navigations==3);
+    settings_open(u);
+    ui_on_pointer_button(u,TT_BTN_LEFT,true,false,x,y);
+    ui_on_pointer_button(u,TT_BTN_LEFT,false,false,x,y);assert(playing_navigations==3);
+    settings_close(u,true);
+    int notices=browsing_notices;ui_on_pointer_motion(u,20,200);
+    assert(browsing_notices==notices);
+    compute_layout(u,&l);u->ptr_x=l.list_area.x+10;u->ptr_y=l.list_area.y+10;
+    ui_on_pointer_axis(u,0,1);assert(browsing_notices==notices+1);
+    scroll_desc(u,1);assert(browsing_notices==notices+2);
+    /* Automatic presentation keeps overlays and the active region. */
+    set_focus_zone(u,FOCUS_DETAIL);u->focus_id=HIT_ACT_PLAY;u->show_help=true;
+    u->modal_zone=FOCUS_DETAIL;u->modal_focus=HIT_ACT_PLAY;
+    MediaList basic={0};MediaItem row={.kind=ITEM_VIDEO,.id="next",.title="Next"};
+    assert(media_list_append_copy(&basic,&row));ui_present_playing(u,&basic,&row);
+    assert(u->show_help && u->focus_zone==FOCUS_DETAIL && u->modal_zone==FOCUS_DETAIL);
+    u->modal_focus=HIT_DESC_LINK;u->modal_link=0;
+    assert(media_list_append_copy(&basic,&row));ui_present_playing(u,&basic,&row);
+    assert(u->modal_zone==FOCUS_DETAIL && u->modal_focus==HIT_ACT_PLAY);
+    u->focus_zone=FOCUS_LIST;u->focus_id=HIT_NOW_PLAYING;
+    assert(media_list_append_copy(&basic,&row));ui_present_playing(u,&basic,&row);
+    assert(u->focus_id==HIT_NOW_PLAYING);
+    u->show_help=false;ux_render(u);
+    ui_destroy(u);config_free(&cfg);
+}
+
 int main(void) {
+    test_playing_navigation();
+    test_playing_state();
     test_clear_indicator();test_results_indicator();test_hint_ownership();test_hint_bindings();
     test_typing_measurements();test_traversal_composition();test_region_composition();test_disabled_focus();
     test_menu_identity();test_go_composition();

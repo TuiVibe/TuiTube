@@ -90,6 +90,210 @@ static int process_sigmask(int how,const sigset_t *set,sigset_t *old) {
 #undef fork
 #undef waitpid
 
+static void *chapter_test_calloc(size_t n, size_t size) {
+    return alloc_fail ? NULL : calloc(n,size);
+}
+#define calloc chapter_test_calloc
+#include "../src/sponsorblock.c"
+#undef calloc
+
+static void test_observer_pending_sample(void) {
+    int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
+    assert(fcntl(sockets[0],F_SETFL,O_NONBLOCK)==0);
+    PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
+    o->owned=o->connected=true;o->ipc.fd=sockets[0];
+    PlayerPlayback state={0};
+    assert(player_observer_poll(o,&state)==0);
+    assert(player_observer_poll(o,&state)==0);
+    const char *data[]={"\"url\"","\"no\"","[{\"id\":7,\"playing\":true,\"filename\":\"url\"}]",
+        "false","1","\"no\"","\"no\"","2"};
+    for(size_t i=0;i<8;++i) {
+        char reply[512];int n=snprintf(reply,sizeof(reply),
+            "{\"request_id\":%zu,\"error\":\"success\",\"data\":%s}\n",i+OBS_PATH,data[i]);
+        assert(n>0 && write(sockets[1],reply,(size_t)n)==n);
+    }
+    assert(player_observer_poll(o,&state)>0 && state.loaded && state.entry==7);
+    assert(state.queue_valid && state.queue_count==1 && !strcmp(state.path,"url"));
+    assert(player_observer_poll(o,&state)==0);
+    close(sockets[1]);player_observer_destroy(o);
+}
+
+static void test_queue_ipc(void) {
+    int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
+    PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
+    o->owned=true;o->connected=true;o->ipc.fd=sockets[0];
+    o->sample.queue_valid=true;o->sample.queue_count=1;o->sample.entry=7;
+    o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"original");
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    MediaItem item={.kind=ITEM_VIDEO,.title="Quoted \"title\""};strcpy(item.id,"second00001");
+    PlayerQueueCommand cmd={PLAYER_QUEUE_APPEND,7,7,&item,NULL};
+    assert(player_observer_queue(o,&cfg,&cmd));
+    char line[8192];ssize_t n=read(sockets[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
+    yyjson_doc *doc=yyjson_read(line,(size_t)n,0);assert(doc);
+    yyjson_val *root=yyjson_doc_get_root(doc),*args=yyjson_obj_get(root,"command");
+    assert(yyjson_equals_str(yyjson_arr_get(args,0),"get_property"));
+    yyjson_doc_free(doc);
+    char guard[256];snprintf(guard,sizeof(guard),
+        "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":7,\"filename\":\"original\",\"playing\":true}]}",o->queue_request);
+    doc=yyjson_read(guard,strlen(guard),0);assert(doc);
+    assert(observer_reply(o,yyjson_doc_get_root(doc),guard)==0 && o->queue_pending && !o->queue_guard);
+    yyjson_doc_free(doc);assert(observer_flush(o)>=0);
+    n=read(sockets[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
+    doc=yyjson_read(line,(size_t)n,0);assert(doc);
+    root=yyjson_doc_get_root(doc);args=yyjson_obj_get(root,"command");
+    assert(yyjson_equals_str(yyjson_arr_get(args,2),"append"));
+    assert(!strcmp(yyjson_get_str(yyjson_arr_get(args,1)),"https://www.youtube.com/watch?v=second00001"));
+    assert(o->queue_pending && !player_observer_queue(o,&cfg,&cmd));
+    yyjson_doc_free(doc);
+    const char *stale="{\"request_id\":-99,\"error\":\"success\"}";
+    doc=yyjson_read(stale,strlen(stale),0);assert(doc);
+    assert(observer_reply(o,yyjson_doc_get_root(doc),stale)==0 && o->queue_pending);
+    yyjson_doc_free(doc);
+    char reply[128];snprintf(reply,sizeof(reply),"{\"request_id\":%d,\"error\":\"success\"}",o->queue_request);
+    doc=yyjson_read(reply,strlen(reply),0);assert(doc);
+    assert(observer_reply(o,yyjson_doc_get_root(doc),reply)==0 && !o->queue_pending && o->queue_result==1);
+    yyjson_doc_free(doc);
+    cmd.action=PLAYER_QUEUE_TITLE;cmd.title="Initial";
+    assert(player_observer_queue(o,&cfg,&cmd));
+    cmd.current=999;assert(!player_observer_queue(o,&cfg,&cmd));
+    n=read(sockets[1],line,sizeof(line)-1);assert(n>0);
+    snprintf(guard,sizeof(guard),
+        "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":8,\"filename\":\"foreign\",\"playing\":true}]}",o->queue_request);
+    doc=yyjson_read(guard,strlen(guard),0);assert(doc);
+    assert(observer_reply(o,yyjson_doc_get_root(doc),guard)==0 && !o->queue_pending && o->queue_result==-1);
+    assert(o->output_len==0);yyjson_doc_free(doc);
+    close(sockets[1]);player_observer_destroy(o);config_free(&cfg);
+}
+
+static void test_queue_transition_guard(void) {
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    MediaItem item={.kind=ITEM_VIDEO,.id="third000001"};
+    for(int action=0;action<5;++action) {
+        int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
+        PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
+        o->owned=true;o->connected=true;o->ipc.fd=sockets[0];
+        o->sample.entry=7;o->sample.queue_valid=true;o->sample.queue_count=2;
+        o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"first");
+        o->sample.queue[1].id=8;strcpy(o->sample.queue[1].url,"second");
+        PlayerQueueAction kind=action==4 ? PLAYER_QUEUE_TITLE : (PlayerQueueAction)action;
+        PlayerQueueCommand cmd={kind,7,kind==PLAYER_QUEUE_TITLE || kind==PLAYER_QUEUE_REMOVE ? 8 : 7,&item,"Second"};
+        assert(player_observer_queue(o,&cfg,&cmd));
+        char line[1024];assert(read(sockets[1],line,sizeof(line))>0);
+        const char *event="{\"event\":\"start-file\"}";
+        yyjson_doc *doc=yyjson_read(event,strlen(event),0);assert(doc);
+        assert(observer_reply(o,yyjson_doc_get_root(doc),event)==0);yyjson_doc_free(doc);
+        char reply[512];snprintf(reply,sizeof(reply),
+            "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":7,\"filename\":\"first\"},"
+            "{\"id\":%d,\"filename\":\"second\",\"playing\":true}]}",o->queue_request,action==4 ? 9 : 8);
+        doc=yyjson_read(reply,strlen(reply),0);assert(doc);
+        assert(observer_reply(o,yyjson_doc_get_root(doc),reply)==0);yyjson_doc_free(doc);
+        if(action==0) {
+            assert(o->queue_pending && !o->queue_guard && observer_flush(o)>=0);
+            ssize_t n=read(sockets[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
+            doc=yyjson_read(line,(size_t)n,0);assert(doc);
+            yyjson_val *args=yyjson_obj_get(yyjson_doc_get_root(doc),"command");
+            assert(yyjson_equals_str(yyjson_arr_get(args,1),"playlist/1/title"));
+            assert(yyjson_equals_str(yyjson_arr_get(args,2),"Second"));yyjson_doc_free(doc);
+        } else assert(!o->queue_pending && o->queue_result==-1 && !o->output_len);
+        close(sockets[1]);player_observer_destroy(o);
+    }
+    config_free(&cfg);
+}
+
+static void test_queue_endpoint_isolation(void) {
+    int sockets[2][2];
+    PlayerObserver *observers[2];
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    for(size_t i=0;i<2;++i) {
+        assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets[i])==0);
+        observers[i]=calloc(1,sizeof(*observers[i]));assert(observers[i]);
+        PlayerObserver *o=observers[i];
+        o->owned=true;o->connected=true;o->ipc.fd=sockets[i][0];
+        o->sample.entry=7;o->sample.queue_valid=true;o->sample.queue_count=1;
+        o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"original");
+        PlayerQueueCommand cmd={PLAYER_QUEUE_TITLE,7,7,NULL,i ? "Window B" : "Window A"};
+        assert(player_observer_queue(o,&cfg,&cmd));
+        char line[512];assert(read(sockets[i][1],line,sizeof(line))>0);
+    }
+    /* Request and playlist IDs overlap across connections, but outcomes must not. */
+    assert(observers[0]->queue_request==observers[1]->queue_request);
+    for(size_t i=0;i<2;++i) {
+        PlayerObserver *o=observers[i];
+        char reply[256];snprintf(reply,sizeof(reply),
+            "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":%d,\"filename\":\"original\",\"playing\":true}]}",
+            o->queue_request,i ? 7 : 8);
+        yyjson_doc *doc=yyjson_read(reply,strlen(reply),0);assert(doc);
+        assert(observer_reply(o,yyjson_doc_get_root(doc),reply)==0);yyjson_doc_free(doc);
+        if(!i) {
+            assert(o->queue_result==-1 && !o->queue_pending && !o->output_len);
+            assert(observers[1]->queue_pending && observers[1]->queue_guard);
+        } else {
+            assert(o->queue_pending && !o->queue_guard && observer_flush(o)>=0);
+            char line[512];ssize_t n=read(sockets[i][1],line,sizeof(line)-1);assert(n>0);line[n]=0;
+            doc=yyjson_read(line,(size_t)n,0);assert(doc);
+            yyjson_val *args=yyjson_obj_get(yyjson_doc_get_root(doc),"command");
+            assert(yyjson_equals_str(yyjson_arr_get(args,2),"Window B"));yyjson_doc_free(doc);
+            snprintf(reply,sizeof(reply),"{\"request_id\":%d,\"error\":\"success\"}",o->queue_request);
+            doc=yyjson_read(reply,strlen(reply),0);assert(doc);
+            assert(observer_reply(o,yyjson_doc_get_root(doc),reply)==0);yyjson_doc_free(doc);
+            assert(o->queue_result==1 && !o->queue_pending && observers[0]->queue_result==-1);
+        }
+    }
+    for(size_t i=0;i<2;++i) {close(sockets[i][1]);player_observer_destroy(observers[i]);}
+    config_free(&cfg);
+}
+
+static void test_queue_partial_writes(void) {
+    int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
+    int size=1024;assert(setsockopt(sockets[0],SOL_SOCKET,SO_SNDBUF,&size,sizeof(size))==0);
+    assert(fcntl(sockets[0],F_SETFL,O_NONBLOCK)==0);
+    assert(fcntl(sockets[1],F_SETFL,O_NONBLOCK)==0);
+    PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
+    o->connected=true;o->ipc.fd=sockets[0];
+    memset(o->output,'x',sizeof(o->output));o->output_len=sizeof(o->output);
+    assert(observer_flush(o)==0 && o->sent>0 && o->sent<o->output_len);
+    size_t received=0;char buffer[8192];
+    for(int i=0;i<20 && received<sizeof(o->output);++i) {
+        ssize_t n=read(sockets[1],buffer,sizeof(buffer));
+        if(n>0) {for(ssize_t j=0;j<n;++j)assert(buffer[j]=='x');received+=(size_t)n;}
+        assert(observer_flush(o)>=0);
+    }
+    assert(received==sizeof(o->output) && !o->output_len);
+    close(sockets[1]);assert(observer_read(o)==-1);player_observer_destroy(o);
+}
+static void test_ipc_chapter_serialization(void) {
+    PlayerObserver *o=calloc(1,sizeof(*o));assert(o);o->owned=true;o->sample.entry=7;
+    SponsorSegments *segments=calloc(1,sizeof(*segments)+sizeof(SponsorSegment));assert(segments);
+    segments->count=1;segments->segments[0]=(SponsorSegment){.start=10,.end=20};
+    o->chapter_segments=segments;o->chapter_entry=7;o->chapter_duration=60;
+    const char *input="[{\"time\":0,\"title\":\"Creator\"},{\"time\":15,\"title\":\"Interior\"},{\"time\":30,\"title\":\"Content\"}]";
+    yyjson_doc *doc=yyjson_read(input,strlen(input),0);assert(doc);
+    observer_chapter_reply(o,yyjson_doc_get_root(doc));yyjson_doc_free(doc);
+    assert(o->chapter_command);
+    doc=yyjson_read(o->chapter_command,strlen(o->chapter_command),0);assert(doc);
+    yyjson_val *args=yyjson_obj_get(yyjson_doc_get_root(doc),"command"),*rows=yyjson_arr_get(args,2);
+    const double expected[]={0,10,15,20,30};assert(yyjson_arr_size(rows)==5);
+    for(size_t i=0;i<5;++i)assert(yyjson_get_num(yyjson_obj_get(yyjson_arr_get(rows,i),"time"))==expected[i]);
+    assert(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows,1),"title"),"SponsorBlock segment start (ttsb1)"));
+    assert(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows,2),"title"),"Interior"));
+    assert(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows,3),"title"),"SponsorBlock segment end (ttsb1)"));
+    yyjson_doc_free(doc);o->output_len=0;
+    char reply[128];snprintf(reply,sizeof(reply),"{\"request_id\":%d,\"data\":[{\"id\":8,\"playing\":true}]}",o->chapter_guard_request);
+    doc=yyjson_read(reply,strlen(reply),0);assert(doc);
+    observer_reply(o,yyjson_doc_get_root(doc),reply);assert(!o->output_len && !o->chapter_command);
+    yyjson_doc_free(doc);player_observer_destroy(o);free(segments);
+}
+
+static void test_chapter_allocation_failure(void) {
+    SponsorSegments *segments=calloc(1,sizeof(*segments)+sizeof(SponsorSegment));assert(segments);
+    segments->count=1;segments->segments[0]=(SponsorSegment){.start=10,.end=20};
+    SponsorChapter chapters[]={{0,"Creator"},{15,"Interior"}};size_t count=123;
+    alloc_fail=true;
+    assert(!sponsorblock_merge_chapters(segments,60,chapters,2,&count) && !count);
+    alloc_fail=false;
+    assert(chapters[1].time==15 && !strcmp(chapters[1].title,"Interior"));free(segments);
+}
+
 typedef struct { const char *const *argv; int index; } Owner;
 static void *capture_owner(void *arg) {
     Owner *owner=arg; owner_index=owner->index;
@@ -187,6 +391,13 @@ int main(int argc,char **argv) {
     char *copy_env=tt_strdup(getenv("TT_COPY_FAIL"));
     char *download_env=tt_strdup(getenv("TT_DOWNLOAD_FAIL"));
     unsetenv("TT_COPY_FAIL");unsetenv("TT_DOWNLOAD_FAIL");
+    test_observer_pending_sample();
+    test_queue_ipc();
+    test_queue_transition_guard();
+    test_queue_endpoint_isolation();
+    test_queue_partial_writes();
+    test_chapter_allocation_failure();
+    test_ipc_chapter_serialization();
     alarm(60);
     pid_t child=fork();assert(child>=0);
     if (!child) _exit(0);

@@ -2294,6 +2294,14 @@ static void test_sponsorblock_segments(void) {
     assert(!sponsorblock_parse("[", 1, id));
 }
 
+static void test_queue_versions(void) {
+    const char *yes[] = {"mpv 0.42.0", "mpv v0.42.0", "mpv 0.43.1", "mpv 1.0.0", "mpv 0.42.0+packaged"};
+    const char *no[] = {NULL, "", "mpv 0.41.0", "mpv 0.42", "mpv 0.42.0rc1", "mpv 0.42.0-rc1",
+        "mpv 0.42.0-dev", "mpv 0.42.0-git", "mpv 999999999999999999999.0.0", "other 1.0.0", "mpv .42.0"};
+    for (size_t i = 0; i < sizeof(yes)/sizeof(*yes); ++i) assert(player_queue_version_supported(yes[i]));
+    for (size_t i = 0; i < sizeof(no)/sizeof(*no); ++i) assert(!player_queue_version_supported(no[i]));
+}
+
 static void test_sponsorblock_chapters(void) {
     const char *json = "[{\"videoID\":\"dQw4w9WgXcQ\",\"segments\":["
         "{\"category\":\"sponsor\",\"actionType\":\"skip\",\"segment\":[10,20]},"
@@ -2604,9 +2612,10 @@ static void test_player_autoplay_observer(void) {
     assert(player_observer_poll(obs, &sample) == 0);
     const char *start =
         "{\"event\":\"start-file\",\"playlist_entry_id\":7}\n"
+        "{\"request_id\":18,\"data\":\"mpv 0.42.0\"}\n"
         "{\"request_id\":2,\"data\":\"https://www.youtube.com/watch?v=current0001\"}\n"
         "{\"request_id\":3,\"data\":\"no\"}\n"
-        "{\"request_id\":4,\"data\":[{\"playing\":true,\"id\":7}]}\n"
+        "{\"request_id\":4,\"data\":[{\"playing\":true,\"id\":7,\"filename\":\"https://www.youtube.com/watch?v=current0001\",\"title\":\"Current\"}]}\n"
         "{\"request_id\":5,\"data\":true}\n"
         "{\"request_id\":6,\"data\":1}\n"
         "{\"request_id\":7,\"data\":\"no\"}\n"
@@ -2616,8 +2625,15 @@ static void test_player_autoplay_observer(void) {
     assert(write(peer, start, strlen(start)) == (ssize_t)strlen(start));
     assert(player_observer_poll(obs, &sample) == 0);
     assert(write(peer, end, strlen(end)) == (ssize_t)strlen(end));
+    /* A transition invalidates even the initial sample. Read a fresh cycle. */
+    assert(player_observer_poll(obs, &sample) == 0);
+    assert(player_observer_poll(obs, &sample) == 0);
+    const char *stable = strchr(start, '\n') + 1;
+    assert(write(peer, stable, strlen(stable)) == (ssize_t)strlen(stable));
+    assert(write(peer, end, strlen(end)) == (ssize_t)strlen(end));
     assert(player_observer_poll(obs, &sample) == 1);
     assert(sample.entry == 7 && sample.eof && sample.loaded && sample.single);
+    assert(sample.version_known && sample.version_supported && sample.queue_valid && sample.queue_count == 1);
     assert(strcmp(sample.keep_open, "no") == 0);
     close(peer);
     assert(player_observer_poll(obs, &sample) == -1);
@@ -5015,6 +5031,7 @@ int main(void) {
     RUN_TEST(test_sponsorblock_segments);
     RUN_TEST(test_sponsorblock_bindings);
     RUN_TEST(test_sponsorblock_chapters);
+    RUN_TEST(test_queue_versions);
     RUN_TEST(test_autoplay_target);
     RUN_TEST(test_mpv_auto_import_config);
     RUN_TEST(test_autoplay_preference);

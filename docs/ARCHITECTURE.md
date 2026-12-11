@@ -81,6 +81,58 @@ buffers, and the existing autoplay visited-ID/reuse-load limits. Download comple
 consumption clears the slot and closes its pipe/process handles. SponsorBlock HTTP
 responses remain capped at 1 MiB, with existing segment and chapter validation.
 
+## Owned playback queues and UI snapshots
+
+Each explicitly launched single-video session selects native queue mode only
+for a recognized running mpv release >=0.42.0 and an acknowledged, identity-guarded
+playlist title probe. Version detection is cached per connection. Detection/probe
+has a 2500 ms deadline; older/unknown or title-incompatible players retain the
+replacement autoplay state machine. Queue mode never switches to replacement
+following a title failure: it stops extension and preserves retained entries.
+
+Host and IPC snapshots include a bounded ordered list of positive entry IDs,
+URLs and titles, separate from loaded/current identity and loop guards. Append,
+title, remove and late-EOF advance use separate acknowledgements from SponsorBlock.
+Title writes verify their target entry even if EOF changes the playing position;
+transport mutations still require the expected current entry. During loading,
+an unchanged owned queue keeps observation alive while Now playing stays clear.
+The controller owns up to 41 MediaItem snapshots, retains the 40-forward-load and
+reuse guards, requests only the tail's designated successor, and confirms loaded
+ID plus URL before publishing history or current state. Replays preserve the
+forward path. Foreign queue mutations relinquish control. Autoplay off cancels
+work and removes only an owned unplayed tail, preserving played history. Extension
+suppression after a title failure does not suppress that cleanup. Removal waits
+for outstanding mutations, verifies entry identity, and records attempted tails
+to avoid repeated failed commands. Terminal/empty successor requests and extension
+failures restore the saved keep-open value after owned mutations settle; retained
+queues remain observable and navigable.
+
+UI now-playing state owns copies keyed by explicit launch sequence; automatic
+transitions update the same session. All publication runs on the main/host thread
+and updates browsing only for the transient session-bound video presentation.
+Explicit Now playing navigation pushes a snapshot once; confirmed automatic
+advancement replaces the destination without pushing. Matching explicit launches
+and unambiguous owned current-video routes may bind; other browsing stays static.
+Selection, user scrolling, paging, links, destination navigation and Back detach.
+No follow identity is persisted in NavStack or configuration.
+
+Owned presentation uses JOB_NEXT's video-first layout, independently of autoplay
+and external import. Staged current metadata replaces obsolete recommendations
+only after submission succeeds. Session, positive entry, video, epoch, list/detail
+generations and a fresh owned loaded sample guard acceptance. Standalone IPC
+validation waits for completion through the regular playback poll; callbacks and
+HTTP ingress do not consume competing samples. One latest explicit intent and
+one owned result envelope (including NULL failure completions) wait for validation.
+Route binding waits for every candidate in its route-scoped round, so a pending
+second window cannot produce an early binding. Host callbacks may provide a fresh
+synchronous sample through the same dispatch path. Detachment cancels
+pending presentation, including selection races. Fetch failures retain the basic
+row and Retry refreshes the bound confirmed identity without transport/history
+side effects. Automatic presentation preserves overlays and focus regions.
+Polling continues while
+owned playback can be displayed, even with autoplay disabled. Removal/disconnect
+clears the session and releases retained metadata.
+
 The shared chapter merger borrows creator title storage and allocates synthetic
 paired labels in the result allocation. Both serializers must call
 `sponsorblock_chapters_destroy` after consuming it, while keeping creator input

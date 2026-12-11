@@ -45,6 +45,8 @@ typedef struct {
     void (*on_clear_cache)(void *ctx);
     void (*on_request_thumb)(void *ctx, const char *key, const char *url);
     void (*on_navigate_back)(void *ctx);
+    void (*on_now_playing)(void *ctx, uint64_t session);
+    void (*on_browse)(void *ctx);
     void (*on_retry)(void *ctx);
     void (*on_switch_channel_tab)(void *ctx, bool live_tab);
 } UiCallbacks;
@@ -56,8 +58,14 @@ void ui_destroy(UiState *ui);
 
 void ui_reload_font(UiState *ui);
 
+/* Copies metadata; NULL id clears only this session. Launch sequence determines
+   footer priority, independently of automatic transitions. */
+void ui_set_now_playing(UiState *ui, uint64_t session, const char *id, const char *title);
+void ui_set_playback_notice(UiState *ui, const char *notice);
 void ui_set_status(UiState *ui, const char *fmt, ...);
 void ui_set_list(UiState *ui, MediaList *new_list, bool append);
+/* Automatic navigation presentation preserves overlays and focus region. */
+void ui_present_playing(UiState *ui, MediaList *list, const MediaItem *detail);
 void ui_set_detail_item(UiState *ui, const MediaItem *detail);
 bool ui_set_detail_original_title(UiState *ui, const char *video_id, const char *title);
 void ui_mark_video_watched(UiState *ui, const char *video_id);

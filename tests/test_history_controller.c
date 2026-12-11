@@ -67,6 +67,10 @@ bool http_post_json(CURL *c,const char *url,const char *body,const char *const *
 }
 void http_response_free(HttpResponse *r) {free(r->data);}
 void wayland_request_redraw(WaylandApp *w) {(void)w;}
+void ui_set_playback_notice(UiState *u, const char *s) {(void)u;(void)s;}
+void ui_set_now_playing(UiState *u, uint64_t session, const char *id, const char *title) {
+    (void)u; (void)session; (void)id; (void)title;
+}
 void ui_set_status(UiState *u,const char *fmt,...) {
     va_list a;va_start(a,fmt);vsnprintf(u->status,sizeof(u->status),fmt,a);va_end(a);
 }
@@ -241,4 +245,8 @@ int main(void) {
     free(a.last_browse_id);free(a.last_browse_params);free(a.last_next_video_id);free(a.last_heading);
     regression_remove_dir(directory);
     return 0;
+}
+
+void ui_present_playing(UiState *u, MediaList *list, const MediaItem *detail) {
+    ui_set_list(u, list, false); if (detail) ui_set_detail_item(u, detail);
 }
