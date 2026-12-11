@@ -770,7 +770,7 @@ static void host_sponsor_markers(void *ctx, const SponsorSegments *segments, dou
         }
         free(rows);
         free(values);
-        free(merged);
+        sponsorblock_chapters_destroy(merged);
     }
     mpv_free_node_contents(&source);
 }

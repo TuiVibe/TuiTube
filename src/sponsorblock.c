@@ -117,49 +117,73 @@ static bool creator_sponsor_chapter(const char *title) {
     return false;
 }
 
+/* Deliberately exact: markers from other scripts remain creator-owned. */
+static bool generated_chapter(const char *title) {
+    if (!title) return false;
+    const char *p;
+    const char *start = "SponsorBlock segment start (ttsb";
+    const char *end = "SponsorBlock segment end (ttsb";
+    if (!strncmp(title, start, strlen(start))) p = title + strlen(start);
+    else if (!strncmp(title, end, strlen(end))) p = title + strlen(end);
+    else return false;
+    if (*p < '1' || *p > '9') return false;
+    unsigned id = 0;
+    do {
+        if (id > 2048) return false;
+        id = id * 10 + (unsigned)(*p++ - '0');
+    } while (g_ascii_isdigit(*p));
+    return id <= 2048 && !strcmp(p, ")");
+}
+
+void sponsorblock_chapters_destroy(SponsorChapter *chapters) {
+    free(chapters);
+}
+
 SponsorChapter *sponsorblock_merge_chapters(const SponsorSegments *segments, double duration,
                                            const SponsorChapter *chapters, size_t count,
                                            size_t *merged_count) {
+    if (!merged_count) return NULL;
     *merged_count = 0;
     if (!segments || !segments->count || !isfinite(duration) || duration <= 0 ||
-        count > 2048 || segments->count > 2048)
-        return NULL;
-
-    SponsorChapter *merged = calloc(count + 2 * segments->count, sizeof(*merged));
+        count > 2048 || segments->count > 2048 || (count && !chapters)) return NULL;
+    size_t capacity = count + 2 * segments->count;
+    SponsorChapter *merged = calloc(1, capacity * sizeof(*merged) + 2 * segments->count * 64);
     if (!merged) return NULL;
+    char *labels = (char *)(merged + capacity);
+    size_t creators = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!isfinite(chapters[i].time)) {
+        if (!isfinite(chapters[i].time) || chapters[i].time < 0 || chapters[i].time > duration) {
             free(merged);
             return NULL;
         }
-        merged[i] = chapters[i];
+        if (!generated_chapter(chapters[i].title)) merged[creators++] = chapters[i];
     }
-    qsort(merged, count, sizeof(*merged), compare_chapters);
-
-    size_t used = count;
+    qsort(merged, creators, sizeof(*merged), compare_chapters);
+    size_t used = creators;
     for (size_t i = 0; i < segments->count; i++) {
-        const SponsorSegment *segment = &segments->segments[i];
-        double start = segment->start, end = fmin(segment->end, duration);
-        if (start >= end) continue;
-        bool start_free = true, end_free = end < duration, author_marked = false;
-        for (size_t j = 0; j < count; j++) {
-            double time = merged[j].time;
-            double next = j + 1 < count ? merged[j + 1].time : duration;
-            if (fabs(time - start) <= 1) start_free = false;
-            if (fabs(time - end) <= 1) end_free = false;
-            if (time < end && start < next && creator_sponsor_chapter(merged[j].title))
-                author_marked = true;
+        double start = segments->segments[i].start, end = segments->segments[i].end;
+        if (!isfinite(start) || !isfinite(end) || start < 0 || end > duration || start >= end) {
+            free(merged);
+            return NULL;
         }
-        if (author_marked) continue;
-        /* uosc treats any chapter starting with "Sponsor" as an ad range. */
-        if (start_free) merged[used++] = (SponsorChapter){start, "Ad break start"};
-        if (end_free) merged[used++] = (SponsorChapter){end, "Ad break end"};
+        bool collision = false;
+        for (size_t j = 0; j < creators; j++) {
+            double time = merged[j].time;
+            double next = j + 1 < creators ? merged[j + 1].time : duration;
+            if (fabs(time - start) <= 1 || fabs(time - end) <= 1 ||
+                (time < end && start < next && creator_sponsor_chapter(merged[j].title)))
+                collision = true;
+        }
+        /* mpv 0.42 silently drops chapters at duration (live IPC readback).
+           Suppress both endpoints rather than publish an open-ended range. */
+        if (collision || end == duration) continue;
+        char *a = labels + i * 128, *b = a + 64;
+        snprintf(a, 64, "SponsorBlock segment start (ttsb%zu)", i + 1);
+        snprintf(b, 64, "SponsorBlock segment end (ttsb%zu)", i + 1);
+        merged[used++] = (SponsorChapter){start, a};
+        merged[used++] = (SponsorChapter){end, b};
     }
-
-    if (used == count) {
-        free(merged);
-        return NULL;
-    }
+    if (used == creators) { free(merged); return NULL; }
     qsort(merged, used, sizeof(*merged), compare_chapters);
     *merged_count = used;
     return merged;

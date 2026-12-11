@@ -422,3 +422,14 @@ SponsorBlock covers single videos started from the standalone app or the F12
 overlay, including independent mpv windows and autoplay successors. Keep the
 originating app or plugin host running. The feature is scoped to mpv playback
 of individual YouTube videos.
+
+SponsorBlock publishes matched `SponsorBlock segment start (ttsbN)` and
+`SponsorBlock segment end (ttsbN)` chapters. Stock mpv exposes both navigation
+points. Optional uosc colors the exact interval when `ads` is enabled in its
+`chapter_ranges`; TuiTube does not change that setting or user colors. Creator
+chapters keep their labels/timestamps, including chapters inside a segment.
+If either boundary is within one second of a creator chapter, the whole synthetic
+pair is omitted. Existing creator sponsor chapters also suppress overlapping
+pairs. These display limitations do not change exact SponsorBlock skip ranges.
+mpv 0.42 silently drops chapter points at the exact duration, so a segment ending
+there also omits its whole display pair; skipping still reaches the exact end.

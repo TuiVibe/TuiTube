@@ -26,7 +26,9 @@ typedef struct {
     const char *title;
 } SponsorChapter;
 
-/* Titles in the returned array borrow storage from the input or string literals. */
+/* Creator titles borrow input storage. Generated titles live in the same
+   allocation as the result, including across sorting; destroy with this helper. */
+void sponsorblock_chapters_destroy(SponsorChapter *chapters);
 SponsorChapter *sponsorblock_merge_chapters(const SponsorSegments *segments, double duration,
                                            const SponsorChapter *chapters, size_t count,
                                            size_t *merged_count);

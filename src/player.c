@@ -3064,7 +3064,7 @@ static void observer_chapter_reply(PlayerObserver *obs, yyjson_val *data) {
         free(encoded);
         yyjson_mut_doc_free(doc);
     }
-    free(merged);
+    sponsorblock_chapters_destroy(merged);
     free(chapters);
 }
 

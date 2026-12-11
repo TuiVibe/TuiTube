@@ -80,3 +80,11 @@ and explicit reset), 500 history entries, eight download slots, fixed observer I
 buffers, and the existing autoplay visited-ID/reuse-load limits. Download completion
 consumption clears the slot and closes its pipe/process handles. SponsorBlock HTTP
 responses remain capped at 1 MiB, with existing segment and chapter validation.
+
+The shared chapter merger borrows creator title storage and allocates synthetic
+paired labels in the result allocation. Both serializers must call
+`sponsorblock_chapters_destroy` after consuming it, while keeping creator input
+storage alive. Exact TuiTube labels are stripped on republication. Boundary
+collisions suppress complete pairs; creator chapter times and labels remain
+unchanged. uosc recognizes paired alphanumeric IDs before its sponsor heuristic;
+color is optional presentation, independent of skip behavior.
