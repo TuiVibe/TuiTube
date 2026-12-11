@@ -56,8 +56,11 @@ jobs:
             echo "Error: release tag is empty" >&2
             exit 1
           fi
+          # make test can rebuild the Windows executable; retain the release
+          # version for every make invocation, including version.h regeneration.
+          export TT_VERSION="$TAG"
           make lint
-          make release TT_VERSION="$TAG"
+          make release
           make test
           ./tuitube --help
           for binary in ./tuitube ./tuitube.so; do
@@ -127,11 +130,15 @@ jobs:
             echo "Error: release tag is empty" >&2
             exit 1
           fi
+          # make test can rebuild the Windows executable; retain the release
+          # version for every make invocation, including version.h regeneration.
+          export TT_VERSION="$TAG"
           make lint
-          make release TT_VERSION="$TAG"
+          make release
           make test
           ./tuitube.exe --help
-          test "$(./tuitube.exe --version)" = "TuiTube $TAG"
+          # Native Windows stdout uses CRLF; normalize it for Bash comparisons.
+          test "$(./tuitube.exe --version | tr -d '\r')" = "TuiTube $TAG"
 
       # Mirrors the POSIX half: gate the publish job on the hermetic installer
       # suite instead of hoping parallel CI finishes red before assets upload.
@@ -254,8 +261,8 @@ jobs:
           mkdir -p dist/windows-verify
           bsdtar -xf dist/tuitube-windows-x64.zip -C dist/windows-verify
           bsdtar -xf dist/tuitube-windows-x64-bundled.zip -C dist/windows-verify
-          test "$(dist/windows-verify/tuitube-windows-x64/tuitube.exe --version)" = "TuiTube $TAG"
-          test "$(dist/windows-verify/tuitube-windows-x64-bundled/tuitube.exe --version)" = "TuiTube $TAG"
+          test "$(dist/windows-verify/tuitube-windows-x64/tuitube.exe --version | tr -d '\r')" = "TuiTube $TAG"
+          test "$(dist/windows-verify/tuitube-windows-x64-bundled/tuitube.exe --version | tr -d '\r')" = "TuiTube $TAG"
 
       - name: Verify installed mpv plugins on Windows
         shell: powershell

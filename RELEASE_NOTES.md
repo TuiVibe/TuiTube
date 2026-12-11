@@ -10,6 +10,18 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.2.0
+
+- **Navigable autoplay queues.** Compatible mpv 0.42+ releases retain titled videos for Previous/Next and playlist selection, following YouTube's designated Up next with up to 41 entries. Turning Autoplay off removes only an unplayed prefetched tail and keeps played history available. Older or incompatible players retain replacement autoplay.
+- **Now Playing without losing your place.** The footer opens the current video's details and recommendations without restarting playback, and results show a separate **PLAYING** badge. The video view can follow confirmed playback even with Autoplay off; browsing elsewhere suspends following, and Back restores your previous view.
+- **Better SponsorBlock chapter ranges.** Paired chapter markers expose segment boundaries in mpv and support optional uosc range coloring while preserving creator chapters. Boundary collisions omit the display pair without changing exact skip ranges.
+- **More preferences in Settings.** Adjust Shorts and members-only visibility, original titles and descriptions, HDR, player-window reuse, feed age, and videos per channel without editing JSON. These preferences apply after Save; Cancel discards them.
+- **Keyboard navigation throughout the app.** Use Tab and Shift+Tab to visit visible controls, results, detail actions, and description links. F6 and Shift+F6 cycle Search, Results, and Detail; Shift+F10 opens the item menu. Focus indicators and contextual hints make the current target clearer, and configured bindings retain priority.
+- **Catppuccin Mocha theme.** Choose the new dark palette with its Mauve accent in Settings, or set `"theme": "catppuccin-mocha"`. Dark remains the default.
+- **More reliable browsing and saved data.** Back restores search filters, failed Favorites saves preserve existing data and views, and rejected or failed background requests report errors instead of leaving loading indicators active.
+- **Safer Settings and mpv interaction.** Settings clicks follow resized windows, and the mpv overlay prevents overlapping uosc controls from intercepting clicks while visible. Search composition is committed before default F6 navigation.
+- **Clipboard, subprocess, and Windows fixes.** Copy and download failures are reported more accurately, child exit statuses are preserved, Windows title bars use the app icon, and oversized Windows installer menu input prompts again instead of terminating installation.
+
 ### What's New in v0.1.8
 
 - **Select and copy detail text.** Drag across a video title or description, then use **Copy selection** or `Ctrl+C`. Selection supports wrapped text and Unicode, including CJK and right-to-left text.
