@@ -52,7 +52,7 @@ preferences below apply only after a successful save. Cancel discards these stag
 values; Back from confirmation keeps them for further editing.
 
 UI Scale offers Auto and 0.5–3.0 in quarter steps. A hand-entered scale stays as
-written until you adjust the row. Theme offers **Dark**, **Light**, and **Yuuka**.
+written until you adjust the row. Theme offers **Dark**, **Light**, **Yuuka**, and **Catppuccin Mocha**.
 A configuration with `"theme": "custom"` shows **Custom** as read-only. Set the
 custom theme and its `theme_path` in `tuitube.json`. If the theme file cannot be
 loaded at startup, TuiTube uses Dark colors and keeps the Custom setting.
@@ -223,7 +223,7 @@ retain their loaded preferences.
 
 | Key | Type | Default | Valid Values / Clamping | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `theme` (**Theme**) | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
+| `theme` (**Theme**) | `string` | `"dark"` | `"dark"`, `"light"`, `"yuuka"`, `"catppuccin-mocha"`, `"custom"` | `"custom"` loads colors from `theme_path` (falls back to `"dark"` on error). |
 | `scale` (**UI Scale**) | `number` | `0.0` | `0.0` (auto) or `0.5`–`3.0` (parsed up to `8.0`, clamped by UI scale to `[0.5, 3.0]`) | `0.0` uses compositor/DPI scaling (`1.0` fallback). |
 | `font_size` (**Font Size**) | `integer` | `13` | Clamped `[8, 48]` | Base UI font size in logical pixels. |
 | `thumb_size` (**Thumbnail Size**) | `integer` | `72` | Clamped `[36, 240]` | Thumbnail row height in logical pixels (16:9 width derived automatically). |
@@ -330,6 +330,11 @@ By default, video titles and the selected video's description use the uploader's
 - Set `"original_titles": false` to explicitly opt back into locale-translated titles/descriptions and avoid the extra lookups. Already-resolved or history-persisted originals are then ignored (not displayed) everywhere, and description links stay clickable on the localized text.
 
 ---
+
+For the built-in **Catppuccin Mocha** palette, set `"theme": "catppuccin-mocha"`
+or choose it in Settings. It uses the [official Mocha colors](https://github.com/catppuccin/palette)
+with a Mauve accent for selection and primary actions. No `theme_path` is required;
+Dark remains the default.
 
 ## 5. Custom Themes (`theme_path` + `"theme": "custom"`)
 

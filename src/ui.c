@@ -3068,12 +3068,21 @@ static bool settings_row_locked(const SettingsPanel *s, int row) {
     return (row == ROW_THEME && s->theme_locked) || (row == ROW_CODEC && s->codec_locked);
 }
 
+static const char *const settings_themes[] = {"dark", "light", "yuuka", "catppuccin-mocha", "custom"};
+static const char *const settings_theme_labels[] = {"Dark", "Light", "Yuuka", "Catppuccin Mocha", "Custom"};
+enum {
+    SETTINGS_THEME_COUNT = sizeof(settings_themes) / sizeof(settings_themes[0]),
+    SETTINGS_BUILTIN_THEME_COUNT = SETTINGS_THEME_COUNT - 1 /* Custom stays read-only. */
+};
+_Static_assert(SETTINGS_THEME_COUNT == sizeof(settings_theme_labels) / sizeof(settings_theme_labels[0]),
+               "Theme identifiers and labels must stay aligned");
+
 static int settings_option_count(const SettingsPanel *s, int row) {
     if (settings_row_locked(s, row)) return 0;
     switch (row) {
         case ROW_FEED_AGE: return 7;
         case ROW_SCALE: return 12;
-        case ROW_THEME: return 3;
+        case ROW_THEME: return SETTINGS_BUILTIN_THEME_COUNT;
         case ROW_QUALITY: return SETTINGS_QUALITY_COUNT;
         case ROW_CODEC: return 4;
         case ROW_SPONSOR: return 3;
@@ -3089,11 +3098,8 @@ static double settings_scale_option(int option) {
     return option ? (option + 1) * 0.25 : 0.0;
 }
 
-static const char *const settings_themes[] = {"dark", "light", "yuuka", "custom"};
-static const char *const settings_theme_labels[] = {"Dark", "Light", "Yuuka", "Custom"};
-
 static int settings_theme_index(const char *name) {
-    for (int i = 0; name && i < 4; i++) {
+    for (int i = 0; name && i < SETTINGS_THEME_COUNT; i++) {
         if (tt_strcasecmp(name, settings_themes[i]) == 0) return i;
     }
     return -1;
@@ -3349,6 +3355,25 @@ static void settings_button(cairo_t *cr, const UiState *ui, const SettingsLayout
                        l->text_scale, enabled && (focused || primary), PANGO_ALIGN_CENTER);
 }
 
+/* Fit theme labels and the closed control caption using the current font. */
+static double settings_theme_text_scale(const UiState *ui, const SettingsLayout *l,
+                                        Rect box, const char *caption) {
+    PangoLayout *text = pango_layout_new(pango_layout_get_context(ui->measure_pl));
+    double scale = l->text_scale;
+    double available = fmax(1.0, box.w - 8.0);
+    for (;;) {
+        settings_style_text(text, ui, caption, box.w, scale, true);
+        pango_layout_set_width(text, -1);
+        int width;
+        pango_layout_get_pixel_size(text, &width, NULL);
+        if (width <= available || ui->cfg->font_size * scale <= 1.0) break;
+        // Hinting can change glyph widths in steps; remeasure after shrinking.
+        scale *= available / width;
+    }
+    g_object_unref(text);
+    return scale;
+}
+
 static void render_settings_dropdown(UiState *ui, cairo_t *cr, const SettingsLayout *l) {
     SettingsPanel *s = &ui->settings;
     SettingsDropdown menu = settings_dropdown_layout(s, l);
@@ -3379,7 +3404,12 @@ static void render_settings_dropdown(UiState *ui, cairo_t *cr, const SettingsLay
         } else {
             settings_value_text(value, s->focus, label, sizeof(label));
         }
-        settings_button(cr, ui, l, settings_option_rect(&menu, i), label, s->option == choice, true, false);
+        Rect option = settings_option_rect(&menu, i);
+        SettingsLayout option_style = *l;
+        if (s->focus == ROW_THEME) {
+            option_style.text_scale = settings_theme_text_scale(ui, l, option, label);
+        }
+        settings_button(cr, ui, &option_style, option, label, s->option == choice, true, false);
     }
     if (menu.visible < count) {
         double thumb = menu.box.h * menu.visible / count;
@@ -3482,7 +3512,9 @@ static void render_settings(UiState *ui, cairo_t *cr) {
                     snprintf(caption, sizeof(caption), "%s  %s", value,
                              dropdown_open ? "▴" : "▾");
                 }
-                settings_button(cr, ui, &l, box, caption, focus && !dropdown_open, !locked, false);
+                SettingsLayout value_style = l;
+                if (i == ROW_THEME) value_style.text_scale = settings_theme_text_scale(ui, &l, box, caption);
+                settings_button(cr, ui, &value_style, box, caption, focus && !dropdown_open, !locked, false);
                 if (modified & (1u << i)) {
                     draw_rounded_rect(cr, reset, 5.0);
                     set_cairo_color(cr, t->elem_normal.bg, 1.0);

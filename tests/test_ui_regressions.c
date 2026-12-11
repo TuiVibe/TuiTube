@@ -9,10 +9,13 @@ static void review_quit(WaylandApp *wl) {(void)wl;quits++;}
 #define wayland_request_quit review_quit
 static int font_measurements;
 static bool simulated_download;
+static bool check_theme_labels;
+static void checked_show_layout(cairo_t *, PangoLayout *);
 static PangoFontDescription *counted_font_new(void);
 static bool test_download_progress(const char *, double *);
 #define pango_font_description_new counted_font_new
 #define player_get_download_progress test_download_progress
+#define pango_cairo_show_layout checked_show_layout
 bool test_wayland_clipboard_copy(WaylandApp *, const char *);
 void test_wayland_request_redraw(WaylandApp *);
 void test_wayland_set_cursor(WaylandApp *, TtCursorShape);
@@ -32,6 +35,13 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef wayland_request_quit
 #undef pango_font_description_new
 #undef player_get_download_progress
+#undef pango_cairo_show_layout
+static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
+    if(check_theme_labels && !strncmp(pango_layout_get_text(layout),"Catppuccin Mocha",15)) {
+        assert(!pango_layout_is_ellipsized(layout));
+    }
+    pango_cairo_show_layout(cr,layout);
+}
 static PangoFontDescription *counted_font_new(void) {font_measurements++;return pango_font_description_new();}
 static bool test_download_progress(const char *id,double *progress) {
     (void)id;if(progress)*progress=0.5;return simulated_download;
@@ -529,6 +539,100 @@ static void test_settings_pending_preferences(void) {
     assert(unlink(path)==0 && unlink(lock)==0);free(path);free(lock);regression_remove_dir(dir);
 }
 
+static void test_settings_mocha(void) {
+    char dir[PATH_MAX];regression_temp_dir(dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json"),*lock=tt_asprintf("%s.lock",path);
+    const char *original="{/* keep */ \"theme\":\"yuuka\", \"extra\": [1, 2]}\n";
+    const char *saved="{/* keep */ \"theme\":\"catppuccin-mocha\", \"extra\": [1, 2]}\n";
+    assert(path && lock && tt_write_file_atomic(path,original,strlen(original)));
+    TuiTubeConfig cfg;assert(config_load(&cfg,dir));cfg.scale=1;
+    UiState u={.cfg=&cfg,.font_family="Sans",.win_w=640,.win_h=400};
+    PangoContext *ctx=pango_font_map_create_context(pango_cairo_font_map_get_default());
+    u.measure_pl=pango_layout_new(ctx);g_object_unref(ctx);
+    AppState app={.ui=&u};WaylandApp w={.app=&app,.visible=true,.hidpi_scale=1};u.wl=&w;
+    Theme opening=cfg.theme;
+    settings_open(&u);
+    assert(settings_option_count(&u.settings,ROW_THEME)==4);
+    assert(settings_theme_index("CuStOm")==4 && settings_theme_index("CaTpPuCcIn-MoChA")==3);
+    u.settings.focus=ROW_THEME;
+    settings_key(&u,0,XKB_KEY_Return,"",true);
+    assert(u.settings.dropdown);
+    settings_key(&u,0,XKB_KEY_End,"",true);
+    int before=redraws;
+    settings_key(&u,0,XKB_KEY_Return,"",true);
+    assert(!strcmp(cfg.theme_name,"catppuccin-mocha") && redraws>before);
+    char value[64];settings_value_text(settings_values(&u),ROW_THEME,value,sizeof(value));
+    assert(!strcmp(value,"Catppuccin Mocha"));
+    settings_choose(&u,4);assert(!strcmp(cfg.theme_name,"catppuccin-mocha"));
+    settings_key(&u,0,XKB_KEY_Escape,"",true);
+    assert(u.settings.mode==SETTINGS_CLOSED && !strcmp(cfg.theme_name,"yuuka"));
+    assert(!memcmp(&opening,&cfg.theme,sizeof(opening)));
+    size_t len;char *bytes=tt_read_file(path,&len);
+    assert(bytes && len==strlen(original) && !memcmp(bytes,original,len));free(bytes);
+
+    const int sizes[][3]={{640,400,13},{640,400,20},{1366,900,13},{1366,900,20}};
+    char *fonts[]={"Sans","Monospace"};
+    check_theme_labels=true;
+    for(size_t font=0;font<sizeof(fonts)/sizeof(*fonts);font++) {
+        u.font_family=fonts[font];
+        for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
+            cfg.font_size=sizes[i][2];u.win_w=sizes[i][0];u.win_h=sizes[i][1];
+            settings_open(&u);u.settings.focus=ROW_THEME;
+            cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,u.win_w,u.win_h);
+            cairo_t *cr=cairo_create(surface);render_settings(&u,cr);
+            SettingsLayout l;settings_layout(&u,&l);
+            Rect row=settings_row_control(&l,l.body.y+ROW_THEME*l.row-u.settings.scroll);
+            pointer(&u,TT_BTN_LEFT,true,false,row.x+row.w/2,row.y+row.h/2);
+            pointer(&u,TT_BTN_LEFT,false,false,row.x+row.w/2,row.y+row.h/2);
+            assert(u.settings.dropdown);render_settings(&u,cr);
+            SettingsDropdown menu=settings_dropdown_layout(&u.settings,&l);
+            assert(menu.visible==4 && menu.box.y>=l.body.y && menu.box.y+menu.box.h<=l.body.y+l.body.h);
+            PangoLayout *label=pango_layout_new(pango_layout_get_context(u.measure_pl));
+            Rect option=settings_option_rect(&menu,3);
+            double scale=settings_theme_text_scale(&u,&l,option,"Catppuccin Mocha");
+            settings_style_text(label,&u,"Catppuccin Mocha",option.w,scale,true);
+            pango_layout_set_single_paragraph_mode(label,TRUE);
+            pango_layout_set_ellipsize(label,PANGO_ELLIPSIZE_END);
+            assert(!pango_layout_is_ellipsized(label));
+            scale=settings_theme_text_scale(&u,&l,row,"Catppuccin Mocha  ▾");
+            settings_style_text(label,&u,"Catppuccin Mocha  ▾",row.w,scale,true);
+            assert(!pango_layout_is_ellipsized(label));g_object_unref(label);
+            pointer(&u,TT_BTN_LEFT,true,false,option.x+option.w/2,option.y+option.h/2);
+            pointer(&u,TT_BTN_LEFT,false,false,option.x+option.w/2,option.y+option.h/2);
+            assert(!u.settings.dropdown && !strcmp(cfg.theme_name,"catppuccin-mocha"));
+            render_settings(&u,cr);
+            settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM);
+            assert(strstr(u.settings.message.data,"Catppuccin Mocha"));render_settings(&u,cr);
+            PangoLayout *summary=u.settings.message_layout;
+            assert(summary && !pango_layout_is_ellipsized(summary));
+            int width;pango_layout_get_pixel_size(summary,&width,NULL);assert(width<=l.body.w);
+            settings_back(&u);settings_back(&u);
+            assert(!strcmp(cfg.theme_name,"yuuka") && !memcmp(&opening,&cfg.theme,sizeof(opening)));
+            cairo_destroy(cr);cairo_surface_destroy(surface);
+        }
+    }
+    check_theme_labels=false;
+    settings_open(&u);u.settings.focus=ROW_THEME;settings_choose(&u,3);
+    settings_activate(&u,ROW_COUNT+1);settings_activate(&u,ROW_COUNT+1);
+    assert(u.settings.mode==SETTINGS_SAVED);settings_back(&u);
+    bytes=tt_read_file(path,&len);assert(bytes && !strcmp(bytes,saved));free(bytes);
+    config_free(&cfg);assert(config_load(&cfg,dir));
+    assert(!strcmp(cfg.theme_name,"catppuccin-mocha"));opening=cfg.theme;
+    settings_open(&u);settings_reset(&u,ROW_THEME);
+    assert(!strcmp(cfg.theme_name,CONFIG_DEFAULT_THEME));settings_close(&u,true);
+    assert(!strcmp(cfg.theme_name,"catppuccin-mocha") && !memcmp(&opening,&cfg.theme,sizeof(opening)));
+    bytes=tt_read_file(path,&len);assert(bytes && !strcmp(bytes,saved));free(bytes);
+    config_free(&cfg);
+    const char *custom="{\"theme\":\"CuStOm\",\"theme_path\":\"missing.json\"}";
+    assert(tt_write_file_atomic(path,custom,strlen(custom)) && config_load(&cfg,dir));
+    settings_open(&u);assert(u.settings.theme_locked && !settings_option_count(&u.settings,ROW_THEME));
+    u.settings.focus=ROW_THEME;settings_choose(&u,3);
+    assert(!strcmp(cfg.theme_name,"CuStOm"));settings_close(&u,true);
+    detail_layout_cache_clear(&u);desc_links_reset(&u);g_clear_object(&u.measure_pl);
+    config_free(&cfg);assert(unlink(path)==0 && unlink(lock)==0);
+    free(path);free(lock);regression_remove_dir(dir);
+}
+
 static void test_settings_resize(void) {
     TuiTubeConfig cfg;config_init_defaults(&cfg);
     UiState u={.cfg=&cfg,.font_family="Sans",.win_w=1100,.win_h=850};
@@ -868,9 +972,30 @@ static void test_keyboard_controls(void) {
     pointer(u,TT_BTN_LEFT,true,false,thumb.x+2,thumb.y+2);
     pointer(u,TT_BTN_LEFT,false,false,thumb.x+2,thumb.y+2);
     assert(activations==before+1);
-    const char *themes[]={"dark","light","yuuka"};
-    for(size_t k=0;k<3;k++) {
+    const char *themes[]={"dark","light","yuuka","catppuccin-mocha"};
+    for(size_t k=0;k<sizeof(themes)/sizeof(*themes);k++) {
         assert(config_apply_theme(&cfg,themes[k])); Theme *t=&cfg.theme;
+        if (!strcmp(themes[k],"catppuccin-mocha")) {
+            ColorRGBA selected=t->elem_selected.bg, fg=t->elem_selected.fg;
+            ColorRGBA states[]={selected,
+                mix_color(selected,(ColorRGBA){255,255,255,255},0.14),
+                mix_color(selected,(ColorRGBA){0,0,0,255},0.18)};
+            for(size_t j=0;j<sizeof(states)/sizeof(*states);j++)
+                assert(theme_contrast_ratio(fg,states[j])>=4.5);
+            const double opacity[]={0.80,0.70};
+            for(size_t j=0;j<sizeof(opacity)/sizeof(*opacity);j++) {
+                /* Render using the same alpha multiplication as row metadata. */
+                cairo_surface_t *pixel=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,1,1);
+                cairo_t *cr=cairo_create(pixel);
+                set_cairo_color(cr,selected,1);cairo_paint(cr);
+                set_cairo_color(cr,fg,opacity[j]);cairo_paint(cr);
+                cairo_surface_flush(pixel);
+                uint32_t rgb=*(uint32_t *)cairo_image_surface_get_data(pixel);
+                ColorRGBA composed={(rgb>>16)&255,(rgb>>8)&255,rgb&255,255};
+                assert(theme_contrast_ratio(composed,selected)>=4.5);
+                cairo_destroy(cr);cairo_surface_destroy(pixel);
+            }
+        }
         ColorRGBA base=opaque_over(t->base.bg,(ColorRGBA){0,0,0,255});
         ColorRGBA bg=opaque_over(t->text_normal.bg,base);
         ColorRGBA link=readable_color(t,t->elem_selected.bg,t->text_normal.bg,4.5);
@@ -1282,6 +1407,7 @@ int main(void) {
     reset_hooks();test_settings_overlay_controls();
     reset_hooks();test_filter_restore();
     reset_hooks();test_selection_helpers();
+    reset_hooks();test_settings_mocha();
     reset_hooks();test_settings_resize();
     reset_hooks();test_settings_pending_preferences();
     reset_hooks();test_input_overlay();

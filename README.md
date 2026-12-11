@@ -18,7 +18,7 @@ Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search
 - **One-key downloads** — `Ctrl+S` saves any video in the background while you keep browsing.
 - **YouTube search follows your language** — results and region use your OS locale automatically (Vietnamese, English, Japanese, Chinese, and more). Video titles default to the uploader's original; choose localized titles and descriptions in settings.
 - **Plays through mpv** — your own `mpv.conf` settings are respected.
-- **Yours to shape** — themes (dark, light, yuuka, or your own JSON), custom fonts, rebindable keys, portable mode.
+- **Yours to shape** — themes (dark, light, yuuka, Catppuccin Mocha, or your own JSON), custom fonts, rebindable keys, portable mode.
 
 Press `F1` inside the app anytime to see all shortcuts.
 
@@ -146,7 +146,7 @@ Everything is optional — TuiTube works out of the box. To customize, edit `tui
 | :--- | :--- | :--- |
 | `language` | YouTube metadata language (`"vi"`, `"en"`, `"ja"`, …) | `"auto"` (OS locale) |
 | `original_titles` | Show uploader-original video titles instead of locale-translated titles | `true` |
-| `theme` | `"dark"`, `"light"`, `"yuuka"`, or `"custom"` | `"dark"` |
+| `theme` | `"dark"`, `"light"`, `"yuuka"`, `"catppuccin-mocha"`, or `"custom"` | `"dark"` |
 | `video_format` | Quality preference, e.g. `"720p"`, `"1080p60"` | `""` (1080p60) |
 | `reuse_player` | Reuse the TuiTube-owned standalone mpv window for the next video | `true` |
 | `download_dir` | Where `Ctrl+S` downloads go | system Downloads |

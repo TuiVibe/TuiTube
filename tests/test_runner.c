@@ -960,6 +960,17 @@ static void test_wcag_themes_and_default_dark(void) {
     assert_theme_wcag_aa("dark");
     assert_theme_wcag_aa("light");
     assert_theme_wcag_aa("yuuka");
+    assert_theme_wcag_aa("catppuccin-mocha");
+
+    Theme mocha, overwritten;
+    theme_init_builtin(&mocha, "catppuccin-mocha");
+    memset(&overwritten, 0x5a, sizeof(overwritten));
+    theme_init_builtin(&overwritten, "CaTpPuCcIn-MoChA");
+    assert(memcmp(&mocha, &overwritten, sizeof(mocha)) == 0);
+    assert(mocha.base.bg.r == 24 && mocha.base.bg.g == 24 && mocha.base.bg.b == 37);
+    assert(mocha.text_normal.fg.r == 205 && mocha.text_normal.fg.g == 214 && mocha.text_normal.fg.b == 244);
+    assert(mocha.text_selected.fg.r == 17 && mocha.text_selected.fg.g == 17 && mocha.text_selected.fg.b == 27);
+    assert(mocha.elem_selected.bg.r == 203 && mocha.elem_selected.bg.g == 166 && mocha.elem_selected.bg.b == 247);
 
     /* Missing config directory defaults to "dark" */
     char tmpdir[PATH_MAX];
@@ -4697,6 +4708,45 @@ static void test_settings_member_aliases(void) {
     test_unlink_file(lock);test_unlink_file(path);free(lock);free(path);test_rmdir(dir);
 }
 
+static void test_settings_mocha_persistence(void) {
+    char dir[PATH_MAX], error[256];
+    test_make_temp_dir("tuitube_settings_mocha", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    char *lock = tt_asprintf("%s.lock", path);
+    const char *original = "{/* keep spacing */ \"theme\": \"catppuccin-mocha\", \"extra\": [1, 2]}\n";
+    const char *light = "{/* keep spacing */ \"theme\": \"light\", \"extra\": [1, 2]}\n";
+    assert(path && lock && tt_write_file_atomic(path, original, strlen(original)));
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg, dir));
+    Theme mocha; theme_init_builtin(&mocha, "catppuccin-mocha");
+    assert(strcmp(cfg.theme_name, "catppuccin-mocha") == 0);
+    assert(memcmp(&cfg.theme, &mocha, sizeof(mocha)) == 0);
+    assert(config_apply_theme(&cfg, "CaTpPuCcIn-MoChA"));
+    assert(strcmp(cfg.theme_name, "CaTpPuCcIn-MoChA") == 0);
+    char *name = cfg.theme_name;
+    const char *unknown[] = {"unknown", "mocha", "catppuccin", "Catppuccin Mocha"};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        assert(!config_apply_theme(&cfg, unknown[i]));
+        assert(cfg.theme_name == name && memcmp(&cfg.theme, &mocha, sizeof(mocha)) == 0);
+    }
+    assert(config_apply_theme(&cfg, "light"));
+    ConfigSavePlan plan;
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, 1u << SETTING_THEME, NULL, &plan, error, sizeof(error)) == CONFIG_SAVE_OK);
+    assert_settings_file(path, light);
+    assert(config_apply_theme(&cfg, "catppuccin-mocha"));
+    assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
+    assert(config_save_settings(&cfg, 1u << SETTING_THEME, NULL, &plan, error, sizeof(error)) == CONFIG_SAVE_OK);
+    assert_settings_file(path, original);
+    config_free(&cfg);
+    assert(config_load(&cfg, dir));
+    assert(strcmp(cfg.theme_name, "catppuccin-mocha") == 0);
+    assert(memcmp(&cfg.theme, &mocha, sizeof(mocha)) == 0);
+    config_free(&cfg);
+    test_unlink_file(lock); test_unlink_file(path);
+    free(lock); free(path); test_rmdir(dir);
+}
+
 static void test_settings_custom_theme_is_read_only(void) {
     char dir[PATH_MAX], error[256];
     test_make_temp_dir("tuitube_settings_custom", dir, sizeof(dir));
@@ -4901,6 +4951,7 @@ int main(void) {
     RUN_TEST(test_settings_promoted_fields);
     RUN_TEST(test_settings_browsing_fields);
     RUN_TEST(test_settings_member_aliases);
+    RUN_TEST(test_settings_mocha_persistence);
     RUN_TEST(test_settings_custom_theme_is_read_only);
     RUN_TEST(test_settings_destinations_and_conflicts);
 #ifndef _WIN32

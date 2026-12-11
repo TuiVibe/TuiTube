@@ -8,7 +8,7 @@ TuiTube is organized as a small set of decoupled C17 modules:
 | :--- | :--- |
 | `src/tt_keysyms.h` | Cross-platform `xkb_keysym_t` and `XKB_KEY_*` constants (delegating to `<xkbcommon/...>` on POSIX and providing exact self-contained hex values on `_WIN32`). |
 | `src/util.{h,c}` | Dynamic string buffer (`StrBuf`), UTF-8 codepoint boundary helpers, UTF-8/UTF-16 helpers (`_WIN32`), Base64/URL encoding, XML entity unescaping, ISO-8601 UTC & age parsers, XDG / `%APPDATA%` / portable path resolution, atomic file writes, Win32 argv quoting (`tt_win32_quote_arg`), OpenType/TrueType `name` family parser (`tt_ttf_read_family_name`), and cross-platform `tt_spawn_capture_stdout`. |
-| `src/config.{h,c}` | `TuiTubeConfig`, built-in palettes (`yuuka`, `dark`, `light`), JSON config & custom theme loading (with comments & trailing commas), and XKB keybinding parser/matcher. |
+| `src/config.{h,c}` | `TuiTubeConfig`, built-in palettes (`yuuka`, `dark`, `light`, `catppuccin-mocha`), JSON config & custom theme loading (with comments & trailing commas), and XKB keybinding parser/matcher. |
 | `src/model.{h,c}` | `MediaItem`, `MediaList`, `FavoriteList` (`favlist.json`), and the in-memory `HistoryList` and local search. |
 | `src/history_store.{h,c}` | Transactional watch history (`history.sqlite3`), per-video updates, and one-time `history.json` import. |
 | `src/http.{h,c}` | `libcurl` GET/POST wrappers and a 4-thread priority `HttpPool` (interactive API jobs take priority over `JOB_THUMBNAIL`) with generation-based cancellation and a non-blocking notification `pipe` (POSIX) or manual-reset `HANDLE` event (`_WIN32`). |

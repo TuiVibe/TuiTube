@@ -68,6 +68,21 @@ void theme_init_builtin(Theme *t, const char *name) {
         t->scrollbar_hover    = make_pair( 72,  84, 128, 255, 216, 224, 242, 255);
         t->scrollbar_pressed  = make_pair( 54,  66, 108, 255, 206, 216, 238, 255);
         t->scrollbar_selected = make_pair( 72,  88, 152, 255, 206, 216, 238, 255);
+    } else if (name && tt_strcasecmp(name, "catppuccin-mocha") == 0) {
+        /* Official Mocha palette: https://github.com/catppuccin/palette */
+        t->base               = make_pair(186, 194, 222, 255,  24,  24,  37, 255);
+        t->text_normal        = make_pair(205, 214, 244, 255,  30,  30,  46, 255);
+        t->text_hover         = make_pair(205, 214, 244, 255,  49,  50,  68, 255);
+        t->text_pressed       = make_pair(205, 214, 244, 255,  69,  71,  90, 255);
+        t->text_selected      = make_pair( 17,  17,  27, 255, 203, 166, 247, 255);
+        t->elem_normal        = make_pair(205, 214, 244, 255,  49,  50,  68, 255);
+        t->elem_hover         = make_pair(205, 214, 244, 255,  69,  71,  90, 255);
+        t->elem_pressed       = make_pair(205, 214, 244, 255,  88,  91, 112, 255);
+        t->elem_selected      = make_pair( 17,  17,  27, 255, 203, 166, 247, 255);
+        t->scrollbar_normal   = make_pair(127, 132, 156, 255,  24,  24,  37, 255);
+        t->scrollbar_hover    = make_pair(147, 153, 178, 255,  30,  30,  46, 255);
+        t->scrollbar_pressed  = make_pair(186, 194, 222, 255,  49,  50,  68, 255);
+        t->scrollbar_selected = make_pair(203, 166, 247, 255,  49,  50,  68, 255);
     } else {
         /* Default: "dark" (Cinema Dark) */
         t->base               = make_pair(166, 174, 194, 255,  15,  17,  23, 255);
@@ -579,7 +594,8 @@ bool config_apply_theme(TuiTubeConfig *cfg, const char *theme_name) {
     }
     if (tt_strcasecmp(theme_name, "light") == 0 ||
         tt_strcasecmp(theme_name, "dark") == 0 ||
-        tt_strcasecmp(theme_name, "yuuka") == 0) {
+        tt_strcasecmp(theme_name, "yuuka") == 0 ||
+        tt_strcasecmp(theme_name, "catppuccin-mocha") == 0) {
         char *copy = tt_strdup(theme_name);
         if (!copy) return false;
         theme_init_builtin(&cfg->theme, theme_name);
