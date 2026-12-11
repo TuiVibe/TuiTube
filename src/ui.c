@@ -1259,6 +1259,13 @@ void ui_destroy(UiState *ui) {
     free(ui);
 }
 
+static bool font_value_is_path(const char *value) {
+    if (tt_is_abs_path(value) || strchr(value, '/') || strchr(value, '\\')) return true;
+    const char *ext = strrchr(value, '.');
+    return ext && (!tt_strcasecmp(ext, ".ttf") || !tt_strcasecmp(ext, ".otf") ||
+                   !tt_strcasecmp(ext, ".ttc"));
+}
+
 void ui_reload_font(UiState *ui) {
     if (!ui) return;
     detail_layout_cache_clear(ui);
@@ -1290,6 +1297,8 @@ void ui_reload_font(UiState *ui) {
         }
         free(resolved);
     }
+    if (!ui->font_family && ui->cfg->font && ui->cfg->font[0] &&
+        !font_value_is_path(ui->cfg->font)) ui->font_family = tt_strdup(ui->cfg->font);
     if (!ui->font_family) ui->font_family = tt_strdup("Segoe UI");
 #else
     if (ui->cfg->font && ui->cfg->font[0]) {
@@ -1309,6 +1318,8 @@ void ui_reload_font(UiState *ui) {
         }
         free(resolved);
     }
+    if (!ui->font_family && ui->cfg->font && ui->cfg->font[0] &&
+        !font_value_is_path(ui->cfg->font)) ui->font_family = tt_strdup(ui->cfg->font);
     if (!ui->font_family) ui->font_family = tt_strdup("Sans");
 #endif
     if (ui->measure_pl) pango_layout_context_changed(ui->measure_pl);

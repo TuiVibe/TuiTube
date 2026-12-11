@@ -15,6 +15,8 @@ Consult [ARCHITECTURE.md](docs/ARCHITECTURE.md) for modules and concurrency,
 [UPSTREAM_MAINTENANCE.md](docs/UPSTREAM_MAINTENANCE.md) for YouTube changes, and
 [INSTALLER.md](docs/INSTALLER.md) for installation contracts. Keep architecture
 descriptions in those documents; use this guide for actionable project rules.
+For documentation edits, follow [Contributing: Documentation changes](CONTRIBUTING.md#documentation-changes):
+update the canonical section, remove superseded text, and check links and packaged access.
 
 ## Constraints to preserve
 

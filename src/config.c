@@ -101,10 +101,19 @@ void theme_init_builtin(Theme *t, const char *name) {
     }
 }
 
-static uint8_t clamp_u8(int64_t v) {
-    if (v < 0) return 0;
-    if (v > 255) return 255;
-    return (uint8_t)v;
+/* Compare in the JSON storage type before narrowing; real settings truncate. */
+static int bounded_number(yyjson_val *v, int lo, int hi) {
+    if (yyjson_is_uint(v)) {
+        uint64_t n = yyjson_get_uint(v);
+        return n > (uint64_t)hi ? hi : n < (uint64_t)lo ? lo : (int)n;
+    }
+    if (yyjson_is_sint(v)) {
+        int64_t n = yyjson_get_sint(v);
+        return n > hi ? hi : n < lo ? lo : (int)n;
+    }
+    double n = yyjson_get_real(v);
+    if (!isfinite(n)) return lo;
+    return n > hi ? hi : n < lo ? lo : (int)n;
 }
 
 static bool parse_theme_pair(yyjson_val *obj, const char *key, ThemePair *out) {
@@ -113,8 +122,8 @@ static bool parse_theme_pair(yyjson_val *obj, const char *key, ThemePair *out) {
     uint8_t vals[8];
     for (size_t i = 0; i < 8; i++) {
         yyjson_val *elem = yyjson_arr_get(arr, i);
-        if (!elem || !yyjson_is_num(elem)) return false;
-        vals[i] = clamp_u8(yyjson_get_sint(elem));
+        if (!elem || !yyjson_is_int(elem)) return false;
+        vals[i] = (uint8_t)bounded_number(elem, 0, 255);
     }
     *out = make_pair(vals[0], vals[1], vals[2], vals[3],
                      vals[4], vals[5], vals[6], vals[7]);
@@ -395,12 +404,6 @@ static void add_default_keybindings(TuiTubeConfig *cfg) {
     add_keybinding(cfg, ACT_NAV_BACK,           TT_MOD_ALT,  XKB_KEY_Left);
     add_keybinding(cfg, ACT_TOGGLE_HELP,        0,           XKB_KEY_question);
     add_keybinding(cfg, ACT_TOGGLE_HELP,        0,           XKB_KEY_F1);
-}
-
-static int clamp_int(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
 }
 
 static const char *default_country_for_hl(const char *hl, const char *fallback_gl) {
@@ -844,13 +847,13 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
     replace_str_field(root, "font", &cfg->font);
 
     v = yyjson_obj_get(root, "font_size");
-    if (v && yyjson_is_num(v)) cfg->font_size = clamp_int((int)yyjson_get_sint(v), 8, 48);
+    if (v && yyjson_is_num(v)) cfg->font_size = bounded_number(v, 8, 48);
 
     v = yyjson_obj_get(root, "thumb_size");
-    if (v && yyjson_is_num(v)) cfg->thumb_size = clamp_int((int)yyjson_get_sint(v), 36, 240);
+    if (v && yyjson_is_num(v)) cfg->thumb_size = bounded_number(v, 36, 240);
 
     v = yyjson_obj_get(root, "playlist_width");
-    if (v && yyjson_is_num(v)) cfg->playlist_width = clamp_int((int)yyjson_get_sint(v), 200, 1200);
+    if (v && yyjson_is_num(v)) cfg->playlist_width = bounded_number(v, 200, 1200);
 
     replace_str_field(root, "player_path", &cfg->player_path);
     read_bool_field(root, "reuse_player", &cfg->reuse_player);
@@ -899,7 +902,7 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
 
     v = yyjson_obj_get(root, "max_feed_videos_per_channel");
     if (v && yyjson_is_num(v)) {
-        cfg->max_feed_videos_per_channel = clamp_int((int)yyjson_get_sint(v), 1, 100);
+        cfg->max_feed_videos_per_channel = bounded_number(v, 1, 100);
     }
 
     replace_str_field(root, "max_feed_age", &cfg->max_feed_age);

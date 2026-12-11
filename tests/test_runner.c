@@ -680,6 +680,260 @@ static void test_config_theme_and_keybindings(void) {
     test_rmdir(tmpdir);
 }
 
+static void test_asset_lookup_portable_contract(void) {
+    char dir[PATH_MAX],exe[PATH_MAX];test_make_temp_dir("tuitube_assets",dir,sizeof(dir));
+    assert(tt_get_exe_dir(exe,sizeof(exe)));
+#ifdef _WIN32
+    const char *name="test_runner.exe";
+#else
+    const char *name="test_runner";
+#endif
+    TuiTubeConfig cfg;config_init_defaults(&cfg);snprintf(cfg.config_dir,sizeof(cfg.config_dir),"%s",dir);
+    char *expected=tt_path_join(exe,name),*local=tt_path_join(dir,name);
+    assert(tt_file_exists(expected));
+    char *resolved=config_resolve_asset_path(&cfg,name);assert(test_same_file_path(resolved,expected));free(resolved);
+    cfg.portable_mode=true;resolved=config_resolve_asset_path(&cfg,name);
+    assert(!strcmp(resolved,local) && !tt_file_exists(resolved));free(resolved);
+    assert(tt_write_file_atomic(local,"asset",5));
+    for(int portable=0;portable<2;portable++) {
+        cfg.portable_mode=portable;resolved=config_resolve_asset_path(&cfg,name);
+        assert(test_same_file_path(resolved,local));free(resolved);
+    }
+    test_unlink_file(local);free(local);free(expected);config_free(&cfg);test_rmdir(dir);
+}
+
+#ifndef _WIN32
+/* Invoked from a copied executable so marker/fallback probes touch only /tmp. */
+static void test_lookup_profile(const char *dir) {
+    assert(setenv("XDG_CONFIG_HOME",dir,1)==0 && setenv("XDG_CACHE_HOME",dir,1)==0);
+    char *standard_dir=tt_path_join(dir,"tuitube"),*explicit_dir=tt_path_join(dir,"explicit");
+    char *standard=tt_path_join(standard_dir,"tuitube.json"),*fallback=tt_path_join(dir,"tuitube.json");
+    char *override=tt_path_join(dir,"override.json"),*marker=tt_path_join(dir,"tuitube_portable_mode.txt");
+    char *explicit_file=tt_path_join(explicit_dir,"tuitube.json");
+    TuiTubeConfig cfg;
+    assert(config_load(&cfg,NULL) && cfg.source_kind==CONFIG_SOURCE_DEFAULTS);config_free(&cfg);
+    const char *raw="{\"font_size\":18}";
+    assert(tt_write_file_atomic(fallback,raw,strlen(raw)));
+    assert(config_load(&cfg,NULL) && cfg.source_kind==CONFIG_SOURCE_FALLBACK && cfg.font_size==18);
+    assert(!strcmp(cfg.config_dir,standard_dir));config_free(&cfg);
+    raw="{\"font_size\":19}";assert(tt_write_file_atomic(standard,raw,strlen(raw)));
+    assert(config_load_from(&cfg,NULL,override) && cfg.source_kind==CONFIG_SOURCE_STANDARD && cfg.font_size==19);
+    config_free(&cfg);
+    assert(tt_write_file_atomic(override,"{broken",7));
+    assert(!config_load_from(&cfg,NULL,override) && cfg.source_kind==CONFIG_SOURCE_OVERRIDE);
+    config_free(&cfg);
+    raw="{\"font_size\":20}";assert(tt_write_file_atomic(override,raw,strlen(raw)));
+    assert(config_load_from(&cfg,NULL,override) && cfg.source_kind==CONFIG_SOURCE_OVERRIDE && cfg.font_size==20);
+    assert(!strcmp(cfg.config_file_dir,dir) && !strcmp(cfg.config_dir,standard_dir));
+    char *asset=config_resolve_asset_path(&cfg,"tuitube.json");assert(!strcmp(asset,fallback));free(asset);config_free(&cfg);
+    assert(tt_write_file_atomic(standard,"{broken",7));
+    assert(!config_load(&cfg,NULL) && cfg.source_kind==CONFIG_SOURCE_STANDARD);config_free(&cfg);
+    assert(tt_write_file_atomic(marker,"",0));
+    assert(config_load(&cfg,NULL) && cfg.source_kind==CONFIG_SOURCE_PORTABLE && cfg.font_size==18 && cfg.portable_mode);
+    char *portable_cache=tt_path_join(dir,"cache/thumbs");
+    assert(!strcmp(cfg.config_dir,dir) && !strcmp(cfg.cache_dir,portable_cache));config_free(&cfg);
+    assert(tt_mkdir_p(explicit_dir,0755));raw="{\"font_size\":21}";
+    assert(tt_write_file_atomic(explicit_file,raw,strlen(raw)));
+    assert(config_load(&cfg,explicit_dir) && cfg.source_kind==CONFIG_SOURCE_EXPLICIT && cfg.font_size==21 && !cfg.portable_mode);
+    config_free(&cfg);
+    assert(!config_load_from(&cfg,NULL,explicit_dir) && cfg.source_invalid && cfg.source_kind==CONFIG_SOURCE_OVERRIDE);
+    config_free(&cfg);
+    assert(unlink(standard)==0 && unlink(fallback)==0 && unlink(override)==0 && unlink(marker)==0 && unlink(explicit_file)==0);
+    char *standard_cache=tt_path_join(standard_dir,"thumbs"),*cache_dir=tt_path_join(dir,"cache");
+    assert(rmdir(standard_cache)==0 && rmdir(standard_dir)==0 && rmdir(portable_cache)==0 && rmdir(cache_dir)==0 && rmdir(explicit_dir)==0);
+    free(standard_cache);free(cache_dir);free(portable_cache);free(standard_dir);free(explicit_dir);
+    free(standard);free(fallback);free(override);free(marker);free(explicit_file);
+}
+
+static void test_config_lookup_precedence(void) {
+    char dir[PATH_MAX];test_make_temp_dir("tuitube_lookup",dir,sizeof(dir));
+    char *copy=tt_path_join(dir,"probe");size_t len=0;char *bytes=tt_read_file("/proc/self/exe",&len);
+    assert(bytes && tt_write_file_atomic(copy,bytes,len) && chmod(copy,0755)==0);free(bytes);
+    pid_t child=fork();assert(child>=0);
+    if(!child) {execl(copy,copy,"--lookup-contract",dir,(char *)NULL);_exit(127);}
+    int status;assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    assert(unlink(copy)==0 && rmdir(dir)==0);free(copy);
+}
+#endif
+
+static void test_binding_vocabulary(void) {
+    const struct {const char *name;KeyAction action;} actions[]={
+        {"quit",ACT_QUIT},{"play_video",ACT_PLAY_VIDEO},{"play_playlist",ACT_PLAY_PLAYLIST},
+        {"download_video",ACT_DOWNLOAD_VIDEO},{"view_user_videos",ACT_VIEW_USER_VIDEOS},
+        {"view_recommended_videos",ACT_VIEW_RECOMMENDED_VIDEOS},{"next_page",ACT_NEXT_PAGE},
+        {"show_favorites",ACT_SHOW_FAVORITES},{"show_feed",ACT_SHOW_FEED},{"show_history",ACT_SHOW_HISTORY},
+        {"navigate_back",ACT_NAV_BACK},{"focus_search_input",ACT_FOCUS_SEARCH_INPUT},
+        {"focus_playlist",ACT_FOCUS_PLAYLIST},{"toggle_help",ACT_TOGGLE_HELP},
+        {"add_favorites",ACT_ADD_FAVORITES},{"copy_video_url",ACT_COPY_VIDEO_URL},
+        {"copy_video_title",ACT_COPY_VIDEO_TITLE},{"copy_video_description",ACT_COPY_VIDEO_DESCRIPTION},
+        {"set_dark_theme",ACT_SET_DARK_THEME},{"set_light_theme",ACT_SET_LIGHT_THEME},
+        {"set_yuuka_theme",ACT_SET_YUUKA_THEME},{"set_custom_theme",ACT_SET_CUSTOM_THEME},
+        {"clear_thumbnail_cache",ACT_CLEAR_THUMBNAIL_CACHE},{"inc_list_size",ACT_INC_LIST_SIZE},
+        {"dec_list_size",ACT_DEC_LIST_SIZE}};
+    for(size_t i=0;i<sizeof(actions)/sizeof(actions[0]);i++)
+        assert(config_action_from_string(actions[i].name)==actions[i].action);
+    assert(config_action_from_string("skip_sponsor")==ACT_NONE);
+    assert(config_action_from_string("invalid")==ACT_NONE);
+    xkb_keysym_t sym;
+    for(char c='A';c<='Z';c++) {
+        char key[]={c,0};assert(config_key_from_string(key,&sym) && sym==(xkb_keysym_t)c);
+        key[0]=c+'a'-'A';assert(config_key_from_string(key,&sym) && sym==(xkb_keysym_t)c);
+    }
+    for(char c='0';c<='9';c++) {char key[]={c,0};assert(config_key_from_string(key,&sym) && sym==(xkb_keysym_t)c);}
+    for(int i=1;i<=12;i++) {char key[16];snprintf(key,sizeof(key),"F%d",i);assert(config_key_from_string(key,&sym) && sym==XKB_KEY_F1+(unsigned)i-1);}
+    const char *keys[]={"SPACE","ESCAPE","ENTER","RETURN","TAB","BACKSPACE","INSERT","DELETE",
+        "LEFT","RIGHT","UP","DOWN","PAGEUP","PAGEDOWN","HOME","END","'",",","-",".","/","?",";","=","[","]","\\","`"};
+    for(size_t i=0;i<sizeof(keys)/sizeof(keys[0]);i++)assert(config_key_from_string(keys[i],&sym));
+    const char *invalid[]={"","F0","F13","CTRL","unknown"};
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++)assert(!config_key_from_string(invalid[i],&sym));
+    uint32_t mods;
+    assert(config_mods_from_string("",&mods) && !mods);
+    assert(config_mods_from_string("cTrL-Shift+alt SUPER",&mods) && mods==(TT_MOD_CTRL|TT_MOD_SHIFT|TT_MOD_ALT|TT_MOD_SUPER));
+    assert(!config_mods_from_string("CTRL-META",&mods));
+    char dir[PATH_MAX];test_make_temp_dir("tuitube_binding",dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json");
+    const char *raw="{\"key_bindings\":[{\"action\":\"show_feed\",\"mod\":\"CTRL\",\"key\":\"q\"},{\"action\":\"show_history\",\"mod\":\"CTRL\",\"key\":\"Q\"}]}";
+    assert(tt_write_file_atomic(path,raw,strlen(raw)));TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+    assert(config_match_keybinding(&cfg,TT_MOD_CTRL,XKB_KEY_q)==ACT_SHOW_HISTORY);
+    config_free(&cfg);test_unlink_file(path);free(path);test_rmdir(dir);
+}
+
+static void test_palette_and_age_contracts(void) {
+    char path[PATH_MAX];test_make_temp_file("tuitube_palette",path,sizeof(path));
+    Theme t;theme_init_builtin(&t,"dark");
+    const char *names[]={"base","text_normal","text_hover","text_pressed","text_selected",
+        "elem_normal","elem_hover","elem_pressed","elem_selected","scrollbar_normal",
+        "scrollbar_hover","scrollbar_pressed","scrollbar_selected"};
+    ThemePair *pairs[]={&t.base,&t.text_normal,&t.text_hover,&t.text_pressed,&t.text_selected,
+        &t.elem_normal,&t.elem_hover,&t.elem_pressed,&t.elem_selected,&t.scrollbar_normal,
+        &t.scrollbar_hover,&t.scrollbar_pressed,&t.scrollbar_selected};
+    char raw[2048]="{/*comments*/";
+    for(size_t i=0;i<13;i++) {
+        char entry[128];snprintf(entry,sizeof(entry),"\"%s\":[%zu,2,3,4,5,6,7,8],",names[i],i+1);strcat(raw,entry);
+    }
+    strcat(raw,"}");assert(tt_write_file_atomic(path,raw,strlen(raw)));assert(theme_load_file(&t,path));
+    for(size_t i=0;i<13;i++)assert(pairs[i]->fg.r==i+1 && pairs[i]->bg.a==8);
+    const char *invalid[]={"[]","null","{broken","{}","{\"base\":[1,2]}"};
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) {
+        Theme previous=t;assert(tt_write_file_atomic(path,invalid[i],strlen(invalid[i])));
+        assert(!theme_load_file(&t,path));assert(!memcmp(&previous,&t,sizeof(t)));
+    }
+    test_unlink_file(path);assert(!theme_load_file(&t,path));
+    int64_t seconds;
+    assert(tt_parse_age_seconds(" 2 DAYS ",&seconds) && seconds==2*86400);
+    const char *ages[]={"0 days","-1 hour","9223372036854775807 years","1 minute",""};
+    for(size_t i=0;i<sizeof(ages)/sizeof(ages[0]);i++)assert(!tt_parse_age_seconds(ages[i],&seconds));
+}
+
+static void test_config_defaults_and_wrong_types(void) {
+    char dir[PATH_MAX];test_make_temp_dir("tuitube_types",dir,sizeof(dir));
+    char *path=tt_path_join(dir,"tuitube.json");
+    const char *keys[]={"reuse_player","autoplay","mpv_auto_import","single_click_select","show_extra_metadata","infinite_scroll","save_history","dim_watched_videos","feed_use_rss","allow_hdr","all_codecs","hide_members_only","hide_shorts","feed_hide_shorts","original_titles","language","region","font","player_path","ytdlp_path","video_format","sub_language","theme","theme_path","max_feed_age","download_dir","scale","font_size","thumb_size","playlist_width","max_feed_videos_per_channel","key_bindings","sponsorblock"};
+    const char *types[]={"null","[]","{}","true","17","\"wrong\""};
+    /* Omission, then an object as the wrong type for every documented option. */
+    for(size_t pass=0;pass<2;pass++) {
+        char json[2048]="{";
+        for(size_t i=0;pass && i<sizeof(keys)/sizeof(keys[0]);i++) {
+            strcat(json,i?",\"":"\"");strcat(json,keys[i]);strcat(json,"\":{}");
+        }
+        strcat(json,"}");assert(tt_write_file_atomic(path,json,strlen(json)));
+        TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+        assert(cfg.reuse_player==1);
+        assert(cfg.autoplay==0);
+        assert(cfg.mpv_auto_import==0);
+        assert(cfg.single_click_select==0);
+        assert(cfg.show_extra_metadata==0);
+        assert(cfg.infinite_scroll==0);
+        assert(cfg.save_history==1);
+        assert(cfg.dim_watched_videos==1);
+        assert(cfg.feed_use_rss==1);
+        assert(cfg.allow_hdr==0);
+        assert(cfg.all_codecs==0);
+        assert(cfg.hide_members_only==1);
+        assert(cfg.hide_shorts==0);
+        assert(cfg.feed_hide_shorts==0);
+        assert(cfg.original_titles==1);
+        assert(!strcmp(cfg.language,"auto"));
+        assert(!strcmp(cfg.region,""));
+        assert(!strcmp(cfg.font,""));
+        assert(!strcmp(cfg.player_path,"mpv"));
+        assert(!strcmp(cfg.ytdlp_path,""));
+        assert(!strcmp(cfg.video_format,"1080p60"));
+        assert(!strcmp(cfg.sub_language,"en"));
+        assert(!strcmp(cfg.theme_name,"dark"));
+        assert(!strcmp(cfg.theme_path,""));
+        assert(!strcmp(cfg.max_feed_age,"1 month"));
+        assert(!strcmp(cfg.download_dir,""));
+        assert(cfg.scale==0 && cfg.font_size==13 && cfg.thumb_size==72 && cfg.playlist_width==380);
+        assert(cfg.max_feed_videos_per_channel==15 && cfg.max_feed_age_sec==30*86400);
+        assert(!cfg.has_video_format && !cfg.has_sub_language && !cfg.has_ytdlp_path);
+        assert(cfg.key_binding_count>0);
+        assert(cfg.sponsorblock==(pass?SPONSORBLOCK_OFF:SPONSORBLOCK_AUTO));config_free(&cfg);
+    }
+    /* Canonical presence wins even when malformed; alias never takes over. */
+    const char *alias="{\"hide_members_only\":null,\"hide_member_videos\":false}";
+    assert(tt_write_file_atomic(path,alias,strlen(alias)));
+    TuiTubeConfig cfg;assert(config_load(&cfg,dir));assert(cfg.hide_members_only);config_free(&cfg);
+    for(size_t i=0;i<sizeof(types)/sizeof(types[0]);i++) {
+        char *raw=tt_asprintf("{\"sponsorblock\":%s}",types[i]);
+        assert(tt_write_file_atomic(path,raw,strlen(raw)));free(raw);
+        assert(config_load(&cfg,dir));assert(cfg.sponsorblock==SPONSORBLOCK_OFF);config_free(&cfg);
+    }
+    const double scales[]={0,0.2,0.5,1.37,3,8,-1,9};
+    for(size_t i=0;i<sizeof(scales)/sizeof(scales[0]);i++) {
+        char *raw=tt_asprintf("{\"scale\":%.2f}",scales[i]);
+        assert(tt_write_file_atomic(path,raw,strlen(raw)));free(raw);assert(config_load(&cfg,dir));
+        double expected=i<6?scales[i]:0;assert(cfg.scale==expected);
+        assert(config_effective_ui_scale(&cfg)==(expected==0?1:expected<0.5?0.5:expected>3?3:expected));
+        config_free(&cfg);
+    }
+    test_unlink_file(path);free(path);test_rmdir(dir);
+}
+
+static void test_config_numeric_boundaries(void) {
+    char dir[PATH_MAX];
+    test_make_temp_dir("tuitube_numeric", dir, sizeof(dir));
+    char *path = tt_path_join(dir, "tuitube.json");
+    const char *keys[] = {"font_size", "thumb_size", "playlist_width", "max_feed_videos_per_channel"};
+    const int lo[] = {8,36,200,1}, hi[] = {48,240,1200,100}, def[] = {13,72,380,15};
+    for (size_t k=0;k<4;k++) {
+        char low[32], high[32], below[32], above[32], real[32], exponent[32], fraction[32];
+        snprintf(low,sizeof(low),"%d",lo[k]);snprintf(high,sizeof(high),"%d",hi[k]);
+        snprintf(below,sizeof(below),"%d",lo[k]-1);snprintf(above,sizeof(above),"%d",hi[k]+1);
+        snprintf(real,sizeof(real),"%d.0",def[k]);snprintf(exponent,sizeof(exponent),"%de0",def[k]);
+        snprintf(fraction,sizeof(fraction),"%d.75",def[k]);
+        const char *values[]={low,high,below,above,real,exponent,fraction,
+            "-9223372036854775808","9223372036854775807","18446744073709551615",
+            "null","true","[]","{}","\"20\""};
+        const int expected[]={lo[k],hi[k],lo[k],hi[k],def[k],def[k],def[k],lo[k],hi[k],hi[k],
+            def[k],def[k],def[k],def[k],def[k]};
+        for(size_t i=0;i<sizeof(values)/sizeof(values[0]);i++) {
+            char *json=tt_asprintf("{\"%s\":%s}",keys[k],values[i]);
+            assert(tt_write_file_atomic(path,json,strlen(json)));free(json);
+            TuiTubeConfig cfg;assert(config_load(&cfg,dir));
+            int actual[]={cfg.font_size,cfg.thumb_size,cfg.playlist_width,cfg.max_feed_videos_per_channel};
+            if(actual[k]!=expected[i]) fprintf(stderr,"%s=%s: got %d expected %d\n",keys[k],values[i],actual[k],expected[i]);
+            assert(actual[k]==expected[i]);config_free(&cfg);
+        }
+    }
+    test_unlink_file(path);free(path);test_rmdir(dir);
+}
+
+static void test_theme_channel_contract(void) {
+    char path[PATH_MAX];test_make_temp_file("tuitube_channels",path,sizeof(path));
+    Theme t, dark;theme_init_builtin(&dark,"dark");
+    const char *json="{\"base\":[-9223372036854775808,9223372036854775807,18446744073709551615,255,1,2,3,4,99]}";
+    assert(tt_write_file_atomic(path,json,strlen(json)));t=dark;
+    assert(theme_load_file(&t,path));assert(t.base.fg.r==0 && t.base.fg.g==255 && t.base.fg.b==255);
+    const char *invalid[]={"1.0","null","true","\"1\"","[]","{}"};
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) {
+        char *raw=tt_asprintf("{\"base\":[1,2,3,4,5,6,7,%s]}",invalid[i]);
+        assert(tt_write_file_atomic(path,raw,strlen(raw)));free(raw);t=dark;
+        assert(!theme_load_file(&t,path));assert(!memcmp(&t.base,&dark.base,sizeof(t.base)));
+    }
+    test_unlink_file(path);
+}
+
 static void test_player_format_mapping(void) {
     char out[512];
 
@@ -4980,13 +5234,28 @@ static void test_settings_coordinated_replacement(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+#ifndef _WIN32
+    if(argc==3 && !strcmp(argv[1],"--lookup-contract")) {test_lookup_profile(argv[2]);return 0;}
+#else
+    (void)argv;
+#endif
+    assert(argc==1);
     RUN_TEST(test_util_utf8_and_entities);
     RUN_TEST(test_search_params_encoding);
     RUN_TEST(test_url_parsing);
     RUN_TEST(test_innertube_search_browse_next_json);
     RUN_TEST(test_browse_alerts_and_ytdlp_title);
     RUN_TEST(test_rss_and_feed_filtering);
+    RUN_TEST(test_asset_lookup_portable_contract);
+#ifndef _WIN32
+    RUN_TEST(test_config_lookup_precedence);
+#endif
+    RUN_TEST(test_binding_vocabulary);
+    RUN_TEST(test_palette_and_age_contracts);
+    RUN_TEST(test_config_defaults_and_wrong_types);
+    RUN_TEST(test_config_numeric_boundaries);
+    RUN_TEST(test_theme_channel_contract);
     RUN_TEST(test_config_theme_and_keybindings);
     RUN_TEST(test_settings_documents);
     RUN_TEST(test_settings_promoted_fields);

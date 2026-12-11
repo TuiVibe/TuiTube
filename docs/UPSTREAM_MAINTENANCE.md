@@ -1,84 +1,40 @@
 # Upstream Maintenance Guide
 
-Because TuiTube communicates directly with YouTube's undocumented InnerTube API and delegates stream playback to `mpv` + `yt-dlp`, upstream changes happen periodically. This guide tracks the external dependencies most prone to upstream breakage and where to patch TuiTube if their behavior changes. (Stable build libraries — `yyjson`, `libcurl`, Cairo/Pango — are plain system dependencies and not covered here.)
+Reproduce failures and inspect the actual response before changing parsers or
+adding dependencies. Add sanitized offline payloads covering old and new shapes;
+see [Contributing](../CONTRIBUTING.md#updating-youtube-parsers).
 
----
+## Diagnosis
 
-## 1. YouTube InnerTube API (`src/innertube.c`)
+| Failure | Inspect |
+| --- | --- |
+| YouTube HTTP errors | `src/innertube.c`: `INNERTUBE_CLIENT_VER`, `add_innertube_context`, `INNERTUBE_HEADERS`. |
+| Missing results/fields | `parse_*`, `innertube_parse_browse_json`, `innertube_parse_next_json`; `search_ytdlp_fallback` for failed search. |
+| Filters/pagination | `innertube_encode_search_params`, `extract_continuation_token`, `parse_continuation_array`. |
+| Localized originals | `innertube_resolve_original_title` and player metadata; failed best-effort lookups retain localized text. |
+| Shorts classification | Explicit Shorts URLs / supported `SHORTS` markers; duration alone is insufficient. Unknown shapes stay visible. |
+| Empty RSS Feed | `innertube_parse_rss_xml`, `innertube_fetch_feed`; `feed_use_rss: false` selects InnerTube. |
+| Blank thumbnails | `src/image.c`: `image_resolve_thumb_url`, `image_decode_bytes`; inspect JPEG/PNG response bytes. |
+| Playback/extraction | yt-dlp diagnostics, then `src/player.c`: `player_resolve_ytdlp_path`, `player_map_video_format`, `player_launch`. Updates cannot resolve every authentication restriction. |
+| Wayland build/window/input | Makefile protocol XML paths and `src/wayland.c` bindings versus compositor protocol support. |
 
-### Symptoms
-- Searches, channel browses, or video detail loads return HTTP 400 / 403 / 429 or `0 items`.
-- Specific fields (title, author, view count, duration, description, continuation token) start showing up blank.
-- Shorts are no longer marked when YouTube changes the thumbnail overlay or lockup badge shape.
+For binary selection and recovery, see
+[Configuration](CONFIGURATION.md#exact-yt-dlp-lookup-order).
 
-### Where to Fix
-1. **Client Context (`INNERTUBE_CLIENT_VER`, `add_innertube_context`):**
-   - YouTube occasionally retires old `WEB` `clientVersion` strings. Update `INNERTUBE_CLIENT_VER` (format `"2.YYYYMMDD.00.00"`) in `src/innertube.c`.
-   - Headers (`Origin`, `Referer`, `Content-Type`) are defined in `INNERTUBE_HEADERS`.
-2. **Search Filter Protobuf (`innertube_encode_search_params`):**
-   - If Sort / Type / Live filters stop applying, inspect the base64 `"params"` value sent by YouTube web search and update the protobuf field tags in `innertube_encode_search_params`.
-3. **Renderer Schema Drift (`parse_*` functions):**
-   - Search items: `parse_video_renderer`, `parse_channel_renderer`, `parse_playlist_renderer`, and `parse_lockup_view_model`.
-   - Channel/playlist items: `innertube_parse_browse_json` (`richGridRenderer`, `playlistVideoListRenderer`).
-   - Video details & recommended: `innertube_parse_next_json` (`videoPrimaryInfoRenderer`, `videoSecondaryInfoRenderer`, `secondaryResults`).
-   - Pagination: `extract_continuation_token` and `parse_continuation_array`.
-4. **Search Fallback (`search_ytdlp_fallback`):**
-   - If InnerTube search is temporarily blocked, TuiTube automatically falls back to `yt-dlp --flat-playlist --dump-single-json "ytsearch20:<query>"`. Updating `yt-dlp` on the host often restores search immediately without recompiling.
-
-### Shorts classification limits
-
-TuiTube currently recognizes Shorts through explicit `/shorts/<video-id>` URLs, the
-`thumbnailOverlayTimeStatusRenderer.style` marker `SHORTS`, and the explicit
-`SHORTS` style on supported lockup thumbnail badges. These are marker-based checks;
-ordinary short-duration videos are not classified as Shorts, and unknown renderer
-shapes remain visible. Add a parser regression from a sanitized payload before
-supporting a new upstream shape.
-
----
-
-## 2. YouTube Atom RSS Feed (`src/innertube.c`)
-
-### Symptoms
-- Subscription Feed (`Feed` button / `Ctrl+R`) returns empty or drops timestamps/titles.
-
-### Where to Fix
-- `innertube_parse_rss_xml()` and `innertube_fetch_feed()` in `src/innertube.c`.
-- Temporary user workaround without code changes: set `"feed_use_rss": false` in `tuitube.json` to switch the Feed from Atom XML to InnerTube `browse`.
-- `feed_hide_shorts` forces the InnerTube feed path while enabled because Atom RSS
-  entries do not expose reliable Shorts markers. This is a request-level source
-  override and does not rewrite the saved `feed_use_rss` setting.
-
----
-
-## 3. Thumbnails (`src/image.c`)
-
-### Symptoms
-- Video or channel thumbnails show empty themed placeholders.
-
-### Where to Fix
-- `image_resolve_thumb_url()` in `src/image.c` (defaults videos to `https://i.ytimg.com/vi/<id>/mqdefault.jpg` and normalizes protocol-relative `//` URLs).
-- `image_decode_bytes()` in `src/image.c` supports JPEG and PNG. If YouTube ever forces WebP on `mqdefault.jpg` paths, add a `libwebp` decoder branch or adjust the URL template.
-
----
-
-## 4. `yt-dlp` & Media Players (`src/player.c`)
-
-### Symptoms
-- Video playback fails to start or picks an unexpected resolution/codec.
-
-### Where to Fix
-- `player_resolve_ytdlp_path()` and `player_build_mpv_ytdl_script_opt()` in `src/player.c` implement unified `yt-dlp` discovery (`"ytdlp_path"` override -> `<config_dir>` -> `<exe_dir>` -> `PATH` / Windows Registry / WinGet / Scoop / Chocolatey -> `<player_dir>`) and `ytdl_hook-ytdl_path` injection for both standalone `mpv` and `src/mpv_plugin.c`.
-- `player_map_video_format()` in `src/player.c` translates `video_format` (e.g. `1080p60`), `allow_hdr`, and `all_codecs` into `--ytdl-format=...` strings.
-- `player_launch()` in `src/player.c` builds `argv` for `mpv` and `vlc`.
-- Note: Most YouTube playback failures ("Sign in to confirm", HTTP 403 on video streams, SABR/n-sig errors) are resolved by upgrading `yt-dlp` rather than changing TuiTube. Users can bypass outdated system packages without modifying `PATH` by dropping a fresh `yt-dlp` binary into `<config_dir>` (`~/.config/tuitube/yt-dlp` or `%APPDATA%\tuitube\yt-dlp.exe`) or setting `"ytdlp_path"` in `tuitube.json`.
-
----
-
-## 5. Wayland Protocols (`Makefile`, `src/wayland.c`)
-
-### Symptoms
-- Compilation fails on `wayland-scanner` or compositor behavior changes (decorations, fractional scaling, clipboard).
-
-### Where to Fix
-- Protocol XML paths (`XDG_SHELL_XML`, `XDG_DECO_XML`) in `Makefile`.
-- Compositor protocol binding, `wl_shm` buffers, `xdg_toplevel_decoration_v1`, `wl_data_device`, and `xkbcommon` handling in `src/wayland.c`.
+<a id="1-youtube-innertube-api-srcinnertubec"></a>
+<a id="symptoms"></a>
+<a id="where-to-fix"></a>
+<a id="original-metadata-diagnostics"></a>
+<a id="shorts-classification-limits"></a>
+<a id="2-youtube-atom-rss-feed-srcinnertubec"></a>
+<a id="3-thumbnails-srcimagec"></a>
+<a id="4-yt-dlp--media-players-srcplayerc"></a>
+<a id="5-wayland-protocols-makefile-srcwaylandc"></a>
+<a id="symptoms-1"></a>
+<a id="where-to-fix-1"></a>
+<a id="symptoms-2"></a>
+<a id="where-to-fix-2"></a>
+<a id="symptoms-3"></a>
+<a id="where-to-fix-3"></a>
+<a id="symptoms-4"></a>
+<a id="where-to-fix-4"></a>

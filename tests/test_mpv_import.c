@@ -776,9 +776,29 @@ static void test_queue_restore_and_cleanup(void) {
 
 }
 
+static bool capture_host_load, host_format_seen, host_slang_seen;
+static void test_host_config_inheritance(void) {
+    char directory[PATH_MAX];regression_temp_dir(directory,sizeof(directory));
+    char *file=tt_path_join(directory,"tuitube.json");
+    const char *inputs[]={"{}","{\"video_format\":\"\",\"sub_language\":\"\"}",
+        "{\"video_format\":\"720p\",\"sub_language\":\"ja,en\"}"};
+    MediaItem item={.kind=ITEM_VIDEO,.id="host0000001",.title="Host"};
+    WaylandApp wl={.mpv=(mpv_handle *)1};char error[256];
+    for(size_t i=0;i<3;i++) {
+        assert(tt_write_file_atomic(file,inputs[i],strlen(inputs[i])));
+        TuiTubeConfig cfg;assert(config_load(&cfg,directory));
+        capture_host_load=true;host_format_seen=host_slang_seen=false;
+        assert(mpv_host_advance(&wl,&cfg,&item,error,sizeof(error)));
+        capture_host_load=false;
+        assert(host_format_seen==(i==2) && host_slang_seen==(i==2));config_free(&cfg);
+    }
+    assert(unlink(file)==0);free(file);regression_remove_dir(directory);
+}
+
 int main(int argc, char **argv) {
     if(argc==2 && !strcmp(argv[1],"--assert-failure")) {assert(false);}
     assert(argc==1);
+    test_host_config_inheritance();
     test_pending_follow();
     test_pending_shutdown_and_disconnect();
     test_pending_routes();
@@ -945,10 +965,21 @@ int mpv_set_property(mpv_handle *m,const char *n,mpv_format f,void *v) {
     return 0;
 }
 int mpv_command(mpv_handle *m,const char **a) {(void)m;(void)a;assert(false);return -1;}
-unsigned long mpv_client_api_version(void) {assert(false);return 0;}
+unsigned long mpv_client_api_version(void) {assert(capture_host_load);return MPV_MAKE_VERSION(2,3);}
 const char *mpv_error_string(int error) {(void)error;assert(false);return "Unexpected load";}
 int mpv_command_node(mpv_handle *m,mpv_node *args,mpv_node *result) {
-    (void)m;(void)args;(void)result;assert(false);return -1;
+    (void)m;(void)result;assert(capture_host_load);
+    assert(args->format==MPV_FORMAT_NODE_ARRAY && args->u.list->num==5);
+    mpv_node_list *opts=args->u.list->values[4].u.list;
+    for(int i=0;i<opts->num;i++) {
+        if(!strcmp(opts->keys[i],"ytdl-format")) {
+            host_format_seen=true;assert(strstr(opts->values[i].u.string,"height<=720"));
+        }
+        if(!strcmp(opts->keys[i],"slang")) {
+            host_slang_seen=true;assert(!strcmp(opts->values[i].u.string,"ja,en"));
+        }
+    }
+    return 0;
 }
 int mpv_observe_property(mpv_handle *m,uint64_t u,const char *n,mpv_format f) {
     (void)m;(void)u;(void)n;(void)f;return 0;

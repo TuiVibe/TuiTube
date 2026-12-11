@@ -6,16 +6,83 @@ Thank you for helping improve TuiTube!
 
 - **Language:** Pure C17 (`-std=c17 -D_POSIX_C_SOURCE=200809L`).
 - **Compiler Cleanliness:** All code in `src/` and `tests/` must compile with **zero warnings** under `make lint` (`-Wall -Wextra -Wpedantic -Werror`).
-- **Memory Safety:** Every change must pass `make test` under AddressSanitizer and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`).
+- **Memory Safety:** C changes must pass `make test`: Linux uses AddressSanitizer and UndefinedBehaviorSanitizer; Windows runs native tests and PE checks without those sanitizer flags.
 - **No Unnecessary Dependencies:** Keep TuiTube free of GTK, Qt, Electron, or heavy runtime frameworks.
+
+## Building from source
+
+For contributors and packagers. Requires a C17 compiler and the usual dev libraries (`cairo`, `pango`, `fontconfig`, `libcurl`, `yyjson`, `libjpeg`, `libpng`, and SQLite, plus Wayland bits on Linux — no `libmpv` needed even for the plugin).
+
+**Arch Linux:**
+```bash
+sudo pacman -S gcc pkgconf wayland wayland-protocols libxkbcommon cairo pango fontconfig curl yyjson libjpeg-turbo libpng sqlite mpv yt-dlp wl-clipboard
+```
+
+**Debian / Ubuntu:**
+```bash
+sudo apt install build-essential pkg-config libwayland-bin wayland-protocols \
+  libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev libfontconfig-dev \
+  libcurl4-openssl-dev libjpeg-dev libpng-dev libsqlite3-dev mpv yt-dlp wl-clipboard
+# Install libyyjson-dev if available in your distribution; otherwise build
+# yyjson from https://github.com/ibireme/yyjson (including Ubuntu 24.04 LTS).
+```
+
+**MSYS2 UCRT64 (Windows 10/11):**
+```bash
+pacman -S --needed make diffutils mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cairo mingw-w64-ucrt-x86_64-pango \
+  mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-yyjson \
+  mingw-w64-ucrt-x86_64-libjpeg-turbo mingw-w64-ucrt-x86_64-libpng mingw-w64-ucrt-x86_64-sqlite3
+```
+
+```bash
+make release   # Linux: tuitube + tuitube.so; Windows: exe + loader/payload DLLs
+```
+
+Use the UCRT64 shell on Windows. The Windows plugin consists of the loader
+`tuitube.dll`, payload `tuitube-plugin.dll`, and dependencies listed in
+`PLUGIN-DEPS.txt`; the loader alone is not a usable plugin bundle.
 
 ## Before Opening a Pull Request
 
-Run the full verification suite locally:
+For C changes on Linux, run:
 
-```bash
-make clean && make release && make debug && make lint && make test
+```sh
+make clean && make release && make debug && make lint && make test && make test-safety
 ```
+
+On Windows use the same sequence without the Linux-only `make test-safety`.
+See [AGENTS.md](AGENTS.md#how-to-verify) for checks by change type and runtime gaps.
+Documentation-only changes need factual/link review and `git diff --check`.
+
+For installer changes, run `sh -n install.sh` and
+`sh tests/install/test_install.sh` on Linux. On Windows, parse both scripts and
+run the harness under the PowerShell versions you support:
+
+```powershell
+powershell -NoProfile -Command "[void][scriptblock]::Create((Get-Content -Raw .\install.ps1)); [void][scriptblock]::Create((Get-Content -Raw .\tests\install\test_install.ps1))"
+powershell -NoProfile -File .\tests\install\test_install.ps1
+pwsh -NoProfile -File .\tests\install\test_install.ps1
+.\install.ps1 -Help
+```
+
+The installer harnesses use temporary profiles and local release fixtures. The
+PowerShell harness skips on non-Windows; that exit is not Windows validation.
+
+## Documentation changes
+
+Choose the canonical guide by reader/task: README for introduction and first use,
+Configuration for settings, Installer for release management,
+Architecture for developer invariants, and Upstream Maintenance for diagnosis.
+Edit existing sections and remove superseded claims instead of appending a feature
+essay; link from other entry points. Keep prose only when it helps the reader act
+or understand a lasting constraint; leave implementation walkthroughs in source.
+Keep each guide within that purpose: explain options in tables; avoid feature
+tours, duplicated shortcuts and a new section for every setting or behavior.
+Keep release history in RELEASE_NOTES.md.
+Verify claims against source/tests, links and anchors against their destinations,
+and packaged access: archives ship only Configuration and Installer under `docs/`.
+Use repository URLs for developer references from those shipped guides.
 
 ## Preparing a Release
 

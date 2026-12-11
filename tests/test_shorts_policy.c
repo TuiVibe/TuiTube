@@ -168,6 +168,17 @@ int main(void){
     innertube_filter_and_sort_feed(&age,1050,100);
     assert(age.count==3);
     for(size_t i=0;i<age.count;i++)assert(strcmp(age.items[i].id,"old"));
+    MediaItem unknown={.kind=ITEM_VIDEO,.id="unknown"};
+    MediaItem live={.kind=ITEM_VIDEO,.id="live-old",.is_live=true,.published_epoch=1};
+    assert(media_list_append_copy(&age,&unknown));assert(media_list_append_copy(&age,&live));
+    innertube_filter_and_sort_feed(&age,1050,100);
+    bool found_unknown=false,found_live=false;
+    for(size_t i=0;i<age.count;i++) {
+        found_unknown|=!strcmp(age.items[i].id,"unknown");
+        found_live|=!strcmp(age.items[i].id,"live-old");
+    }
+    /* Known old timestamps expire even for live rows; unknown dates survive. */
+    assert(found_unknown && !found_live);
     media_list_free(&age);
     config_free(&a.cfg);assert(unlink(path)==0 && unlink(lock)==0);
     free(path);free(lock);regression_remove_dir(dir);

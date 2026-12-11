@@ -10,6 +10,8 @@ static void review_quit(WaylandApp *wl) {(void)wl;quits++;}
 static int font_measurements;
 static bool simulated_download;
 static bool check_theme_labels;
+static bool audit_row_labels, audit_views, audit_age;
+static double audit_title_alpha;
 static bool check_playing_labels;
 static int playing_labels, playing_footers;
 static void checked_show_layout(cairo_t *, PangoLayout *);
@@ -43,6 +45,14 @@ bool test_tt_open_url(const char *, char *, size_t);
 #undef pango_cairo_show_layout
 static Rect playing_label, watched_label, duration_label;
 static void checked_show_layout(cairo_t *cr,PangoLayout *layout) {
+    if(audit_row_labels) {
+        const char *text=pango_layout_get_text(layout);
+        if(!strcmp(text,"Audit row")) {
+            double r,g,b;assert(cairo_pattern_get_rgba(cairo_get_source(cr),&r,&g,&b,&audit_title_alpha)==CAIRO_STATUS_SUCCESS);
+        }
+        audit_views|=strstr(text,"42 views")!=NULL;
+        audit_age|=strstr(text,"2 days ago")!=NULL;
+    }
     if(check_theme_labels && !strncmp(pango_layout_get_text(layout),"Catppuccin Mocha",15)) {
         assert(!pango_layout_is_ellipsized(layout));
     }
@@ -1535,7 +1545,135 @@ static void test_playing_navigation(void) {
     ui_destroy(u);config_free(&cfg);
 }
 
+static void test_row_preferences(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    media_list_free(&u->list);
+    MediaItem row={.kind=ITEM_VIDEO,.id="row",.title="Audit row",.view_count_text="42 views",.published_text="2 days ago"};
+    assert(media_list_append_copy(&u->list,&row));
+    cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,1366,900);
+    cairo_t *cr=cairo_create(surface);Layout l;compute_layout(u,&l);
+    audit_row_labels=true;
+    for(int watched=0;watched<2;watched++)for(int dim=0;dim<2;dim++)for(int selected=0;selected<2;selected++) {
+        u->list.items[0].watched=watched;cfg.dim_watched_videos=dim;u->selected_idx=selected?0:-1;
+        audit_title_alpha=-1;
+        render_list_row(u,cr,&l,0,row_height(u),128,72);
+        double expected=watched && dim && !selected?0.56:1;
+        assert(fabs(audit_title_alpha-expected)<0.001);
+    }
+    for(int extra=0;extra<2;extra++) {
+        cfg.show_extra_metadata=extra;audit_views=audit_age=false;
+        render_list_row(u,cr,&l,0,row_height(u),128,72);
+        assert(audit_views==(bool)extra && audit_age);
+    }
+    audit_row_labels=false;cairo_destroy(cr);cairo_surface_destroy(surface);
+    ui_destroy(u);config_free(&cfg);
+}
+
+static int audit_pages;
+static void audit_next_page(void *ctx) {(void)ctx;++audit_pages;}
+static void test_settings_geometry_and_activation(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    u->cbs.on_activate_item=activate;u->cbs.on_next_page=audit_next_page;
+    MediaItem row={.kind=ITEM_VIDEO,.id="audit",.title="Audit"};
+    assert(media_list_append_copy(&u->list,&row));
+    const double scales[]={0.5,1.37,3};
+    for(size_t i=0;i<3;i++) {
+        cfg.scale=scales[i];u->win_w=2400;u->win_h=1800;
+        cfg.font_size=i==0?8:48;cfg.thumb_size=i==0?36:240;
+        PangoFontDescription *desc=make_font_desc_w(u,1,PANGO_WEIGHT_NORMAL);
+        assert(pango_font_description_get_size(desc)==cfg.font_size*PANGO_SCALE);pango_font_description_free(desc);
+        double height=row_height(u);cfg.show_extra_metadata=true;
+        assert(row_height(u)>=height);cfg.show_extra_metadata=false;
+        Layout l;compute_layout(u,&l);
+        double x=l.list_area.x+20,y=l.list_area.y+row_height(u)/2;
+        assert(hit_test(u,&l,x,y)==HIT_LIST_ITEM);
+        cfg.single_click_select=false;int before=activations;
+        pointer(u,TT_BTN_LEFT,true,false,x,y);pointer(u,TT_BTN_LEFT,false,false,x,y);
+        assert(activations==before);
+        cfg.single_click_select=true;
+        pointer(u,TT_BTN_LEFT,true,false,x,y);pointer(u,TT_BTN_LEFT,false,false,x,y);
+        assert(activations==before+1);
+        cfg.single_click_select=false;
+        pointer(u,TT_BTN_LEFT,true,true,x,y);pointer(u,TT_BTN_LEFT,false,false,x,y);
+        assert(activations==before+2);
+    }
+    cfg.scale=1;cfg.font_size=13;cfg.thumb_size=72;
+    u->focus_zone=FOCUS_LIST;
+    Layout l;
+    const int widths[]={200,380,1200};
+    for(size_t i=0;i<3;i++) {
+        cfg.playlist_width=widths[i];compute_layout(u,&l);
+        assert(l.left_pane.w==widths[i]);
+    }
+    ui_on_key(u,TT_MOD_CTRL,XKB_KEY_bracketright,"",true);assert(cfg.playlist_width==1200);
+    cfg.playlist_width=200;
+    ui_on_key(u,TT_MOD_CTRL,XKB_KEY_bracketleft,"",true);assert(cfg.playlist_width==200);
+    ui_on_key(u,TT_MOD_CTRL,XKB_KEY_bracketright,"",true);assert(cfg.playlist_width==224);
+    compute_layout(u,&l);
+    pointer(u,TT_BTN_LEFT,true,false,l.splitter.x+2,l.splitter.y+10);
+    assert(u->dragging_splitter);motion(u,402,l.splitter.y+10);
+    pointer(u,TT_BTN_LEFT,false,false,402,l.splitter.y+10);
+    assert(cfg.playlist_width==400 && !u->dragging_splitter);
+    u->win_w=600;compute_layout(u,&l);assert(l.left_pane.w<=312);
+    u->win_w=2400;
+    compute_layout(u,&l);u->list.continuation_token=tt_strdup("next");
+    cfg.infinite_scroll=false;maybe_infinite_scroll(u,&l);assert(!audit_pages);
+    cfg.infinite_scroll=true;maybe_infinite_scroll(u,&l);assert(audit_pages==1 && u->loading_more);
+    maybe_infinite_scroll(u,&l);assert(audit_pages==1);
+    u->loading_more=false;free(u->list.continuation_token);u->list.continuation_token=NULL;
+    maybe_infinite_scroll(u,&l);assert(audit_pages==1);
+    settings_open(u);double scale=cfg.scale;int font=cfg.font_size,thumb=cfg.thumb_size;
+    bool dim=cfg.dim_watched_videos,extra=cfg.show_extra_metadata;
+    settings_reset(u,ROW_SCALE);settings_reset(u,ROW_FONT);settings_reset(u,ROW_THUMB);
+    settings_apply(u,ROW_DIM,(SettingsValues){.options={[ROW_DIM]=!dim}});
+    settings_apply(u,ROW_METADATA,(SettingsValues){.options={[ROW_METADATA]=!extra}});
+    settings_close(u,true);
+    assert(cfg.scale==scale && cfg.font_size==font && cfg.thumb_size==thumb);
+    assert(cfg.dim_watched_videos==dim && cfg.show_extra_metadata==extra);
+    ui_destroy(u);config_free(&cfg);
+}
+
+static void test_font_reload_contract(void) {
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    char dir[PATH_MAX];regression_temp_dir(dir,sizeof(dir));
+    snprintf(cfg.config_dir,sizeof(cfg.config_dir),"%s",dir);
+    UiState ui={.cfg=&cfg};
+    PangoContext *ctx=pango_font_map_create_context(pango_cairo_font_map_get_default());
+    ui.measure_pl=pango_layout_new(ctx);g_object_unref(ctx);
+    const char *values[]={"monospace","Family With Spaces","Phông chữ", "missing.TTF",
+        "missing.otf","missing.ttc","./missing","/missing/font.ttf",""};
+    for(size_t i=0;i<sizeof(values)/sizeof(values[0]);i++) {
+        free(cfg.font);cfg.font=tt_strdup(values[i]);ui_reload_font(&ui);
+        const char *expected=i<3 ? values[i] : "Sans";
+        PangoFontDescription *desc=make_font_desc_w(&ui,1,PANGO_WEIGHT_NORMAL);
+        assert(!strcmp(pango_font_description_get_family(desc),expected));
+        assert(pango_font_description_get_size(desc)==cfg.font_size*PANGO_SCALE);
+        pango_font_description_free(desc);
+    }
+    char *bad=tt_path_join(dir,"broken.ttf");assert(tt_write_file_atomic(bad,"bad",3));
+    free(cfg.font);cfg.font=tt_strdup("broken.ttf");ui_reload_font(&ui);
+    assert(!strcmp(ui.font_family,"Sans"));assert(unlink(bad)==0);free(bad);
+    /* Reuse the font already selected by Fontconfig as a deterministic file fixture. */
+    FcPattern *query=FcNameParse((const FcChar8 *)"sans");
+    FcConfigSubstitute(NULL,query,FcMatchPattern);FcDefaultSubstitute(query);
+    FcResult result;FcPattern *match=FcFontMatch(NULL,query,&result);FcChar8 *file=NULL,*family=NULL;
+    assert(match && FcPatternGetString(match,FC_FILE,0,&file)==FcResultMatch);
+    assert(FcPatternGetString(match,FC_FAMILY,0,&family)==FcResultMatch);
+    char *local=tt_path_join(dir,"fixture.ttf");size_t len=0;char *bytes=tt_read_file((const char *)file,&len);
+    assert(bytes && tt_write_file_atomic(local,bytes,len));free(bytes);
+    free(cfg.font);cfg.font=tt_strdup("fixture.ttf");ui_reload_font(&ui);
+    PangoFontDescription *desc=make_font_desc_w(&ui,1,PANGO_WEIGHT_NORMAL);
+    assert(!strcmp(pango_font_description_get_family(desc),(const char *)family));pango_font_description_free(desc);
+    FcPatternDestroy(match);FcPatternDestroy(query);
+    FcConfigAppFontClear(NULL);
+    assert(unlink(local)==0);free(local);
+    free(ui.font_family);g_clear_object(&ui.measure_pl);config_free(&cfg);
+    regression_remove_dir(dir);
+}
+
 int main(void) {
+    test_settings_geometry_and_activation();
+    test_row_preferences();
     test_playing_navigation();
     test_playing_state();
     test_clear_indicator();test_results_indicator();test_hint_ownership();test_hint_bindings();
@@ -1552,6 +1690,7 @@ int main(void) {
     reset_hooks();test_settings_pending_preferences();
     reset_hooks();test_input_overlay();
     reset_hooks();test_history_menus();
+    test_font_reload_contract();
     pango_cairo_font_map_set_default(NULL);FcFini();return 0;
 }
 
