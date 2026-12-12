@@ -67,7 +67,9 @@ typedef enum {
     ACT_FOCUS_PLAYLIST,
     ACT_NAV_BACK,
     ACT_TOGGLE_HELP,
-    ACT_PLAY_PLAYLIST
+    ACT_PLAY_PLAYLIST,
+    ACT_SHOW_SETTINGS,
+    ACT_FOCUS_DETAIL
 } KeyAction;
 
 enum {
@@ -122,6 +124,7 @@ typedef enum {
     SETTING_HIDE_SHORTS, SETTING_FEED_HIDE_SHORTS, SETTING_HIDE_MEMBERS_ONLY,
     SETTING_ORIGINAL_TITLES, SETTING_ALLOW_HDR, SETTING_REUSE_PLAYER,
     SETTING_FEED_AGE, SETTING_FEED_LIMIT,
+    SETTING_FEED_RSS,
     SETTING_COUNT
 } SettingField;
 _Static_assert(SETTING_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings field mask overflow");
@@ -141,6 +144,7 @@ typedef struct {
     const char *video_format;
     SponsorBlockMode sponsorblock;
     bool save_history;
+    bool feed_use_rss;
 } ConfigPendingSettings;
 
 typedef enum { CONFIG_SAVE_ERROR, CONFIG_SAVE_CONFIRM, CONFIG_SAVE_OK } ConfigSaveResult;
@@ -210,6 +214,8 @@ bool config_mods_from_string(const char *s, uint32_t *out_mods);
 bool config_key_from_string(const char *s, xkb_keysym_t *out_sym);
 KeyAction config_match_keybinding(const TuiTubeConfig *cfg, uint32_t mods, xkb_keysym_t sym);
 bool config_format_action_shortcut(const TuiTubeConfig *cfg, KeyAction act, char *out, size_t out_cap);
+/* False means unbound or insufficient capacity; output contains only complete chords. */
+bool config_format_action_aliases(const TuiTubeConfig *cfg, KeyAction act, char *out, size_t out_cap);
 bool config_mpv_key_name(xkb_keysym_t sym, char *out, size_t out_cap);
 bool config_build_mpv_overlay_section(const TuiTubeConfig *cfg,
                                       const char *client_name,

@@ -364,6 +364,16 @@ static char *extract_thumb(yyjson_val *obj) {
     return NULL;
 }
 
+static char *extract_video_author_thumb(yyjson_val *video_renderer) {
+    if (!video_renderer || !yyjson_is_obj(video_renderer)) return NULL;
+    yyjson_val *supported = yyjson_obj_get(video_renderer, "channelThumbnailSupportedRenderers");
+    yyjson_val *linked = supported ?
+        yyjson_obj_get(supported, "channelThumbnailWithLinkRenderer") : NULL;
+    char *thumb = extract_thumb(linked ? yyjson_obj_get(linked, "thumbnail") : NULL);
+    if (!thumb) thumb = extract_thumb(yyjson_obj_get(video_renderer, "channelThumbnail"));
+    return thumb;
+}
+
 static bool check_live_badge_obj(yyjson_val *obj) {
     if (!obj || !yyjson_is_obj(obj)) return false;
     yyjson_val *style = yyjson_obj_get(obj, "style");
@@ -513,6 +523,7 @@ static void parse_video_renderer(yyjson_val *vr, MediaList *out_list) {
             it.author_id = tt_strdup(yyjson_get_str(bid));
         }
     }
+    it.author_thumbnail_url = extract_video_author_thumb(vr);
 
     it.duration_text = extract_text(yyjson_obj_get(vr, "lengthText"));
     yyjson_val *vc = yyjson_obj_get(vr, "shortViewCountText");
@@ -614,6 +625,7 @@ static void parse_playlist_video_renderer(yyjson_val *pvr, MediaList *out_list) 
         yyjson_val *bid = be ? yyjson_obj_get(be, "browseId") : NULL;
         if (bid && yyjson_is_str(bid)) it.author_id = tt_strdup(yyjson_get_str(bid));
     }
+    it.author_thumbnail_url = extract_video_author_thumb(pvr);
 
     it.duration_text = extract_text(yyjson_obj_get(pvr, "lengthText"));
     yyjson_val *pbadges = yyjson_obj_get(pvr, "badges");
@@ -753,6 +765,24 @@ static void classify_lockup_metadata_part(MediaItem *it, char *txt, const char *
     }
 }
 
+/* Channel lockups use a decorated avatar rather than the regular thumbnail
+ * object. Traverse only the known wrappers and keep the depth bounded. */
+static char *extract_lockup_avatar_thumb(yyjson_val *value, unsigned depth) {
+    if (!value || !yyjson_is_obj(value) || depth > 5) return NULL;
+    char *direct = extract_thumb(value);
+    if (direct) return direct;
+
+    static const char *const wrappers[] = {
+        "image", "avatar", "avatarViewModel", "decoratedAvatarViewModel"
+    };
+    for (size_t i = 0; i < sizeof(wrappers) / sizeof(wrappers[0]); i++) {
+        yyjson_val *child = yyjson_obj_get(value, wrappers[i]);
+        char *thumb = extract_lockup_avatar_thumb(child, depth + 1);
+        if (thumb) return thumb;
+    }
+    return NULL;
+}
+
 static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
     if (!lvm || !yyjson_is_obj(lvm)) return;
 
@@ -816,6 +846,9 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
         if (has_members_only_badge(lmb)) it.is_members_only = true;
 
         yyjson_val *limg = yyjson_obj_get(lm, "image");
+        if (it.kind == ITEM_CHANNEL) {
+            it.thumbnail_url = extract_lockup_avatar_thumb(limg, 0);
+        }
         yyjson_val *davm = limg ? yyjson_obj_get(limg, "decoratedAvatarViewModel") : NULL;
         yyjson_val *drc = davm ? yyjson_obj_get(davm, "rendererContext") : NULL;
         yyjson_val *dcc = drc ? yyjson_obj_get(drc, "commandContext") : NULL;
@@ -856,6 +889,9 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
 
     yyjson_val *cimg = yyjson_obj_get(lvm, "contentImage");
     if (cimg) {
+        if (it.kind == ITEM_CHANNEL && !it.thumbnail_url) {
+            it.thumbnail_url = extract_lockup_avatar_thumb(cimg, 0);
+        }
         yyjson_val *tvm = yyjson_obj_get(cimg, "thumbnailViewModel");
         if (!tvm) {
             yyjson_val *col = yyjson_obj_get(cimg, "collectionThumbnailViewModel");
@@ -863,7 +899,12 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
             tvm = prim ? yyjson_obj_get(prim, "thumbnailViewModel") : NULL;
         }
         if (tvm) {
-            it.thumbnail_url = extract_thumb(yyjson_obj_get(tvm, "image"));
+            char *content_thumb = extract_thumb(yyjson_obj_get(tvm, "image"));
+            if (it.kind != ITEM_CHANNEL || !it.thumbnail_url) {
+                it.thumbnail_url = content_thumb;
+            } else {
+                free(content_thumb);
+            }
             yyjson_val *overlays = yyjson_obj_get(tvm, "overlays");
             if (overlays && yyjson_is_arr(overlays)) {
                 size_t oidx, omax;
@@ -1249,6 +1290,8 @@ bool innertube_parse_next_json(const char *json, size_t len, const char *video_i
                         if (bid && yyjson_is_str(bid)) {
                             out_details->author_id = tt_strdup(yyjson_get_str(bid));
                         }
+                        out_details->author_thumbnail_url =
+                            extract_thumb(yyjson_obj_get(vor, "thumbnail"));
                     }
                 }
             }

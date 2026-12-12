@@ -57,21 +57,9 @@ Manual archives are available from [GitHub Releases](https://github.com/TuiVibe/
 ## Usage
 
 Launch `tuitube` (or find it in your app menu), type a search, and press `Enter` to submit it. Select a result with the arrow keys, then press `Enter` to play the video or open its channel/playlist.
-
-| Key | Action |
-| :--- | :--- |
-| `Enter` / double-click | Play video, or open channel/playlist |
-| `Shift+Enter` | Play the whole playlist directly |
-| `Ctrl+S` | Download video in the background |
-| `Ctrl+F` / `Ctrl+R` / `Ctrl+H` | Favorites / subscription feed / watch history |
-| `Ctrl+D` | Add or remove channel/playlist in Favorites |
-| `/` or `Ctrl+L` | Jump to search |
-| Right-click a video | Play/open, download, copy details, or manage history |
-| `Alt+←` / `Backspace` | Back |
-| `Ctrl+Q` | Quit |
-| `F1` or `?` | Full shortcut list |
-
-
+Use `Escape` or `Down` to leave search for results. Press `F1` or `?` for the
+effective shortcut list. The [configuration reference](docs/CONFIGURATION.md#default-shortcuts-and-upgrading)
+has the complete defaults, remapping rules, and optional legacy bindings.
 
 ### The mpv plugin
 
@@ -85,11 +73,13 @@ option and the required Linux/Windows bundle layout.
 
 ## Configuration
 
-Open **Settings** from the toolbar or with `Ctrl+,` when unbound. Preview changes,
+Open **Settings** from the toolbar or with `Ctrl+,`. Preview changes,
 then review and save them. For advanced preferences, edit `tuitube.json`.
 
 The [configuration reference](docs/CONFIGURATION.md) covers every key and default,
 lookup/storage paths, themes, remapping, and portable mode.
+The [complete example](examples/tuitube.json) is also the release starter; merge
+the keys you need into your existing file.
 For authenticated extraction, see [YouTube cookie setup](docs/CONFIGURATION.md#youtube-cookie-setup).
 
 ## Building from source

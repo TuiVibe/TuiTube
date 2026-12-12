@@ -194,6 +194,8 @@ KeyAction config_action_from_string(const char *s) {
         {"navigate_back", ACT_NAV_BACK},
         {"toggle_help", ACT_TOGGLE_HELP},
         {"play_playlist", ACT_PLAY_PLAYLIST},
+        {"show_settings", ACT_SHOW_SETTINGS},
+        {"focus_detail", ACT_FOCUS_DETAIL},
     };
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
         if (strcmp(s, map[i].name) == 0) return map[i].act;
@@ -362,19 +364,53 @@ bool config_format_action_shortcut(const TuiTubeConfig *cfg, KeyAction act, char
 
     for (size_t i = cfg->key_binding_count; i > 0; i--) {
         const KeyBinding *kb = &cfg->key_bindings[i - 1];
-        if (kb->action == act) {
+        if (kb->action == act && config_match_keybinding(cfg, kb->mods, kb->keysym) == act) {
             char kbuf[16];
             const char *kname = keysym_label(kb->keysym, kbuf, sizeof(kbuf));
-            snprintf(out, out_cap, "%s%s%s%s%s",
+            int len = snprintf(out, out_cap, "%s%s%s%s%s",
                      (kb->mods & TT_MOD_CTRL) ? "Ctrl+" : "",
                      (kb->mods & TT_MOD_ALT) ? "Alt+" : "",
                      (kb->mods & TT_MOD_SHIFT) ? "Shift+" : "",
                      (kb->mods & TT_MOD_SUPER) ? "Super+" : "",
                      kname);
+            if (len < 0 || (size_t)len >= out_cap) { out[0] = '\0'; return false; }
             return true;
         }
     }
     return false;
+}
+
+bool config_format_action_aliases(const TuiTubeConfig *cfg, KeyAction act, char *out, size_t out_cap) {
+    if (!out || !out_cap) return false;
+    out[0] = '\0';
+    if (!cfg || act == ACT_NONE) return false;
+    size_t used = 0;
+    for (size_t i = cfg->key_binding_count; i > 0; i--) {
+        const KeyBinding *kb = &cfg->key_bindings[i - 1];
+        if (kb->action != act || config_match_keybinding(cfg, kb->mods, kb->keysym) != act) continue;
+        bool duplicate = false;
+        for (size_t j = i; j < cfg->key_binding_count; j++) {
+            if (cfg->key_bindings[j].mods == kb->mods && cfg->key_bindings[j].keysym == kb->keysym) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        char key[16], chord[64];
+        const char *name = keysym_label(kb->keysym, key, sizeof(key));
+        int len = snprintf(chord, sizeof(chord), "%s%s%s%s%s",
+                           kb->mods & TT_MOD_CTRL ? "Ctrl+" : "",
+                           kb->mods & TT_MOD_ALT ? "Alt+" : "",
+                           kb->mods & TT_MOD_SHIFT ? "Shift+" : "",
+                           kb->mods & TT_MOD_SUPER ? "Super+" : "", name);
+        size_t separator = used ? 3 : 0;
+        if (len < 0 || (size_t)len >= sizeof(chord) || separator + (size_t)len >= out_cap - used)
+            return false;
+        if (separator) { memcpy(out + used, " / ", 3); used += 3; }
+        memcpy(out + used, chord, (size_t)len + 1);
+        used += (size_t)len;
+    }
+    return used != 0;
 }
 
 static void add_keybinding(TuiTubeConfig *cfg, KeyAction act, uint32_t mods, xkb_keysym_t sym) {
@@ -388,18 +424,20 @@ static void add_keybinding(TuiTubeConfig *cfg, KeyAction act, uint32_t mods, xkb
 static void add_default_keybindings(TuiTubeConfig *cfg) {
     add_keybinding(cfg, ACT_QUIT,               TT_MOD_CTRL, XKB_KEY_Q);
     add_keybinding(cfg, ACT_FOCUS_SEARCH_INPUT, TT_MOD_CTRL, XKB_KEY_L);
+    add_keybinding(cfg, ACT_FOCUS_SEARCH_INPUT, TT_MOD_CTRL, XKB_KEY_F);
     add_keybinding(cfg, ACT_FOCUS_SEARCH_INPUT, 0,           XKB_KEY_slash);
     add_keybinding(cfg, ACT_PLAY_VIDEO,         0,           XKB_KEY_Return);
     add_keybinding(cfg, ACT_PLAY_PLAYLIST,      TT_MOD_SHIFT, XKB_KEY_Return);
     add_keybinding(cfg, ACT_DOWNLOAD_VIDEO,     TT_MOD_CTRL, XKB_KEY_S);
-    add_keybinding(cfg, ACT_SHOW_FAVORITES,     TT_MOD_CTRL, XKB_KEY_F);
-    add_keybinding(cfg, ACT_SHOW_FEED,          TT_MOD_CTRL, XKB_KEY_R);
-    add_keybinding(cfg, ACT_SHOW_HISTORY,       TT_MOD_CTRL, XKB_KEY_H);
+    add_keybinding(cfg, ACT_SHOW_FEED,          TT_MOD_CTRL, XKB_KEY_1);
+    add_keybinding(cfg, ACT_SHOW_FAVORITES,     TT_MOD_CTRL, XKB_KEY_2);
+    add_keybinding(cfg, ACT_SHOW_HISTORY,       TT_MOD_CTRL, XKB_KEY_3);
     add_keybinding(cfg, ACT_ADD_FAVORITES,      TT_MOD_CTRL, XKB_KEY_D);
-    add_keybinding(cfg, ACT_COPY_VIDEO_URL,     TT_MOD_CTRL, XKB_KEY_Y);
-    add_keybinding(cfg, ACT_NEXT_PAGE,          TT_MOD_CTRL, XKB_KEY_N);
-    add_keybinding(cfg, ACT_INC_LIST_SIZE,      TT_MOD_CTRL, XKB_KEY_bracketright);
-    add_keybinding(cfg, ACT_DEC_LIST_SIZE,      TT_MOD_CTRL, XKB_KEY_bracketleft);
+    add_keybinding(cfg, ACT_COPY_VIDEO_URL,     0, XKB_KEY_Y);
+    add_keybinding(cfg, ACT_NEXT_PAGE,          0, XKB_KEY_N);
+    add_keybinding(cfg, ACT_FOCUS_PLAYLIST,     0, XKB_KEY_H);
+    add_keybinding(cfg, ACT_FOCUS_DETAIL,       0, XKB_KEY_L);
+    add_keybinding(cfg, ACT_SHOW_SETTINGS,      TT_MOD_CTRL, XKB_KEY_comma);
     add_keybinding(cfg, ACT_NAV_BACK,           0,           XKB_KEY_BackSpace);
     add_keybinding(cfg, ACT_NAV_BACK,           TT_MOD_ALT,  XKB_KEY_Left);
     add_keybinding(cfg, ACT_TOGGLE_HELP,        0,           XKB_KEY_question);
@@ -738,7 +776,8 @@ static const char *const setting_keys[SETTING_COUNT] = {
     [SETTING_ALLOW_HDR] = "allow_hdr",
     [SETTING_REUSE_PLAYER] = "reuse_player",
     [SETTING_FEED_AGE] = "max_feed_age",
-    [SETTING_FEED_LIMIT] = "max_feed_videos_per_channel"
+    [SETTING_FEED_LIMIT] = "max_feed_videos_per_channel",
+    [SETTING_FEED_RSS] = "feed_use_rss"
 };
 
 static yyjson_doc *copy_settings_baseline(yyjson_val *root) {
@@ -1014,6 +1053,7 @@ static yyjson_mut_val *setting_value(yyjson_mut_doc *doc, const TuiTubeConfig *c
         case SETTING_THEME: return yyjson_mut_str(doc, cfg->theme_name);
         case SETTING_THUMB: return yyjson_mut_int(doc, cfg->thumb_size);
         case SETTING_DIM: return yyjson_mut_bool(doc, cfg->dim_watched_videos);
+        case SETTING_FEED_RSS: return yyjson_mut_bool(doc, cfg->feed_use_rss);
         case SETTING_FORMAT: return yyjson_mut_str(doc, cfg->has_video_format ? cfg->video_format : "");
         case SETTING_SPONSOR:
             return yyjson_mut_str(doc, cfg->sponsorblock == SPONSORBLOCK_AUTO ? "auto" :
@@ -1251,6 +1291,7 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
     }
     if (pending && (changed & (1u << SETTING_HIDE_SHORTS))) values.hide_shorts = pending->hide_shorts;
     if (pending && (changed & (1u << SETTING_FEED_HIDE_SHORTS))) values.feed_hide_shorts = pending->feed_hide_shorts;
+    if (pending && (changed & (1u << SETTING_FEED_RSS))) values.feed_use_rss = pending->feed_use_rss;
     if (pending && (changed & (1u << SETTING_HIDE_MEMBERS_ONLY))) values.hide_members_only = pending->hide_members_only;
     if (pending && (changed & (1u << SETTING_ORIGINAL_TITLES))) values.original_titles = pending->original_titles;
     if (pending && (changed & (1u << SETTING_ALLOW_HDR))) values.allow_hdr = pending->allow_hdr;
@@ -1318,6 +1359,7 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
     }
     cfg->hide_shorts = values.hide_shorts;
     cfg->feed_hide_shorts = values.feed_hide_shorts;
+    cfg->feed_use_rss = values.feed_use_rss;
     cfg->hide_members_only = values.hide_members_only;
     cfg->original_titles = values.original_titles;
     cfg->allow_hdr = values.allow_hdr;

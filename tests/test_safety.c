@@ -309,11 +309,11 @@ int main(void) {
     curl_easy_reset(curl);
     curl_easy_cleanup(curl);
     MediaItem source = {.title="title", .original_title="original", .original_description="desc",
-        .author="author", .author_id="id", .duration_text="duration", .view_count_text="views",
+        .author="author", .author_id="id", .author_thumbnail_url="author-thumb", .duration_text="duration", .view_count_text="views",
         .published_text="published", .description="description", .thumbnail_url="url"};
     MediaItem original = source;
     MediaItem empty = {0}, copy;
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         dup_calls = 0; fail_dup = i;
         assert(!media_item_copy(&copy, &source));
         assert(dup_calls == i + 1 && !memcmp(&copy, &empty, sizeof(copy)));
@@ -326,6 +326,7 @@ int main(void) {
     assert(!memcmp(&copy, &empty, sizeof(copy)));
     fail_dup = -1;
     assert(media_item_copy(&copy, &source));
+    assert(copy.author_thumbnail_url != source.author_thumbnail_url && !strcmp(copy.author_thumbnail_url,"author-thumb"));
     media_item_free_fields(&copy);
     assert(!media_item_copy(&source, &source));
     assert(!memcmp(&source, &original, sizeof(source)));

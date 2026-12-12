@@ -29,10 +29,12 @@ omit the portable marker; create it yourself if you want portable storage.
 
 ### Settings panel
 
-Open **Settings** from the toolbar or **Ctrl+,** when unbound. Changes preview
+Open **Settings** from the toolbar or **Ctrl+,** (remappable). Changes preview
 before saving; **Cancel** discards them. Save confirms the destination and keeps
 unrelated JSON keys/comments. Invalid values or conflicting disk edits block save.
 Filters affect future requests; other running instances keep their loaded settings.
+The single scrolling panel groups Appearance, Playback, Browsing & Feed, and Privacy.
+Feed Source is staged until a successful save; existing lists stay in place.
 
 Settings saves to the loaded file, except the standalone executable fallback,
 which creates a user-directory file. Configure custom themes in JSON.
@@ -106,6 +108,10 @@ Comments (`//` and `/* ... */`) and trailing commas are accepted in config/theme
 ## 4. Complete `tuitube.json` Option Reference
 
 All configuration keys are optional. Omitted keys use built-in defaults.
+The [complete starter/reference example](https://github.com/TuiVibe/TuiTube/blob/main/examples/tuitube.json)
+contains every canonical key. Merge the keys you need; do not replace an existing
+configuration wholesale. Its empty format/subtitle preferences intentionally differ
+from omitted-key internal defaults, as described below.
 Numeric size/feed limits clamp before conversion; fractional numbers truncate
 toward zero. Wrong JSON types keep defaults, except an invalid `sponsorblock`
 value disables it.
@@ -130,6 +136,7 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `dim_watched_videos` (**Dim Watched Videos**) | `true` | Boolean | Dim list rows for videos present in watch history. |
 | `hide_shorts` (**Hide Shorts**) | `false` | Boolean | Hide classified Shorts in discovery. Direct video URLs and History remain accessible. |
 | `feed_hide_shorts` (**Hide Shorts in Feed**) | `false` | Boolean | Hide Shorts in Feed; selects InnerTube even with RSS enabled. |
+| `feed_use_rss` (**Feed Source**) | `true` | RSS (fast) / YouTube (InnerTube) | RSS returns at most 15 items/channel on the first page. Hide Shorts in Feed selects InnerTube without changing the saved preference. Browsing remains anonymous; this does not grant members-only access. |
 | `max_feed_age` (**Feed Age Limit**) | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Feed age cutoff (30-day months, 365-day years). Invalid strings keep the effective one-month default. Settings offers 1 day, 1/2 weeks, 1/3/6 months and 1 year; preserves Custom values. |
 | `max_feed_videos_per_channel` (**Videos per Channel**) | `15` | Clamped `[1, 100]` | Feed cap per channel/playlist within available first-page data; RSS supplies at most 15/channel. |
 | `hide_members_only` (**Hide Members-Only Videos**) | `true` | Boolean | Hide marked members-only entries. Alias: `hide_member_videos`; canonical key presence takes precedence. |
@@ -157,10 +164,9 @@ TuiTube reads hand-edited settings at startup.
 | `download_dir` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `language` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | YouTube metadata locale. Auto uses OS locale, falling back to English/US. |
 | `region` | `""` | `""`, `"auto"`, or 2-letter country code (alphabetic syntax checked, no ISO database validation) (e.g. `"US"`, `"VN"`, `"JP"`) | YouTube country; empty/auto derives from language or OS locale. |
-| `playlist_width` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels. Adjust it for the session with `Ctrl+]`, `Ctrl+[`, or the splitter. |
+| `playlist_width` | `380` | Clamped `[200, 1200]` | Width of the video list pane in logical pixels. Adjust with the splitter or explicitly bind `inc_list_size` / `dec_list_size`. |
 | `player_path` | `"mpv"` | Executable name or path (e.g. `"mpv"`, `"mpv.exe"`, `"vlc"`, `"C:\\mpv\\mpv.exe"`) | Standalone player executable. Plugin Play uses its host; independent plugin playback requires mpv. |
 | `all_codecs` | `false` | Boolean | When `false`, an explicit `_avc`, `_vp9` or `_av1` suffix prefers that codec and falls back to any codec. When `true`, yt-dlp ranks eligible codecs even with a suffix. |
-| `feed_use_rss` | `true` | Boolean | Fast RSS returns at most 15 items/channel. InnerTube supports members-only/Shorts filtering; `feed_hide_shorts` selects it without changing this preference. |
 | `font` | `""` | Font family name or `.ttf`/`.otf`/`.ttc` file path | Empty or missing/invalid font files use the platform sans-serif font. Unavailable family names use Pango fallback. Relative files follow the asset lookup above. |
 | `theme_path` | `""` | Path to custom theme JSON | Used when `"theme": "custom"`. Relative files follow the asset lookup above. |
 | `key_bindings` | `[]` *(appends over defaults)* | Array of `{"action", "mod", "key"}` objects | Custom bindings override earlier/default bindings on matching `mod` + `key`. |
@@ -200,15 +206,56 @@ Each entry in `"key_bindings"` has the form:
 ```
 
 Custom bindings override matching default keys; the last entry wins. Press F1
-in the app for default shortcuts.
+in the app for effective shortcuts, including surviving aliases. An overridden
+action with no remaining chord appears as `(unbound)`.
+
+### Default shortcuts and upgrading
+
+| Action | Default | Previous default |
+| --- | --- | --- |
+| Search | `/`, `Ctrl+F`, `Ctrl+L` | `/`, `Ctrl+L` |
+| Feed / Favorites / History | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | `Ctrl+R` / `Ctrl+F` / `Ctrl+H` |
+| Focus results / details | `h` / `l` | F6 / Shift+F6 region cycling (removed) |
+| Copy URL / next page | `y` / `n` | `Ctrl+Y` / `Ctrl+N` |
+| Settings / Help / Quit | `Ctrl+,` / `F1` or `?` / `Ctrl+Q` | Settings was a fixed fallback |
+| Play / play playlist / download / Favorite | `Enter` / `Shift+Enter` / `Ctrl+S` / `Ctrl+D` | Unchanged |
+| Back | `Alt+Left`, `Backspace` | Unchanged |
+| Resize list | Splitter; optional action bindings | `Ctrl+[` / `Ctrl+]` |
+
+Plain `/`, `?`, `h`, `l`, `y`, and `n` type normally in search. Enter submits;
+Escape leaves search and Down enters results when available. Arrows/j/k scroll or
+move selection, PageUp/PageDown/Home/End navigate, Tab/Shift+Tab visit controls,
+Shift+Up/Down scroll the description, and Shift+F10/right-click opens an item menu.
+These contextual controls are not fully remappable. F9 SponsorBlock and plugin
+F12 visibility are playback/host controls. No Ctrl+Tab region cycle is provided.
+
+Only explicitly configured old bindings survive a default change; upgrades never
+rewrite user files. To restore old chords, merge these entries into `key_bindings`:
+
+```json
+[
+  {"action":"show_favorites","mod":"Ctrl","key":"F"},
+  {"action":"show_feed","mod":"Ctrl","key":"R"},
+  {"action":"show_history","mod":"Ctrl","key":"H"},
+  {"action":"copy_video_url","mod":"Ctrl","key":"Y"},
+  {"action":"next_page","mod":"Ctrl","key":"N"},
+  {"action":"dec_list_size","mod":"Ctrl","key":"["},
+  {"action":"inc_list_size","mod":"Ctrl","key":"]"}
+]
+```
+
+Entries append by chord: new aliases remain available. There is no profile
+replacement or unbind syntax. F6 cycling has no configurable replacement action;
+an explicit F6 action still works. Theme/cache actions remain available for
+advanced bindings; the starter no longer activates example F2/F3/F4/cache keys.
 
 <a id="built-in-default-bindings"></a>
 <a id="supported-action-names-25"></a>
 
 ### Supported `action` Names
 
-- **App & Playback:** `quit`, `play_video`, `play_playlist`, `download_video`
-- **Navigation & Views:** `view_user_videos`, `view_recommended_videos`, `next_page`, `show_favorites`, `show_feed`, `show_history`, `navigate_back`, `focus_search_input`, `focus_playlist`, `toggle_help`
+- **App & Playback:** `quit`, `play_video`, `play_playlist`, `download_video`, `show_settings`
+- **Navigation & Views:** `view_user_videos`, `view_recommended_videos`, `next_page`, `show_favorites`, `show_feed`, `show_history`, `navigate_back`, `focus_search_input`, `focus_playlist`, `focus_detail`, `toggle_help`
 - **Favorites & Clipboard:** `add_favorites`, `copy_video_url`, `copy_video_title`, `copy_video_description`
 - **Themes & Cache:** `set_dark_theme`, `set_light_theme`, `set_yuuka_theme`, `set_custom_theme`, `clear_thumbnail_cache`
 - **Layout:** `inc_list_size`, `dec_list_size`

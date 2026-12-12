@@ -16,6 +16,7 @@ void media_item_free_fields(MediaItem *it) {
     free(it->original_description);
     free(it->author);
     free(it->author_id);
+    free(it->author_thumbnail_url);
     free(it->duration_text);
     free(it->view_count_text);
     free(it->published_text);
@@ -39,6 +40,8 @@ bool media_item_copy(MediaItem *dst, const MediaItem *src) {
     if (src->author && !dst->author) goto fail;
     dst->author_id = src->author_id ? tt_strdup(src->author_id) : NULL;
     if (src->author_id && !dst->author_id) goto fail;
+    dst->author_thumbnail_url = src->author_thumbnail_url ? tt_strdup(src->author_thumbnail_url) : NULL;
+    if (src->author_thumbnail_url && !dst->author_thumbnail_url) goto fail;
     dst->duration_text = src->duration_text ? tt_strdup(src->duration_text) : NULL;
     if (src->duration_text && !dst->duration_text) goto fail;
     dst->view_count_text = src->view_count_text ? tt_strdup(src->view_count_text) : NULL;
@@ -147,6 +150,7 @@ static void merge_media_details_internal(MediaItem *dst, const MediaItem *src,
     replace_if_nonempty(&dst->original_description, src->original_description);
     replace_if_nonempty(&dst->author, src->author);
     replace_if_nonempty(&dst->author_id, src->author_id);
+    set_if_empty(&dst->author_thumbnail_url, src->author_thumbnail_url);
     replace_if_nonempty(&dst->view_count_text, src->view_count_text);
     if (!preserve_nonblank_published || !is_nonblank_str(dst->published_text)) {
         replace_if_nonempty(&dst->published_text, src->published_text);
@@ -615,6 +619,7 @@ static bool nav_snapshot_bytes(const NavEntry *e, size_t *out) {
         COUNT_STRING(it->original_description);
         COUNT_STRING(it->author);
         COUNT_STRING(it->author_id);
+        COUNT_STRING(it->author_thumbnail_url);
         COUNT_STRING(it->duration_text);
         COUNT_STRING(it->view_count_text);
         COUNT_STRING(it->published_text);

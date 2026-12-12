@@ -1,50 +1,62 @@
 {
-  // TuiTube sample configuration
-  // "auto" uses OS language, or set "vi", "en", "ja", "zh-TW", etc.
-  "language": "auto",
-  // Optional 2-letter ISO-3166 country override (e.g. "US", "VN", "JP"); "" derives from language/OS
-  "region": "",
+  // Complete starter/reference configuration. Merge the keys you need into your file.
+  // Comments and trailing commas are accepted. Hand edits load at startup.
+  // Appearance
+  "theme": "dark",
+  "theme_path": "",
+  // Auto follows display scaling.
   "scale": 0.0,
   "font": "",
   "font_size": 13,
   "thumb_size": 72,
   "playlist_width": 380,
-  "player_path": "mpv",
-  // Reuse the TuiTube-owned standalone mpv window for the next video (false = one process per play)
-  "reuse_player": true,
-  // mpv plugin only: import external YouTube playback into the overlay; restart mpv after changing
-  "mpv_auto_import": false,
-  // manual prompts before skipping, auto skips on encounter, off disables SponsorBlock lookups
-  "sponsorblock": "auto",
-  // Optional custom yt-dlp path or directory ("" auto-detects config dir, app dir, and PATH)
-  "ytdlp_path": "",
-  // Standalone defaults to "1080p60" when empty; mpv plugin passes through mpv.conf unless set
-  "video_format": "",
-  // Standalone uses no --slang flag when empty (omitting key defaults to "en"); mpv plugin uses mpv.conf unless set
-  "sub_language": "",
-  "theme": "dark",
-  "theme_path": "",
-  "single_click_select": false,
   "show_extra_metadata": false,
-  "infinite_scroll": false,
-  "save_history": true,
   "dim_watched_videos": true,
-  "feed_use_rss": true,
-  // Hide Shorts in general discovery and independently in Subscription Feed
-  "hide_shorts": false,
-  "feed_hide_shorts": false,
-  "max_feed_videos_per_channel": 15,
-  "max_feed_age": "1 month",
+
+  // Playback
+  // Empty inherits mpv host format; standalone falls back to 1080p60.
+  // This starter differs intentionally from the omitted-key internal default.
+  "video_format": "",
+  // Empty: no standalone --slang flag, plugin inherits mpv; omitted key defaults to "en".
+  "sub_language": "",
   "allow_hdr": false,
   "all_codecs": false,
-  "hide_members_only": true,
+  "reuse_player": true,
+  // Startup fallback: the Autoplay button's saved playback-state.json takes precedence.
+  "autoplay": false,
+  // Auto/Manual makes third-party SponsorBlock requests; off disables lookups.
+  "sponsorblock": "auto",
+
+  // Browsing & Feed
+  // "auto" uses OS language; alternatives include "vi", "en", "ja", "zh-TW".
+  "language": "auto",
+  // Optional 2-letter country override; empty derives from language/OS.
+  "region": "",
   "original_titles": true,
+  "hide_shorts": false,
+  // Selects InnerTube regardless of the saved RSS preference below.
+  "feed_hide_shorts": false,
+  "hide_members_only": true,
+  // RSS returns up to 15 videos/channel on the first page; false selects InnerTube.
+  "feed_use_rss": true,
+  "max_feed_age": "1 month",
+  "max_feed_videos_per_channel": 15,
+  "infinite_scroll": false,
+  "single_click_select": false,
+
+  // Privacy
+  "save_history": true,
+
+  // Paths & Integration
+  "player_path": "mpv",
+  // Empty auto-detects yt-dlp. A custom path or directory is strict.
+  "ytdlp_path": "",
   "download_dir": "",
-  "key_bindings": [
-    // {"action": "skip_sponsor", "mod": "Ctrl", "key": "j"},
-    {"action": "set_light_theme", "mod": "", "key": "F2"},
-    {"action": "set_dark_theme", "mod": "", "key": "F3"},
-    {"action": "set_yuuka_theme", "mod": "", "key": "F4"},
-    {"action": "clear_thumbnail_cache", "mod": "CTRL-ALT", "key": "C"}
-  ]
+  // Plugin only: import external YouTube playback; restart mpv after changing.
+  "mpv_auto_import": false,
+
+  // Keyboard: custom entries append over built-ins and override matching chords.
+  // Optional app remap: {"action":"show_feed","mod":"Ctrl+Shift","key":"F"}
+  // Optional playback-only remap: {"action":"skip_sponsor","mod":"Ctrl","key":"j"}
+  "key_bindings": []
 }

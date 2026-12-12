@@ -364,6 +364,7 @@ static void test_innertube_search_browse_next_json(void) {
         "        \"videoId\": \"vid00000001\","
         "        \"title\": {\"runs\": [{\"text\": \"Legacy Video\"}]},"
         "        \"ownerText\": {\"runs\": [{\"text\": \"Ch One\", \"navigationEndpoint\": {\"browseEndpoint\": {\"browseId\": \"UC111\"}}}]},"
+        "        \"channelThumbnailSupportedRenderers\": {\"channelThumbnailWithLinkRenderer\": {\"thumbnail\": {\"thumbnails\": [{\"url\": \"https://yt3.googleusercontent.com/ch-one\"}]}}},"
         "        \"lengthText\": {\"simpleText\": \"12:34\"},"
         "        \"shortViewCountText\": {\"simpleText\": \"10K views\"},"
         "        \"publishedTimeText\": {\"simpleText\": \"2 days ago\"},"
@@ -387,6 +388,16 @@ static void test_innertube_search_browse_next_json(void) {
         "          \"image\": {\"sources\": [{\"url\": \"//i.ytimg.com/vi/abc/mqdefault.jpg\"}]},"
         "          \"overlays\": [{\"thumbnailOverlayBadgeViewModel\": {\"thumbnailBadges\": [{\"thumbnailBadgeViewModel\": {\"text\": \"25\"}}]}}]"
         "        }}}}"
+        "      }},"
+        "      {\"lockupViewModel\": {"
+        "        \"contentId\": \"UCAVATAR123\","
+        "        \"contentType\": \"LOCKUP_CONTENT_TYPE_CHANNEL\","
+        "        \"metadata\": {\"lockupMetadataViewModel\": {"
+        "          \"title\": {\"content\": \"Kurzgesagt\"},"
+        "          \"image\": {\"decoratedAvatarViewModel\": {\"avatar\": {\"avatarViewModel\": {"
+        "            \"image\": {\"sources\": [{\"url\": \"//yt3.googleusercontent.com/kurzgesagt\"}]}}}}}"
+        "        }},"
+        "        \"contentImage\": {\"thumbnailViewModel\": {\"image\": {\"sources\": [{\"url\": \"//i.ytimg.com/vi/fallback/mqdefault.jpg\"}]}}}"
         "      }}"
         "    ]}},"
         "    {\"continuationItemRenderer\": {\"continuationEndpoint\": {\"continuationCommand\": {\"token\": \"CONT_TOK_1\"}}}}"
@@ -397,10 +408,11 @@ static void test_innertube_search_browse_next_json(void) {
     media_list_init(&ml);
     char err[128] = {0};
     assert(innertube_parse_search_json(search_json, strlen(search_json), &ml, err, sizeof(err)));
-    assert(ml.count == 3);
+    assert(ml.count == 4);
     assert(ml.items[0].kind == ITEM_VIDEO && strcmp(ml.items[0].id, "vid00000001") == 0);
     assert(strcmp(ml.items[0].title, "Legacy Video") == 0);
     assert(strcmp(ml.items[0].author_id, "UC111") == 0);
+    assert(strcmp(ml.items[0].author_thumbnail_url, "https://yt3.googleusercontent.com/ch-one") == 0);
     assert(ml.items[0].view_count_text && strcmp(ml.items[0].view_count_text, "10K views") == 0);
     assert(ml.items[0].published_text && strcmp(ml.items[0].published_text, "2 days ago") == 0);
     assert(ml.items[0].is_live == true);
@@ -411,6 +423,9 @@ static void test_innertube_search_browse_next_json(void) {
     assert(ml.items[2].author && strcmp(ml.items[2].author, "Creator X") == 0);
     assert(ml.items[2].view_count_text && strcmp(ml.items[2].view_count_text, "25 videos") == 0);
     assert(strcmp(ml.items[2].thumbnail_url, "https://i.ytimg.com/vi/abc/mqdefault.jpg") == 0);
+    assert(ml.items[3].kind == ITEM_CHANNEL && !strcmp(ml.items[3].id, "UCAVATAR123"));
+    assert(!strcmp(ml.items[3].title, "Kurzgesagt"));
+    assert(!strcmp(ml.items[3].thumbnail_url, "https://yt3.googleusercontent.com/kurzgesagt"));
     assert(ml.continuation_token && strcmp(ml.continuation_token, "CONT_TOK_1") == 0);
     media_list_free(&ml);
 
@@ -451,7 +466,7 @@ static void test_innertube_search_browse_next_json(void) {
         "        \"dateText\": {\"simpleText\": \"Jul 8, 2026\"}"
         "      }},"
         "      {\"videoSecondaryInfoRenderer\": {"
-        "        \"owner\": {\"videoOwnerRenderer\": {\"title\": {\"runs\": [{\"text\": \"OwnerName\", \"navigationEndpoint\": {\"browseEndpoint\": {\"browseId\": \"UCOWNER\"}}}]}}},"
+        "        \"owner\": {\"videoOwnerRenderer\": {\"title\": {\"runs\": [{\"text\": \"OwnerName\", \"navigationEndpoint\": {\"browseEndpoint\": {\"browseId\": \"UCOWNER\"}}}]}, \"thumbnail\": {\"thumbnails\": [{\"url\": \"https://yt3.googleusercontent.com/owner\"}]}}},"
         "        \"attributedDescription\": {\"content\": \"Full description text here.\"}"
         "      }}"
         "    ]}},"
@@ -467,6 +482,12 @@ static void test_innertube_search_browse_next_json(void) {
     assert(strcmp(det.title, "Main Title") == 0);
     assert(strcmp(det.author, "OwnerName") == 0);
     assert(strcmp(det.author_id, "UCOWNER") == 0);
+    assert(strcmp(det.author_thumbnail_url, "https://yt3.googleusercontent.com/owner") == 0);
+    MediaItem merged = {.kind=ITEM_VIDEO};
+    media_item_merge_details(&merged, &det);
+    assert(merged.author_thumbnail_url != det.author_thumbnail_url);
+    assert(!strcmp(merged.author_thumbnail_url, "https://yt3.googleusercontent.com/owner"));
+    media_item_free_fields(&merged);
     assert(strcmp(det.description, "Full description text here.") == 0);
     assert(ml.count == 2);
     assert(strcmp(ml.items[0].id, "rec01") == 0);
@@ -1253,6 +1274,16 @@ static void test_new_keybindings_and_formatting(void) {
     assert(config_key_from_string("?", &qsym) && qsym == XKB_KEY_question);
     assert(config_action_from_string("navigate_back") == ACT_NAV_BACK);
     assert(config_action_from_string("toggle_help") == ACT_TOGGLE_HELP);
+    assert(config_action_from_string("show_settings") == ACT_SHOW_SETTINGS);
+    assert(config_action_from_string("focus_detail") == ACT_FOCUS_DETAIL);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_comma) == ACT_SHOW_SETTINGS);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_F) == ACT_FOCUS_SEARCH_INPUT);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_1) == ACT_SHOW_FEED);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_3) == ACT_SHOW_HISTORY);
+    assert(config_match_keybinding(&cfg, 0, XKB_KEY_h) == ACT_FOCUS_PLAYLIST);
+    assert(config_match_keybinding(&cfg, 0, XKB_KEY_l) == ACT_FOCUS_DETAIL);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_R) == ACT_NONE);
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_bracketleft) == ACT_NONE);
 
     assert(config_match_keybinding(&cfg, TT_MOD_ALT, XKB_KEY_Left) == ACT_NAV_BACK);
     assert(config_match_keybinding(&cfg, 0, XKB_KEY_BackSpace) == ACT_NAV_BACK);
@@ -1262,7 +1293,7 @@ static void test_new_keybindings_and_formatting(void) {
 
     char out[64];
     assert(config_format_action_shortcut(&cfg, ACT_SHOW_FAVORITES, out, sizeof(out)));
-    assert(strcmp(out, "Ctrl+F") == 0);
+    assert(strcmp(out, "Ctrl+2") == 0);
     assert(config_format_action_shortcut(&cfg, ACT_NAV_BACK, out, sizeof(out)));
     assert(strcmp(out, "Alt+Left") == 0);
     assert(config_format_action_shortcut(&cfg, ACT_TOGGLE_HELP, out, sizeof(out)));
@@ -1275,7 +1306,49 @@ static void test_new_keybindings_and_formatting(void) {
     assert(out[0] == '\0');
     assert(!config_format_action_shortcut(&cfg, ACT_NONE, out, sizeof(out)));
 
+    assert(config_format_action_aliases(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)));
+    assert(!strcmp(out, "/ / Ctrl+F / Ctrl+L"));
+    assert(!config_format_action_aliases(&cfg, ACT_FOCUS_SEARCH_INPUT, out, 2));
+    assert(!strcmp(out, "/")); /* Complete first chord, explicit overflow. */
+    assert(!config_format_action_shortcut(&cfg, ACT_SHOW_SETTINGS, out, 3) && !out[0]);
+    KeyBinding *bindings = realloc(cfg.key_bindings, (cfg.key_binding_count + 5) * sizeof(*bindings));
+    assert(bindings);
+    cfg.key_bindings = bindings;
+    cfg.key_bindings[cfg.key_binding_count++] = (KeyBinding){ACT_FOCUS_SEARCH_INPUT, 0, XKB_KEY_slash};
+    assert(config_format_action_aliases(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)));
+    assert(!strcmp(out, "/ / Ctrl+F / Ctrl+L"));
+    cfg.key_bindings[cfg.key_binding_count++] = (KeyBinding){ACT_QUIT, 0, XKB_KEY_slash};
+    assert(config_format_action_shortcut(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)) && !strcmp(out,"Ctrl+F"));
+    cfg.key_bindings[cfg.key_binding_count++] = (KeyBinding){ACT_QUIT, TT_MOD_CTRL, XKB_KEY_F};
+    assert(config_format_action_aliases(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)) && !strcmp(out,"Ctrl+L"));
+    cfg.key_bindings[cfg.key_binding_count++] = (KeyBinding){ACT_QUIT, TT_MOD_CTRL, XKB_KEY_L};
+    assert(!config_format_action_aliases(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)) && !out[0]);
+    assert(!config_format_action_shortcut(&cfg, ACT_FOCUS_SEARCH_INPUT, out, sizeof(out)) && !out[0]);
+    cfg.key_bindings[cfg.key_binding_count++] = (KeyBinding){ACT_TOGGLE_HELP, TT_MOD_CTRL, XKB_KEY_comma};
+    assert(config_match_keybinding(&cfg, TT_MOD_CTRL, XKB_KEY_comma) == ACT_TOGGLE_HELP);
+    assert(!config_format_action_shortcut(&cfg, ACT_SHOW_SETTINGS, out, sizeof(out)) && !out[0]);
+
     config_free(&cfg);
+}
+
+static void test_starter_config(void) {
+    char dir[PATH_MAX];test_make_temp_dir("tuitube_starter",dir,sizeof(dir));
+    TuiTubeConfig cfg;
+    assert(config_load_from(&cfg,dir,"examples/tuitube.json"));
+    assert(!cfg.autoplay && !cfg.has_video_format && !cfg.has_sub_language);
+    assert(!strcmp(cfg.video_format,"") && !strcmp(cfg.sub_language,""));
+    assert(config_match_keybinding(&cfg,TT_MOD_CTRL,XKB_KEY_F)==ACT_FOCUS_SEARCH_INPUT);
+    assert(config_match_keybinding(&cfg,0,XKB_KEY_h)==ACT_FOCUS_PLAYLIST);
+    for(xkb_keysym_t key=XKB_KEY_F2;key<=XKB_KEY_F4;key++)
+        assert(config_match_keybinding(&cfg,0,key)==ACT_NONE);
+    assert(config_match_keybinding(&cfg,TT_MOD_CTRL|TT_MOD_ALT,XKB_KEY_C)==ACT_NONE);
+    config_free(&cfg);
+    const char *raw="{\"key_bindings\":[{\"action\":\"set_light_theme\",\"key\":\"F2\"},{\"action\":\"show_favorites\",\"mod\":\"Ctrl\",\"key\":\"F\"}]}";
+    char *path=tt_path_join(dir,"tuitube.json");
+    assert(tt_write_file_atomic(path,raw,strlen(raw)) && config_load(&cfg,dir));
+    assert(config_match_keybinding(&cfg,0,XKB_KEY_F2)==ACT_SET_LIGHT_THEME);
+    assert(config_match_keybinding(&cfg,TT_MOD_CTRL,XKB_KEY_F)==ACT_SHOW_FAVORITES);
+    config_free(&cfg);test_unlink_file(path);free(path);test_rmdir(dir);
 }
 
 static void test_nav_stack_push_pop_and_eviction(void) {
@@ -4901,7 +4974,7 @@ static void test_settings_browsing_fields(void) {
     for (size_t i=0; i<sizeof(invalid_ages)/sizeof(*invalid_ages); i++) {
         p.max_feed_age=invalid_ages[i];
         assert(config_save_settings(&cfg, fields, &p, &plan, error, sizeof(error))==CONFIG_SAVE_ERROR);
-        assert(cfg.max_feed_age==old_age && cfg.video_format==old_format && !cfg.hide_shorts);
+        assert(cfg.max_feed_age==old_age && cfg.video_format==old_format && !cfg.hide_shorts && cfg.feed_use_rss);
         assert_settings_file(path, raw);
     }
     p.max_feed_age="2 weeks";
@@ -4915,6 +4988,7 @@ static void test_settings_browsing_fields(void) {
     assert(config_save_settings(&cfg, fields, &p, &plan, error, sizeof(error))==CONFIG_SAVE_OK);
     assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
     assert(cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_videos_per_channel==100);
+    assert(!cfg.feed_use_rss);
     int64_t seconds;assert(tt_parse_age_seconds("2 weeks", &seconds));
     assert(!strcmp(cfg.max_feed_age,"2 weeks") && cfg.max_feed_age_sec==seconds);
     size_t len;char *saved=tt_read_file(path,&len);
@@ -4923,12 +4997,13 @@ static void test_settings_browsing_fields(void) {
     assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
     assert(cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_age_sec==seconds);
     p=(ConfigPendingSettings){.hide_members_only=true,.original_titles=true,.reuse_player=true,
-        .max_feed_age="1 day",.max_feed_videos_per_channel=1};
+        .max_feed_age="1 day",.max_feed_videos_per_channel=1,.feed_use_rss=true};
     assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
     assert(config_save_settings(&cfg,fields,&p,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
     config_free(&cfg);assert(config_load(&cfg,dir));
     assert(!cfg.hide_shorts && !cfg.feed_hide_shorts && cfg.hide_members_only && cfg.original_titles);
     assert(!cfg.allow_hdr && cfg.reuse_player && cfg.max_feed_videos_per_channel==1);
+    assert(cfg.feed_use_rss);
     config_free(&cfg);
 
     assert(tt_write_file_atomic(path,"{}",2));assert(config_load(&cfg,dir));
@@ -4953,7 +5028,18 @@ static void test_settings_browsing_fields(void) {
     assert(config_save_settings(&cfg,1u<<SETTING_FONT,NULL,&plan,error,sizeof(error))==CONFIG_SAVE_CONFIRM);
     assert(config_save_settings(&cfg,1u<<SETTING_FONT,NULL,&plan,error,sizeof(error))==CONFIG_SAVE_OK);
     saved=tt_read_file(path,&len);assert(saved && strstr(saved,"\"external\":7") && strstr(saved,"\"max_feed_age\":\"36 hours\"") && strstr(saved,"\"video_format\":\"bv/b\""));free(saved);
-    config_free(&cfg);test_unlink_file(lock);test_unlink_file(path);free(lock);free(path);test_rmdir(dir);
+    config_free(&cfg);
+    const char *rss_inputs[]={"{\"feed_use_rss\":true,\"feed_use_rss\":false}","{\"feed_use_rss\":true}"};
+    for(size_t i=0;i<2;i++) {
+        assert(tt_write_file_atomic(path,rss_inputs[i],strlen(rss_inputs[i])) && config_load(&cfg,dir));
+        if(i) assert(tt_write_file_atomic(path,"{\"feed_use_rss\":false}",strlen("{\"feed_use_rss\":false}")));
+        assert(config_settings_plan(&cfg,&plan,error,sizeof(error)));
+        p.feed_use_rss=false;
+        assert(config_save_settings(&cfg,1u<<SETTING_FEED_RSS,&p,&plan,error,sizeof(error))==CONFIG_SAVE_ERROR);
+        assert(cfg.feed_use_rss);
+        config_free(&cfg);
+    }
+    test_unlink_file(lock);test_unlink_file(path);free(lock);free(path);test_rmdir(dir);
 }
 
 static void test_settings_member_aliases(void) {
@@ -5273,6 +5359,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_image_decoding);
     RUN_TEST(test_wcag_themes_and_default_dark);
     RUN_TEST(test_new_keybindings_and_formatting);
+    RUN_TEST(test_starter_config);
     RUN_TEST(test_nav_stack_push_pop_and_eviction);
     RUN_TEST(test_memory_budgets);
     RUN_TEST(test_shorts_classification_and_filter);

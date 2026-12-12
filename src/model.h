@@ -24,6 +24,7 @@ typedef struct {
     char *original_description;
     char *author;
     char *author_id;
+    char *author_thumbnail_url;
     char *duration_text;
     char *view_count_text;
     char *published_text;

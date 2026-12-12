@@ -181,11 +181,11 @@ static void update_detail_selection(UiState *ui, const Layout *L, double x, doub
 typedef enum { SETTINGS_CLOSED, SETTINGS_PREVIEW, SETTINGS_CONFIRM, SETTINGS_SAVED } SettingsMode;
 
 typedef enum {
-    ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_QUALITY, ROW_CODEC,
-    ROW_ALLOW_HDR, ROW_REUSE_PLAYER, ROW_SPONSOR, ROW_HISTORY, ROW_INFINITE, ROW_DIM,
-    ROW_HIDE_SHORTS, ROW_FEED_HIDE_SHORTS, ROW_FEED_AGE, ROW_FEED_LIMIT,
-    ROW_HIDE_MEMBERS_ONLY, ROW_ORIGINAL_TITLES, ROW_METADATA,
-    ROW_SINGLE_CLICK, ROW_COUNT
+    ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_METADATA, ROW_DIM,
+    ROW_QUALITY, ROW_CODEC, ROW_ALLOW_HDR, ROW_REUSE_PLAYER, ROW_SPONSOR,
+    ROW_ORIGINAL_TITLES, ROW_HIDE_SHORTS, ROW_FEED_HIDE_SHORTS, ROW_HIDE_MEMBERS_ONLY,
+    ROW_FEED_RSS, ROW_FEED_AGE, ROW_FEED_LIMIT, ROW_INFINITE, ROW_SINGLE_CLICK,
+    ROW_HISTORY, ROW_COUNT
 } SettingsRow;
 _Static_assert(ROW_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings row mask overflow");
 
@@ -3019,13 +3019,13 @@ static void render_empty_or_error_list(UiState *ui, cairo_t *cr, const Layout *L
     } else {
         char k_search[24], k_feed[24], k_fav[24], k_help[24];
         if (!config_format_action_shortcut(ui->cfg, ACT_FOCUS_SEARCH_INPUT, k_search, sizeof(k_search)))
-            snprintf(k_search, sizeof(k_search), "/");
+            snprintf(k_search, sizeof(k_search), "(unbound)");
         if (!config_format_action_shortcut(ui->cfg, ACT_SHOW_FEED, k_feed, sizeof(k_feed)))
-            snprintf(k_feed, sizeof(k_feed), "Ctrl+R");
+            snprintf(k_feed, sizeof(k_feed), "(unbound)");
         if (!config_format_action_shortcut(ui->cfg, ACT_SHOW_FAVORITES, k_fav, sizeof(k_fav)))
-            snprintf(k_fav, sizeof(k_fav), "Ctrl+F");
+            snprintf(k_fav, sizeof(k_fav), "(unbound)");
         if (!config_format_action_shortcut(ui->cfg, ACT_TOGGLE_HELP, k_help, sizeof(k_help)))
-            snprintf(k_help, sizeof(k_help), "F1");
+            snprintf(k_help, sizeof(k_help), "(unbound)");
         snprintf(tip1, sizeof(tip1), "%s  Focus Search", k_search);
         snprintf(tip2, sizeof(tip2), "%s  Subscription Feed", k_feed);
         snprintf(tip3, sizeof(tip3), "%s  Favorites", k_fav);
@@ -3207,10 +3207,11 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
 }
 
 static void region_shortcuts(const UiState *ui, char *out, size_t cap) {
-    bool forward = config_match_keybinding(ui->cfg, 0, XKB_KEY_F6) == ACT_NONE;
-    bool reverse = config_match_keybinding(ui->cfg, TT_MOD_SHIFT, XKB_KEY_F6) == ACT_NONE;
-    snprintf(out, cap, "%s%s%s", forward ? "F6" : "", forward && reverse ? " / " : "",
-             reverse ? "Shift+F6" : "");
+    char results[48], detail[48];
+    bool a = config_format_action_shortcut(ui->cfg, ACT_FOCUS_PLAYLIST, results, sizeof(results));
+    bool b = config_format_action_shortcut(ui->cfg, ACT_FOCUS_DETAIL, detail, sizeof(detail));
+    snprintf(out, cap, "%s%s%s%s%s", a ? results : "", a ? " results" : "",
+             a && b ? " / " : "", b ? detail : "", b ? " details" : "");
 }
 
 static void menu_shortcuts(const UiState *ui, char *out, size_t cap) {
@@ -3230,7 +3231,7 @@ static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) 
         case HIT_BTN_FAVS: *action = ACT_SHOW_FAVORITES; return "Favorites — channels and playlists";
         case HIT_BTN_HISTORY: *action = ACT_SHOW_HISTORY; return "Watch history";
         case HIT_BTN_HELP: *action = ACT_TOGGLE_HELP; return "Help";
-        case HIT_BTN_SETTINGS: return "Settings";
+        case HIT_BTN_SETTINGS: *action = ACT_SHOW_SETTINGS; return "Settings";
         case HIT_BTN_SORT: return "Sort results";
         case HIT_BTN_TYPE: return "Result type";
         case HIT_BTN_LIVE: return "Live filter";
@@ -3240,8 +3241,8 @@ static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) 
         case HIT_BTN_RETRY: return "Retry";
         case HIT_NOW_PLAYING: return "Show playing video";
         case HIT_LIST_AREA: {
-            static char hint[160];
-            char regions[48], menu[48];
+            static char hint[256];
+            char regions[128], menu[48];
             region_shortcuts(ui, regions, sizeof(regions));
             menu_shortcuts(ui, menu, sizeof(menu));
             snprintf(hint, sizeof(hint), "Results%s%s — %s menu", regions[0] ? " — " : "",
@@ -3329,30 +3330,45 @@ static PangoLayout *help_text_layout(cairo_t *cr, const UiState *ui,
 }
 
 static const struct {
-    const char *label, *key;
+    const char *label, *help;
     SettingField field;
+    const char *section;
 } settings_rows[ROW_COUNT] = {
-    [ROW_THEME] = {"Theme", "theme", SETTING_THEME},
-    [ROW_SCALE] = {"UI Scale", "scale", SETTING_SCALE},
-    [ROW_FONT] = {"Font Size", "font_size", SETTING_FONT},
-    [ROW_THUMB] = {"Thumbnail Size", "thumb_size", SETTING_THUMB},
-    [ROW_QUALITY] = {"Playback Quality", "video_format", SETTING_FORMAT},
-    [ROW_CODEC] = {"Video Codec", "video_format suffix", SETTING_FORMAT},
-    [ROW_HIDE_SHORTS] = {"Hide Shorts", "hide_shorts", SETTING_HIDE_SHORTS},
-    [ROW_FEED_HIDE_SHORTS] = {"Hide Shorts in Feed", "feed_hide_shorts", SETTING_FEED_HIDE_SHORTS},
-    [ROW_HIDE_MEMBERS_ONLY] = {"Hide Members-Only Videos", "hide_members_only", SETTING_HIDE_MEMBERS_ONLY},
-    [ROW_ORIGINAL_TITLES] = {"Original Titles and Descriptions", "original_titles", SETTING_ORIGINAL_TITLES},
-    [ROW_ALLOW_HDR] = {"Allow HDR", "allow_hdr", SETTING_ALLOW_HDR},
-    [ROW_REUSE_PLAYER] = {"Reuse Player Window", "reuse_player", SETTING_REUSE_PLAYER},
-    [ROW_FEED_AGE] = {"Feed Age Limit", "max_feed_age", SETTING_FEED_AGE},
-    [ROW_FEED_LIMIT] = {"Videos per Channel", "max_feed_videos_per_channel", SETTING_FEED_LIMIT},
-    [ROW_SPONSOR] = {"SponsorBlock", "sponsorblock", SETTING_SPONSOR},
-    [ROW_HISTORY] = {"Save History", "save_history", SETTING_HISTORY},
-    [ROW_INFINITE] = {"Infinite Scroll", "infinite_scroll", SETTING_INFINITE},
-    [ROW_DIM] = {"Dim Watched Videos", "dim_watched_videos", SETTING_DIM},
-    [ROW_METADATA] = {"Show Extra Metadata", "show_extra_metadata", SETTING_METADATA},
-    [ROW_SINGLE_CLICK] = {"Single-Click to Open", "single_click_select", SETTING_SINGLE_CLICK},
+    [ROW_THEME] = {"Theme", "Custom themes are read-only here", SETTING_THEME, "Appearance"},
+    [ROW_SCALE] = {"UI Scale", "Auto follows display scaling", SETTING_SCALE, NULL},
+    [ROW_FONT] = {"Font Size", "Text size in logical pixels", SETTING_FONT, NULL},
+    [ROW_THUMB] = {"Thumbnail Size", "Adjusts result row density", SETTING_THUMB, NULL},
+    [ROW_METADATA] = {"Show Extra Metadata", "Adds details to result rows", SETTING_METADATA, NULL},
+    [ROW_DIM] = {"Dim Watched Videos", "Makes watched items less prominent", SETTING_DIM, NULL},
+    [ROW_QUALITY] = {"Playback Quality", "Applies to the next video", SETTING_FORMAT, "Playback"},
+    [ROW_CODEC] = {"Video Codec", "Preferred codec for future playback", SETTING_FORMAT, NULL},
+    [ROW_ALLOW_HDR] = {"Allow HDR", "Allows HDR on future playback/downloads", SETTING_ALLOW_HDR, NULL},
+    [ROW_REUSE_PLAYER] = {"Reuse Player Window", "Reuses standalone mpv for the next video", SETTING_REUSE_PLAYER, NULL},
+    [ROW_SPONSOR] = {"SponsorBlock", "Auto/Manual requests third-party skip data", SETTING_SPONSOR, NULL},
+    [ROW_ORIGINAL_TITLES] = {"Original Titles and Descriptions", "Prefers original text when available", SETTING_ORIGINAL_TITLES, "Browsing & Feed"},
+    [ROW_HIDE_SHORTS] = {"Hide Shorts", "Filters Shorts from discovery results", SETTING_HIDE_SHORTS, NULL},
+    [ROW_FEED_HIDE_SHORTS] = {"Hide Shorts in Feed", "Uses InnerTube regardless of Feed Source", SETTING_FEED_HIDE_SHORTS, NULL},
+    [ROW_HIDE_MEMBERS_ONLY] = {"Hide Members-Only Videos", "Filters marked members-only items", SETTING_HIDE_MEMBERS_ONLY, NULL},
+    [ROW_FEED_RSS] = {"Feed Source", "RSS: up to 15/channel on the first page", SETTING_FEED_RSS, NULL},
+    [ROW_FEED_AGE] = {"Feed Age Limit", "Filters older videos on future requests", SETTING_FEED_AGE, NULL},
+    [ROW_FEED_LIMIT] = {"Videos per Channel", "Caps available first-page channel videos", SETTING_FEED_LIMIT, NULL},
+    [ROW_INFINITE] = {"Infinite Scroll", "Loads more results near the end", SETTING_INFINITE, NULL},
+    [ROW_SINGLE_CLICK] = {"Single-Click to Open", "Single click plays or opens an item", SETTING_SINGLE_CLICK, NULL},
+    [ROW_HISTORY] = {"Save History", "Records future plays; keeps existing history", SETTING_HISTORY, "Privacy"},
 };
+
+/* Shared content coordinates: headings add space without becoming row identities. */
+static double settings_row_top(double row_height, double heading_height, int row) {
+    double top = row * row_height;
+    for (int i = 0; i <= row && i < ROW_COUNT; i++) {
+        if (settings_rows[i].section) top += heading_height;
+    }
+    return top;
+}
+
+static double settings_rows_height(double row_height, double heading_height) {
+    return settings_row_top(row_height, heading_height, ROW_COUNT);
+}
 
 enum { SETTINGS_QUALITY_1080P60 = 4 };
 static const char *const settings_quality[] = {
@@ -3406,7 +3422,7 @@ static int settings_option_count(const SettingsPanel *s, int row) {
         case ROW_HISTORY: case ROW_INFINITE: case ROW_DIM: case ROW_METADATA:
         case ROW_HIDE_SHORTS: case ROW_FEED_HIDE_SHORTS: case ROW_HIDE_MEMBERS_ONLY:
         case ROW_ORIGINAL_TITLES: case ROW_ALLOW_HDR: case ROW_REUSE_PLAYER:
-        case ROW_SINGLE_CLICK: return 2;
+        case ROW_SINGLE_CLICK: case ROW_FEED_RSS: return 2;
         default: return 0;
     }
 }
@@ -3450,6 +3466,7 @@ static SettingsValues settings_values(const UiState *ui) {
         .options = {
             [ROW_HIDE_SHORTS] = s->pending[ROW_HIDE_SHORTS],
             [ROW_FEED_HIDE_SHORTS] = s->pending[ROW_FEED_HIDE_SHORTS],
+            [ROW_FEED_RSS] = s->pending[ROW_FEED_RSS],
             [ROW_HIDE_MEMBERS_ONLY] = s->pending[ROW_HIDE_MEMBERS_ONLY],
             [ROW_ORIGINAL_TITLES] = s->pending[ROW_ORIGINAL_TITLES],
             [ROW_ALLOW_HDR] = s->pending[ROW_ALLOW_HDR],
@@ -3471,6 +3488,7 @@ static const SettingsValues settings_defaults = {
     .options = {
         [ROW_HIDE_SHORTS] = CONFIG_DEFAULT_HIDE_SHORTS,
         [ROW_FEED_HIDE_SHORTS] = CONFIG_DEFAULT_FEED_HIDE_SHORTS,
+        [ROW_FEED_RSS] = true,
         [ROW_HIDE_MEMBERS_ONLY] = CONFIG_DEFAULT_HIDE_MEMBERS_ONLY,
         [ROW_ORIGINAL_TITLES] = CONFIG_DEFAULT_ORIGINAL_TITLES,
         [ROW_ALLOW_HDR] = CONFIG_DEFAULT_ALLOW_HDR,
@@ -3493,7 +3511,7 @@ static unsigned settings_diff(const UiState *ui, SettingsValues reference) {
         changed |= 1u << ROW_THEME;
     }
     if (reference.thumb != current.thumb) changed |= 1u << ROW_THUMB;
-    for (int row = ROW_QUALITY; row < ROW_COUNT; row++) {
+    for (int row = 0; row < ROW_COUNT; row++) {
         if (!settings_row_locked(&ui->settings, row) &&
             reference.options[row] != current.options[row]) changed |= 1u << row;
     }
@@ -3529,6 +3547,7 @@ static void settings_value_text(SettingsValues v, int row, char *out, size_t cap
             break;
         case ROW_FEED_AGE: snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_ages[option]); break;
         case ROW_FEED_LIMIT: snprintf(out, cap, "%d", option); break;
+        case ROW_FEED_RSS: snprintf(out, cap, "%s", option ? "RSS (fast)" : "YouTube (InnerTube)"); break;
         case ROW_SPONSOR: snprintf(out, cap, "%s", settings_sponsor[option]); break;
         default: snprintf(out, cap, "%s", option ? "On" : "Off"); break;
     }
@@ -3546,7 +3565,7 @@ static void settings_layout(UiState *ui, SettingsLayout *layout) {
     double text = fmin(ui->cfg->font_size * 1.20, fmin(text_width_limit, box.h / 8.5));
     double control = fmax(1.0, text * 1.75);
     double pad = fmin(SP_LG, fmin(box.w, box.h) * 0.05);
-    double row_content = 1.60 * control + pad * 0.5;
+    double row_content = 2.80 * control + pad * 0.5;
     double row = row_content + fmin(SP_SM, text * 0.45);
     bool preview = ui->settings.mode == SETTINGS_PREVIEW;
     double width = box.w - 2.0 * pad;
@@ -3554,7 +3573,7 @@ static void settings_layout(UiState *ui, SettingsLayout *layout) {
     PangoLayout *message = settings_message_layout(ui, width - pad, text_scale);
     int message_h = 0;
     if (message) pango_layout_get_pixel_size(message, NULL, &message_h);
-    double content_h = (preview ? ROW_COUNT * row : 0.0) + message_h;
+    double content_h = (preview ? settings_rows_height(row, control) : 0.0) + message_h;
     double height = fmin(box.h, content_h + 2.0 * control + 4.0 * pad);
     box.y += (box.h - height) * 0.5;
     box.h = height;
@@ -3590,7 +3609,7 @@ typedef struct {
 } SettingsDropdown;
 
 static SettingsDropdown settings_dropdown_layout(const SettingsPanel *s, const SettingsLayout *l) {
-    double y = l->body.y + s->focus * l->row - s->scroll;
+    double y = l->body.y + settings_row_top(l->row, l->control, s->focus) - s->scroll;
     Rect anchor = settings_row_control(l, y);
     double item_h = fmin(l->control, l->body.h);
     int count = settings_option_count(s, s->focus);
@@ -3776,11 +3795,11 @@ static void render_settings(UiState *ui, cairo_t *cr) {
     PangoLayout *message = s->message.len ? s->message_layout : NULL;
     int message_h = 0;
     if (message) pango_layout_get_pixel_size(message, NULL, &message_h);
-    double rows_h = preview ? ROW_COUNT * l.row : 0.0;
+    double rows_h = preview ? settings_rows_height(l.row, l.control) : 0.0;
     s->max_scroll = fmax(0.0, rows_h + message_h - l.body.h);
     s->scroll = fmin(s->scroll, s->max_scroll);
     if (preview && s->reveal && !s->dropdown && s->focus >= 0 && s->focus < ROW_COUNT) {
-        double top = s->focus * l.row;
+        double top = settings_row_top(l.row, l.control, s->focus);
         double height = l.row;
         if (top + height > s->scroll + l.body.h) s->scroll = top + height - l.body.h;
         s->scroll = fmax(0.0, fmin(top, fmin(s->scroll, s->max_scroll)));
@@ -3789,7 +3808,12 @@ static void render_settings(UiState *ui, cairo_t *cr) {
         SettingsValues current = settings_values(ui);
         unsigned modified = settings_diff(ui, settings_defaults);
         for (int i = 0; i < ROW_COUNT; i++) {
-            double y = l.body.y + i * l.row - s->scroll;
+            double y = l.body.y + settings_row_top(l.row, l.control, i) - s->scroll;
+            if (settings_rows[i].section) {
+                Rect section = {l.body.x, y - l.control, l.body.w, l.control};
+                settings_text_line(cr, ui, section, settings_rows[i].section, t->base.fg,
+                                   1.0, l.text_scale, true, PANGO_ALIGN_LEFT);
+            }
             bool locked = settings_row_locked(s, i);
             bool focus = s->focus == i && !locked;
             bool dropdown_open = focus && s->dropdown;
@@ -3797,20 +3821,20 @@ static void render_settings(UiState *ui, cairo_t *cr) {
             if (y + l.row > l.body.y && y < l.body.y + l.body.h) {
                 Rect reset = settings_reset_rect(&l, box);
                 double label_right = (modified & (1u << i)) ? reset.x : box.x;
-                bool show_codec_help = i == ROW_CODEC && locked;
                 Rect label = {l.body.x + 2.0, y, label_right - l.body.x - l.pad,
-                              l.row_content * (show_codec_help ? 0.37 : 0.53)};
+                              l.control};
                 settings_text_line(cr, ui, label, settings_rows[i].label, t->base.fg,
                                    1.0, l.text_scale, true, PANGO_ALIGN_LEFT);
                 label.y += label.h;
-                label.h *= 0.75;
-                settings_text_line(cr, ui, label, settings_rows[i].key, t->base.fg,
-                                   0.82, l.text_scale * 0.82, false, PANGO_ALIGN_LEFT);
-                if (show_codec_help) {
-                    label.y += label.h;
-                    settings_text_line(cr, ui, label, "Set all_codecs to false in tuitube.json",
-                                       t->base.fg, 0.82, l.text_scale * 0.72, false, PANGO_ALIGN_LEFT);
-                }
+                const char *help = i == ROW_CODEC && locked
+                    ? "Codec locked: set all_codecs to false in tuitube.json" : settings_rows[i].help;
+                PangoLayout *explanation = pango_cairo_create_layout(cr);
+                settings_style_text(explanation, ui, help, label.w, l.text_scale * 0.82, false);
+                pango_layout_set_wrap(explanation, PANGO_WRAP_WORD_CHAR);
+                set_cairo_color(cr, t->base.fg, 1.0);
+                cairo_move_to(cr, label.x, label.y);
+                pango_cairo_show_layout(cr, explanation);
+                g_object_unref(explanation);
                 char value[64], caption[80];
                 settings_value_text(current, i, value, sizeof(value));
                 if (locked) {
@@ -3896,28 +3920,40 @@ static void render_help_modal(UiState *ui, cairo_t *cr, Layout *L) {
         const char *fallback_key;
         const char *desc;
     };
-    static const struct HelpRow rows[] = {
-        {ACT_FOCUS_SEARCH_INPUT, "/", "Focus search bar"},
+    char sponsorblock_label[sizeof(ui->cfg->sponsorblock_key) + sizeof(" (mpv playback)")];
+    snprintf(sponsorblock_label, sizeof(sponsorblock_label), "%s (mpv playback)",
+             ui->cfg->sponsorblock_key);
+    const struct HelpRow rows[] = {
+        {ACT_NONE, "Search & navigation", "Effective bindings outside text entry"},
+        {ACT_FOCUS_SEARCH_INPUT, "", "Focus search bar"},
+        {ACT_FOCUS_PLAYLIST, "", "Focus results"},
+        {ACT_FOCUS_DETAIL, "", "Focus visible details"},
+        {ACT_NONE, "Escape / Down", "Leave search for results (Down needs results)"},
+        {ACT_NAV_BACK, "", "Navigate back in history"},
+        {ACT_NEXT_PAGE, "", "Load next page"},
+        {ACT_NONE, "j / k / Up / Down", "Contextual: move selection or scroll details"},
+        {ACT_NONE, "PageUp / PageDown / Home / End", "Contextual: move selection or scroll"},
+        {ACT_NONE, "Shift+Up / Down", "Contextual: scroll description while in List"},
+        {ACT_NONE, "Playback & library", "Enter submits while editing search"},
         {ACT_PLAY_VIDEO, "Enter", "Play video / Open channel or playlist"},
         {ACT_PLAY_PLAYLIST, "", "Play whole playlist in player"},
         {ACT_DOWNLOAD_VIDEO, "Ctrl+S", "Download selected video"},
-        {ACT_NAV_BACK, "Alt+Left", "Navigate back in history"},
-        {ACT_SHOW_FEED, "Ctrl+R", "Open Subscription Feed"},
-        {ACT_SHOW_FAVORITES, "Ctrl+F", "Open Favorites"},
-        {ACT_SHOW_HISTORY, "Ctrl+H", "Open Watch History"},
+        {ACT_SHOW_FEED, "", "Open Subscription Feed"},
+        {ACT_SHOW_FAVORITES, "", "Open Favorites"},
+        {ACT_SHOW_HISTORY, "", "Open Watch History"},
         {ACT_ADD_FAVORITES, "Ctrl+D", "Toggle Favorite channel / playlist"},
         {ACT_VIEW_USER_VIDEOS, "", "Open item's Channel"},
         {ACT_VIEW_RECOMMENDED_VIDEOS, "", "Load Recommended videos"},
-        {ACT_COPY_VIDEO_URL, "Ctrl+Y", "Copy item URL"},
-        {ACT_NEXT_PAGE, "Ctrl+N", "Load next page"},
+        {ACT_COPY_VIDEO_URL, "", "Copy item URL"},
+        {ACT_NONE, "App & layout", "/, ?, h, l, y and n type normally in search"},
+        {ACT_SHOW_SETTINGS, "", "Open Settings"},
         {ACT_TOGGLE_HELP, "F1 / ?", "Toggle this shortcut guide"},
         {ACT_QUIT, "Ctrl+Q", "Quit TuiTube"},
-        {ACT_NONE, "j / k / Up / Down", "Move list selection (or scroll details)"},
         {ACT_NONE, "Tab / Shift+Tab", "Visit controls, results and description links"},
-        {ACT_NONE, "F6 / Shift+F6", "Cycle regions: Search / List / Detail"},
-        {ACT_NONE, "Shift+Up / Down", "Scroll description while in List"},
-        {ACT_NONE, "Right-Click / Shift+F10", "Open item menu (arrows, Enter, Escape)"},
+        {ACT_NONE, "Right-Click / Shift+F10", "Open focused item's menu (arrows, Enter, Escape)"},
         {ACT_NONE, "Escape", "Close overlay or leave search box"},
+        {ACT_NONE, "F12 (mpv plugin)", "Host control: show or hide TuiTube"},
+        {ACT_NONE, sponsorblock_label, "Playback control: SponsorBlock skip"},
     };
 
     Rect body = {box.x + pad, title.y + title.h + pad * 0.5, box.w - 2.0 * pad, 0.0};
@@ -3935,17 +3971,14 @@ static void render_help_modal(UiState *ui, cairo_t *cr, Layout *L) {
     } text[ROW_COUNT];
     double total_h = 0.0;
     for (size_t i = 0; i < ROW_COUNT; i++) {
-        char kbuf[48] = {0};
+        char kbuf[512] = {0};
         if (rows[i].act != ACT_NONE) {
-            if (!config_format_action_shortcut(ui->cfg, rows[i].act, kbuf, sizeof(kbuf))) {
-                if (rows[i].fallback_key[0]) snprintf(kbuf, sizeof(kbuf), "%s", rows[i].fallback_key);
-                else snprintf(kbuf, sizeof(kbuf), "(unbound)");
+            if (!config_format_action_aliases(ui->cfg, rows[i].act, kbuf, sizeof(kbuf))) {
+                bool overflow = kbuf[0] != '\0';
+                snprintf(kbuf, sizeof(kbuf), "%s", overflow ? "(too many aliases to display)" : "(unbound)");
             }
         } else {
-            if (!strcmp(rows[i].fallback_key, "F6 / Shift+F6")) {
-                region_shortcuts(ui, kbuf, sizeof(kbuf));
-                if (!kbuf[0]) snprintf(kbuf, sizeof(kbuf), "(unbound)");
-            } else if (!strcmp(rows[i].fallback_key, "Right-Click / Shift+F10")) {
+            if (!strcmp(rows[i].fallback_key, "Right-Click / Shift+F10")) {
                 menu_shortcuts(ui, kbuf, sizeof(kbuf));
             } else snprintf(kbuf, sizeof(kbuf), "%s", rows[i].fallback_key);
         }
@@ -5224,6 +5257,7 @@ static void settings_open(UiState *ui) {
         .pending = {
             [ROW_HIDE_SHORTS] = cfg->hide_shorts,
             [ROW_FEED_HIDE_SHORTS] = cfg->feed_hide_shorts,
+            [ROW_FEED_RSS] = cfg->feed_use_rss,
             [ROW_HIDE_MEMBERS_ONLY] = cfg->hide_members_only,
             [ROW_ORIGINAL_TITLES] = cfg->original_titles,
             [ROW_ALLOW_HDR] = cfg->allow_hdr,
@@ -5310,7 +5344,7 @@ static void settings_show_summary(UiState *ui, const char *notice) {
         sb_appendf(&s->message, "\n\nPrevious max_feed_age\n%s", s->original_age);
     }
     if (changed & ((1u << ROW_HIDE_SHORTS) | (1u << ROW_FEED_HIDE_SHORTS) |
-                   (1u << ROW_HIDE_MEMBERS_ONLY) | (1u << ROW_FEED_AGE) | (1u << ROW_FEED_LIMIT))) {
+                   (1u << ROW_HIDE_MEMBERS_ONLY) | (1u << ROW_FEED_RSS) | (1u << ROW_FEED_AGE) | (1u << ROW_FEED_LIMIT))) {
         sb_append(&s->message, "\n\nFiltering and feed limits apply to subsequent requests.");
     }
     if (changed & ((1u << ROW_ALLOW_HDR) | (1u << ROW_REUSE_PLAYER))) {
@@ -5335,6 +5369,7 @@ static void settings_apply(UiState *ui, int field, SettingsValues value) {
             case ROW_SINGLE_CLICK: cfg->single_click_select = value.options[field]; break;
             case ROW_HIDE_SHORTS:
             case ROW_FEED_HIDE_SHORTS:
+            case ROW_FEED_RSS:
             case ROW_HIDE_MEMBERS_ONLY:
             case ROW_ORIGINAL_TITLES:
             case ROW_ALLOW_HDR:
@@ -5389,7 +5424,8 @@ static void settings_open_dropdown(UiState *ui) {
     SettingsPanel *s = &ui->settings;
     int selected = -1;
     if (s->focus == ROW_THEME) selected = settings_theme_index(ui->cfg->theme_name);
-    if (s->focus >= ROW_QUALITY) selected = settings_values(ui).options[s->focus];
+    if (s->focus >= 0 && s->focus < ROW_COUNT && s->focus != ROW_THEME && s->focus != ROW_SCALE)
+        selected = settings_values(ui).options[s->focus];
     if (s->focus == ROW_SPONSOR) selected = SPONSORBLOCK_AUTO - selected;
     if (s->focus == ROW_SCALE) {
         for (int i = 0; i < settings_option_count(s, ROW_SCALE); i++) {
@@ -5483,6 +5519,7 @@ static void settings_activate(UiState *ui, int control) {
         ConfigPendingSettings pending = {
             .hide_shorts = s->pending[ROW_HIDE_SHORTS],
             .feed_hide_shorts = s->pending[ROW_FEED_HIDE_SHORTS],
+            .feed_use_rss = s->pending[ROW_FEED_RSS],
             .hide_members_only = s->pending[ROW_HIDE_MEMBERS_ONLY],
             .original_titles = s->pending[ROW_ORIGINAL_TITLES],
             .allow_hdr = s->pending[ROW_ALLOW_HDR],
@@ -5535,7 +5572,7 @@ static int settings_hit(UiState *ui, double x, double y) {
     unsigned modified = settings_diff(ui, settings_defaults);
     for (int i = 0; i < ROW_COUNT; i++) {
         if (settings_row_locked(s, i)) continue;
-        double top = l.body.y + i * l.row - s->scroll;
+        double top = l.body.y + settings_row_top(l.row, l.control, i) - s->scroll;
         Rect value = settings_row_control(&l, top);
         if (pt_in_rect(x, y, value)) return i;
         if ((modified & (1u << i)) && pt_in_rect(x, y, settings_reset_rect(&l, value))) {
@@ -6450,6 +6487,22 @@ static void execute_action(UiState *ui, KeyAction act) {
             ui->search_sel_all = false;
             set_focus_zone(ui, FOCUS_LIST);
             break;
+        case ACT_FOCUS_DETAIL: {
+            FocusTarget targets[100];
+            size_t n = focus_targets(ui, targets);
+            ssize_t first = -1;
+            for (size_t i = 0; i < n; i++) {
+                if (targets[i].id >= HIT_ACT_PLAY || targets[i].id == HIT_DETAIL_DESCRIPTION) {
+                    if (first < 0) first = (ssize_t)i;
+                    if (targets[i].id == HIT_DETAIL_DESCRIPTION) { first = (ssize_t)i; break; }
+                }
+            }
+            if (first >= 0) focus_target(ui, targets[first]);
+            break;
+        }
+        case ACT_SHOW_SETTINGS:
+            settings_open(ui);
+            break;
         case ACT_NAV_BACK:
             if (ui->cbs.on_navigate_back) ui->cbs.on_navigate_back(ui->user_ctx);
             break;
@@ -6601,12 +6654,6 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         }
         return;
     }
-    if (!ui->show_help && !ui->ctx_menu.open && mods == TT_MOD_CTRL && sym == XKB_KEY_comma &&
-        config_match_keybinding(ui->cfg, mods, sym) == ACT_NONE) {
-        settings_open(ui);
-        wayland_request_redraw(ui->wl);
-        return;
-    }
 
     if (ui->show_help) {
         if (sym == XKB_KEY_Escape ||
@@ -6658,35 +6705,8 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
         return;
     }
     if (tab) { traverse_focus(ui, reverse); return; }
-    if (binding != ACT_NONE && (sym == XKB_KEY_F6 || sym == XKB_KEY_F10)) {
+    if (binding != ACT_NONE && sym == XKB_KEY_F10) {
         execute_action(ui, binding);
-        return;
-    }
-    if (binding == ACT_NONE && sym == XKB_KEY_F6 && !(mods & ~TT_MOD_SHIFT)) {
-        ui->keyboard_hints = true;
-        if (ui->focus_id == HIT_SEARCH_BOX ||
-            (ui->focus_id == HIT_NONE && ui->focus_zone == FOCUS_SEARCH))
-            ime_commit_preedit_locally(ui);
-        FocusTarget targets[100];
-        size_t n = focus_targets(ui, targets);
-        FocusZone next = ui->focus_zone;
-        bool found = false;
-        for (int step = 0; step < 3 && !found; step++) {
-            next = (FocusZone)(((int)next + (reverse ? 2 : 1)) % 3);
-            ssize_t first = -1;
-            for (size_t i = 0; i < n; i++) {
-                bool match = next == FOCUS_SEARCH ? targets[i].id == HIT_SEARCH_BOX :
-                    next == FOCUS_LIST ? targets[i].id == HIT_LIST_AREA :
-                    (targets[i].id >= HIT_ACT_PLAY || targets[i].id == HIT_DETAIL_DESCRIPTION);
-                if (!match) continue;
-                if (first < 0) first = (ssize_t)i;
-                if (next != FOCUS_DETAIL || targets[i].id == HIT_DETAIL_DESCRIPTION) {
-                    first = (ssize_t)i; break;
-                }
-            }
-            if (first >= 0) { focus_target(ui, targets[first]); found = true; }
-        }
-        wayland_request_redraw(ui->wl);
         return;
     }
     if (binding == ACT_NONE && sym == XKB_KEY_F10 && mods == TT_MOD_SHIFT &&

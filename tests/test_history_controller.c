@@ -190,6 +190,19 @@ int main(void) {
     FavoriteList disk={0};
     assert(favlist_load(&disk,favorite_file) && !disk.count);
     favlist_free(&disk);favlist_free(&a.favs);assert(unlink(favorite_file)==0);free(favorite_file);
+    MediaItem video={.kind=ITEM_VIDEO,.id="video-favorite",.title="Video",
+        .author="Kurzgesagt",.author_id="UCKurzgesagt",.author_thumbnail_url="https://yt3.googleusercontent.com/kurzgesagt"};
+    media_list_free(&u.list);assert(media_list_append_copy(&u.list,&video));u.selected=0;
+    a.view_mode=MODE_SEARCH;cb_toggle_favorite(&a);
+    assert(a.favs.count==1 && !strcmp(a.favs.items[0].id,"UCKurzgesagt"));
+    assert(!strcmp(a.favs.items[0].thumbnail_url,"https://yt3.googleusercontent.com/kurzgesagt"));
+    char *favorite_refresh_file=favlist_path(&a);assert(favorite_refresh_file);
+    FavoriteList refreshed={0};assert(favlist_load(&refreshed,favorite_refresh_file));
+    assert(refreshed.count==1 && !strcmp(refreshed.items[0].thumbnail_url,"https://yt3.googleusercontent.com/kurzgesagt"));
+    favlist_free(&refreshed);
+    cb_toggle_favorite(&a);assert(!a.favs.count);
+    assert(unlink(favorite_refresh_file)==0);free(favorite_refresh_file);
+    media_list_free(&u.list);
     assert(favlist_add(&a.favs,&favorite));
     for (int failure=0;failure<2;failure++) {
         request_allocations=0;fail_request_allocation=failure;

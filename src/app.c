@@ -2391,6 +2391,7 @@ static void cb_toggle_favorite(void *ctx) {
         fi.kind = ITEM_CHANNEL;
         snprintf(fi.id, sizeof(fi.id), "%s", it->author_id);
         fi.title = tt_strdup((it->author && it->author[0]) ? it->author : it->author_id);
+        fi.thumbnail_url = it->author_thumbnail_url;
     } else {
         ui_set_status(app->ui, "Cannot favorite: missing channel/playlist ID");
         return;
