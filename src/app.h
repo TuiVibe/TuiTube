@@ -96,6 +96,10 @@ typedef struct {
     SearchFilter last_filter;
     char *last_browse_id;
     char *last_browse_params;
+    ChannelTab channel_tab;
+    ChannelSort channel_sort;
+    bool browse_pending;
+    bool channel_snapshot_valid; /* A completed page, including empty results. */
     char *last_next_video_id;
     char *last_heading;
 } AppState;

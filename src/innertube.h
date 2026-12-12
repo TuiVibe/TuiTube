@@ -10,6 +10,8 @@
 
 #define INNERTUBE_CHAN_VIDEOS_PARAMS  "EgZ2aWRlb3PyBgQKAjoA"
 #define INNERTUBE_CHAN_STREAMS_PARAMS "EgdzdHJlYW1z8gYECgJ6AA=="
+#define INNERTUBE_CHAN_PLAYLISTS_PARAMS "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA"
+#define INNERTUBE_CHAN_SEARCH_PARAMS "EgZzZWFyY2jyBgQKAloA"
 
 typedef enum {
     SORT_RELEVANCE = 0,
@@ -50,7 +52,7 @@ typedef struct {
     char id[128];
     char list_id[128];
     char resolved_url[256];
-    bool prefer_live_tab;
+    ChannelTab channel_tab;
     bool is_short;
 } ParsedUrl;
 
@@ -98,7 +100,12 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
 bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
                               const char *continuation, bool hide_members_only,
                               bool hide_shorts,
-                              MediaList *out_list, char *err_buf, size_t err_cap);
+                               MediaList *out_list, char *err_buf, size_t err_cap);
+bool innertube_browse_channel_view(CURL *curl, const char *channel_id,
+                                   ChannelTab tab, ChannelSort sort, const char *query,
+                                   const char *continuation, bool hide_members_only,
+                                   bool hide_shorts, MediaList *out_list,
+                                   char *err_buf, size_t err_cap);
 bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
                                     bool hide_members_only, MediaItem *out);
 bool innertube_autoplay(CURL *curl, const char *video_id, bool hide_members_only, MediaItem *out);

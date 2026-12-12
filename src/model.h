@@ -16,6 +16,19 @@ typedef enum {
     ITEM_PLAYLIST = 2
 } ItemKind;
 
+typedef enum {
+    CHANNEL_TAB_VIDEOS = 0,
+    CHANNEL_TAB_LIVE,
+    CHANNEL_TAB_PLAYLISTS,
+    CHANNEL_TAB_SEARCH
+} ChannelTab;
+
+typedef enum {
+    CHANNEL_SORT_NEWEST = 0,
+    CHANNEL_SORT_POPULAR,
+    CHANNEL_SORT_OLDEST
+} ChannelSort;
+
 typedef struct {
     ItemKind kind;
     char id[64];
@@ -86,6 +99,8 @@ typedef struct {
     int filter_sort;
     int filter_type;
     bool filter_live_only;
+    ChannelTab channel_tab;
+    ChannelSort channel_sort;
     char *query;
     char *browse_id;
     char *browse_params;

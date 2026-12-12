@@ -154,7 +154,8 @@ void ui_set_now_playing(UiState *u, uint64_t session, const char *id, const char
 }
 void ui_set_status(UiState *u, const char *fmt, ...) {++u->statuses;(void)fmt;}
 void ui_set_nav_state(UiState *u, UiViewKind k, bool b) {(void)u;(void)k;(void)b;}
-void ui_set_channel_tabs(UiState *u, bool a, bool b) {(void)u;(void)a;(void)b;}
+void ui_set_channel_tabs(UiState *u, bool a, ChannelTab t, ChannelSort s) {(void)u;(void)a;(void)t;(void)s;}
+SearchFilter ui_get_filter(const UiState *u) {(void)u;return (SearchFilter){0};}
 void ui_set_loading_more(UiState *u, bool b) {(void)u;(void)b;}
 MediaList *ui_get_list(UiState *u) {return &u->list;}
 ssize_t ui_get_selected_index(const UiState *u) {return u->list.count ? 0 : -1;}
@@ -172,6 +173,8 @@ void ui_set_list(UiState *u, MediaList *l, bool append) {
 }
 void ui_set_filter(UiState *u,SearchFilter f) {(void)u;(void)f;}
 void ui_set_search_text(UiState *u, const char *s) {(void)u;(void)s;}
+void ui_clear_search_if_matches(UiState *u, const char *s) {(void)u;(void)s;}
+void ui_set_channel_search_text(UiState *u, const char *s) {(void)u;(void)s;}
 void ui_restore_list_state(UiState *u, MediaList *l, ssize_t i, double scroll) {
     (void)i;(void)scroll;ui_set_list(u,l,false);
 }

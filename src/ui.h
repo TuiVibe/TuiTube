@@ -48,7 +48,9 @@ typedef struct {
     void (*on_now_playing)(void *ctx, uint64_t session);
     void (*on_browse)(void *ctx);
     void (*on_retry)(void *ctx);
-    void (*on_switch_channel_tab)(void *ctx, bool live_tab);
+    void (*on_switch_channel_tab)(void *ctx, ChannelTab tab);
+    void (*on_channel_search)(void *ctx, const char *query);
+    void (*on_channel_sort)(void *ctx, ChannelSort sort);
 } UiCallbacks;
 
 UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
@@ -75,7 +77,7 @@ void ui_on_thumb_loaded(UiState *ui, const char *key, cairo_surface_t *surf);
 void ui_on_thumb_request_failed(UiState *ui, const char *key);
 void ui_set_loading_more(UiState *ui, bool loading);
 void ui_set_nav_state(UiState *ui, UiViewKind view_kind, bool can_go_back);
-void ui_set_channel_tabs(UiState *ui, bool show_tabs, bool live_tab);
+void ui_set_channel_tabs(UiState *ui, bool show_tabs, ChannelTab tab, ChannelSort sort);
 void ui_set_busy(UiState *ui, bool busy);
 void ui_set_error(UiState *ui, const char *err_msg);
 
@@ -85,6 +87,8 @@ const MediaItem *ui_get_detail_item(const UiState *ui);
 SearchFilter ui_get_filter(const UiState *ui);
 void ui_set_filter(UiState *ui, SearchFilter filter);
 void ui_set_search_text(UiState *ui, const char *text);
+void ui_clear_search_if_matches(UiState *ui, const char *submitted);
+void ui_set_channel_search_text(UiState *ui, const char *text);
 double ui_get_list_scroll(const UiState *ui);
 ssize_t ui_get_selected_index(const UiState *ui);
 void ui_restore_list_state(UiState *ui, MediaList *restored, ssize_t selected_idx, double scroll_y);

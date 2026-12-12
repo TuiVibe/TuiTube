@@ -166,7 +166,7 @@ tuitube-debug: $(DBG_OBJS)
 build/test_runner: $(TST_OBJS)
 	$(CC) $(CFLAGS_DEBUG) $(LDFLAGS_DEBUG) -o $@ $^ $(PKG_LIBS)
 
-REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c tests/test_process_regressions.c tests/test_idle_wait.c
+REGRESSION_SRCS := tests/test_ui_regressions.c tests/test_history_controller.c tests/test_shorts_policy.c tests/test_mpv_import.c tests/test_http_dispatch.c tests/test_process_regressions.c tests/test_idle_wait.c tests/test_channel_browser.c
 REGRESSION_BINS := $(patsubst tests/%.c,build/%,$(REGRESSION_SRCS))
 REGRESSION_FLAGS := $(CFLAGS_DEBUG) -D_XOPEN_SOURCE=700 -UNDEBUG -ffunction-sections -fdata-sections
 
@@ -199,6 +199,9 @@ bench-ui-text: build/bench_ui_text
 build/test_history_controller: build/regression/tests/test_history_controller.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o build/regression/src/image.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
 
+build/test_channel_browser: build/regression/tests/test_channel_browser.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o build/regression/src/sponsorblock.o
+	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
+
 build/test_shorts_policy: build/regression/tests/test_shorts_policy.o build/regression/src/model.o build/regression/src/util.o build/regression/src/config.o build/regression/src/player.o build/regression/src/history_store.o build/regression/src/innertube.o
 	$(CC) $(LDFLAGS_DEBUG) -Wl,--gc-sections -o $@ $^ $(PLUGIN_LIBS)
 
@@ -215,6 +218,7 @@ build/test_http_dispatch: build/regression/tests/test_http_dispatch.o build/regr
 
 build/regression/tests/test_ui_regressions.o: src/ui.c src/mpv_plugin.c
 build/regression/tests/test_history_controller.o: src/app.c
+build/regression/tests/test_channel_browser.o: src/app.c
 build/regression/tests/test_shorts_policy.o: src/app.c
 build/regression/tests/test_mpv_import.o: src/app.c src/mpv_plugin.c
 build/regression/tests/test_http_dispatch.o: src/http.c
@@ -255,6 +259,7 @@ test: build/test_runner tuitube.so $(REGRESSION_BINS)
 	./build/test_runner
 	./build/test_ui_regressions
 	./build/test_history_controller
+	./build/test_channel_browser
 	./build/test_shorts_policy
 	./build/test_mpv_import
 	./build/test_http_dispatch

@@ -73,10 +73,13 @@ void ui_set_now_playing(UiState *u, uint64_t session, const char *id, const char
 }
 void ui_set_status(UiState *u,const char *fmt,...){(void)u;(void)fmt;}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b){(void)u;(void)k;(void)b;}
-void ui_set_channel_tabs(UiState *u,bool a,bool b){(void)u;(void)a;(void)b;}
+void ui_set_channel_tabs(UiState *u,bool a,ChannelTab t,ChannelSort s){(void)u;(void)a;(void)t;(void)s;}
+SearchFilter ui_get_filter(const UiState *u) {(void)u;return (SearchFilter){0};}
 void ui_set_loading_more(UiState *u,bool b) {(void)u;(void)b;}
 void ui_set_filter(UiState *u,SearchFilter f) {(void)u;(void)f;}
 void ui_set_search_text(UiState *u,const char *s){(void)u;(void)s;}
+void ui_clear_search_if_matches(UiState *u,const char *s){(void)u;(void)s;}
+void ui_set_channel_search_text(UiState *u,const char *s){(void)u;(void)s;}
 bool http_request(CURL *c,const char *url,const char *body,const char **h,size_t n,size_t max,HttpResponse *r){
     (void)c;(void)url;(void)body;(void)h;(void)n;(void)max;(void)r;assert(false);return false;
 }

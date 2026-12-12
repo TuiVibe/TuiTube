@@ -1196,7 +1196,9 @@ static UiState *review_ui(TuiTubeConfig *cfg) {
     ui_set_list(u,&list,false);u->win_w=1366;u->win_h=900;ux_render(u);return u;
 }
 static void composition(UiState *u,const char *text,size_t cursor,const char *preedit) {
-    set_focus_zone(u,FOCUS_SEARCH);ui_set_search_text(u,text);
+    bool channel=u->focus_id==HIT_CHANNEL_SEARCH_BOX;
+    focus_search_editor(u,channel);
+    if(channel) ui_set_channel_search_text(u,text); else ui_set_search_text(u,text);
     u->search_cursor=cursor;u->search_sel_all=false;
     ime_clear_preedit(u);u->ime_preedit=tt_strdup(preedit);u->ime_preedit_len=strlen(preedit);
 }
@@ -1227,6 +1229,437 @@ static void observe_detail(void *ctx) {
     snprintf(observed_author,sizeof(observed_author),"%s",it->author_id ? it->author_id : "");
     observed_kind=it->kind;
 }
+static int channel_searches, channel_tabs, channel_sorts;
+static void review_focus(UiState *u,HitId id);
+static char channel_submitted[256];
+static ChannelTab observed_tab;
+static ChannelSort observed_sort;
+static void observe_channel_search(void *ctx, const char *query) {
+    (void)ctx; channel_searches++; snprintf(channel_submitted,sizeof(channel_submitted),"%s",query);
+}
+static void observe_channel_tab(void *ctx, ChannelTab tab) {
+    (void)ctx; channel_tabs++; observed_tab=tab;
+}
+static void observe_channel_sort(void *ctx, ChannelSort sort) {
+    (void)ctx; channel_sorts++; observed_sort=sort;
+}
+static UiState *channel_ui(TuiTubeConfig *cfg) {
+    UiState *u=review_ui(cfg);
+    u->cbs.on_channel_search=observe_channel_search;
+    u->cbs.on_switch_channel_tab=observe_channel_tab;
+    u->cbs.on_channel_sort=observe_channel_sort;
+    ui_set_nav_state(u,UI_VIEW_BROWSE,false);
+    ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+    return u;
+}
+
+static void test_channel_hide(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    for (int mode=0;mode<5;mode++) {
+        ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+        ui_set_search_text(u,"global");
+        assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+        composition(u,"local",2,"!");
+        if (mode==0) assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+        if (mode==1) assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+        if (mode==2) ux_key(u,0,XKB_KEY_Escape);
+        if (mode==3) ui_set_channel_tabs(u,true,CHANNEL_TAB_LIVE,CHANNEL_SORT_NEWEST);
+        if (mode==4) {
+            ux_key(u,TT_MOD_CTRL,XKB_KEY_Return);
+            assert(!strcmp(submitted,"lo!cal"));
+            ui_set_nav_state(u,UI_VIEW_SEARCH,true);
+            ui_set_channel_tabs(u,false,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+        }
+        assert(!u->channel_search_open && !u->editing_channel && !u->ime_preedit_len);
+        assert(u->focus_id!=HIT_CHANNEL_SEARCH_BOX && !strcmp(u->search_buf,"global"));
+        if (mode!=3) assert(u->focus_id==HIT_LIST_AREA);
+        set_focus_zone(u,FOCUS_LIST);
+        ux_key(u,0,XKB_KEY_slash);
+        ui_on_key(u,0,XKB_KEY_x,"x",true);
+        assert(u->focus_id==HIT_SEARCH_BOX && !strcmp(u->search_buf,"x"));
+        set_focus_zone(u,FOCUS_LIST);
+        ux_key(u,TT_MOD_CTRL,XKB_KEY_l);
+        ui_on_key(u,0,XKB_KEY_y,"y",true);
+        assert(u->focus_id==HIT_SEARCH_BOX && !strcmp(u->search_buf,"y"));
+        if (mode==4) {
+            composition(u,"y",1,"z");
+            ui_set_channel_tabs(u,false,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+            assert(u->focus_id==HIT_SEARCH_BOX && !strcmp(u->ime_preedit,"z"));
+            ui_set_nav_state(u,UI_VIEW_BROWSE,true);
+            ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+        }
+        assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+        bool committed=mode==0 || mode==4;
+        assert(!strcmp(u->search_buf,committed ? "lo!cal" : "local"));
+        assert(u->search_cursor==(committed ? 3u : 2u));
+        ux_key(u,0,XKB_KEY_Escape);
+        assert(!u->editing_channel && !strcmp(u->search_buf,"y"));
+    }
+    ui_destroy(u); config_free(&cfg);
+}
+
+static bool has_target(UiState *u, HitId id) {
+    FocusTarget targets[100]; size_t n=focus_targets(u,targets);
+    for (size_t i=0;i<n;i++) if (targets[i].id==id) return true;
+    return false;
+}
+
+static void test_channel_drafts(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    int global=submitted_count, local=channel_searches;
+    for (int channel=0;channel<2;channel++) {
+        HitId input=channel ? HIT_CHANNEL_SEARCH_BOX : HIT_SEARCH_BOX;
+        HitId clear=channel ? HIT_BTN_CHANNEL_CLEAR : HIT_BTN_SEARCH_CLEAR;
+        HitId other_clear=channel ? HIT_BTN_SEARCH_CLEAR : HIT_BTN_CHANNEL_CLEAR;
+        const char *draft=channel ? "local" : "global";
+        const char *placeholder=channel ? "Search YouTube or paste URL..." : "Search this channel...";
+        for (int populated=0;populated<2;populated++) {
+            const char *other=populated ? "opposite" : "";
+            if (channel) ui_set_search_text(u,other);
+            else ui_set_channel_search_text(u,other);
+            focus_search_editor(u,channel);
+            composition(u,draft,strlen(draft),"世界");
+            help_capture[0]=0; capture_help=true; ux_render(u); capture_help=false;
+            const char *match=strstr(help_capture,"世界");
+            assert(match && !strstr(match+1,"世界"));
+            assert(strstr(help_capture,channel ? "local世界" : "global世界"));
+            assert(strstr(help_capture,populated ? other : placeholder));
+            assert(u->focus_id==input && u->editing_channel==channel && !strcmp(u->ime_preedit,"世界"));
+            assert(!strcmp(u->search_buf,draft) && !strcmp(u->other_search.buf,other));
+            composition(u,"",0,"世界");
+            help_capture[0]=0; capture_help=true; ux_render(u); capture_help=false;
+            match=strstr(help_capture,"世界");
+            assert(match && !strstr(match+1,"世界") && has_target(u,clear));
+            assert(has_target(u,other_clear)==populated);
+        }
+
+        /* The other editor is active when the pointer enters this field. */
+        for (int populated=0;populated<2;populated++) {
+            if (channel) ui_set_channel_search_text(u,populated ? draft : "");
+            else ui_set_search_text(u,populated ? draft : "");
+            focus_search_editor(u,!channel);
+            const char *other=populated ? "" : "keep";
+            if (channel) ui_set_search_text(u,other);
+            else ui_set_channel_search_text(u,other);
+            ux_render(u);
+            Rect r=channel ? u->last_layout.btn_channel_clear : u->last_layout.btn_search_clear;
+            double x=r.x+r.w/2, y=r.y+r.h/2;
+            assert(hit_test(u,&u->last_layout,x,y)==(populated ? clear : input));
+            assert(has_target(u,clear)==populated);
+            pointer(u,TT_BTN_LEFT,true,false,x,y);
+            assert(u->focus_id==input && !u->search_len && !strcmp(u->other_search.buf,other));
+            ux_key(u,0,XKB_KEY_Tab);
+            assert(u->focus_id==(channel ? HIT_BTN_CHANNEL_GO : HIT_BTN_GO));
+        }
+        ui_set_search_text(u,"global"); ui_set_channel_search_text(u,"local");
+        focus_search_editor(u,!channel); ux_render(u);
+        Rect r=channel ? u->last_layout.btn_channel_clear : u->last_layout.btn_search_clear;
+        pointer(u,TT_BTN_LEFT,true,false,r.x+r.w/2,r.y+r.h/2);
+        assert(!u->search_len && !strcmp(u->other_search.buf,channel ? "global" : "local"));
+    }
+    assert(submitted_count==global && channel_searches==local);
+    ui_destroy(u); config_free(&cfg);
+}
+
+static MediaList channel_rows(void) {
+    MediaList list={0};
+    for (int i=0;i<40;i++) {
+        MediaItem row={.kind=ITEM_VIDEO,.title="Row"};
+        snprintf(row.id,sizeof(row.id),"row%d",i);
+        assert(media_list_append_copy(&list,&row));
+    }
+    return list;
+}
+
+static void test_channel_scroll(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    for (int mode=0;mode<7;mode++) {
+        MediaList rows=channel_rows();
+        ui_restore_list_state(u,&rows,6,350);
+        ui_set_channel_search_text(u,"accepted");
+        assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+        ux_render(u);
+        u->list_scroll_y=410;
+        if (mode==1) {
+            rows=channel_rows();
+            ui_set_list(u,&rows,true);
+        } else if (mode==2) {
+            assert(activate_control(u,HIT_BTN_CHANNEL_GO));
+        } else if (mode==3) {
+            rows=channel_rows();
+            ui_restore_list_state(u,&rows,4,190);
+        } else if (mode>=4) {
+            int before=channel_searches;
+            ui_on_key(u,0,XKB_KEY_x,"x",true);
+            if (mode==4) ux_key(u,0,XKB_KEY_Return);
+            if (mode==5) ux_key(u,0,XKB_KEY_KP_Enter);
+            if (mode==6) assert(activate_control(u,HIT_BTN_CHANNEL_GO));
+            assert(channel_searches==before+1 && !strcmp(channel_submitted,"acceptedx"));
+            assert(!strcmp(u->channel_query,"accepted"));
+            rows=channel_rows();
+            ui_set_list(u,&rows,false);
+        }
+        assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+        ux_render(u);
+        assert(!u->channel_search_saved_scroll);
+        assert(u->selected_idx==(mode<3 ? 6 : mode==3 ? 4 : 0));
+        assert(u->list_scroll_y==(mode<3 ? 350 : mode==3 ? 190 : 0));
+    }
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void test_empty_channel_escape(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    MediaList empty={0}; ui_set_list(u,&empty,false);
+    AppState app={.ui=u,.cfg=cfg};
+    WaylandApp w={.app=&app,.mpv=(mpv_handle *)1,.fb_fd=-1,.visible=true};
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    send_escape(&w);
+    assert(w.visible && !u->channel_search_open && u->focus_id==HIT_LIST_AREA);
+    send_escape(&w);
+    assert(!w.visible);
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    ux_key(u,0,XKB_KEY_Escape);
+    assert(!u->channel_search_open && !u->editing_channel && u->focus_id==HIT_LIST_AREA);
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void test_handle_draft(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    focus_search_editor(u,false);
+    composition(u,"@fixture",8,"世界");
+    ui_set_channel_search_text(u,"local");
+    ui_clear_search_if_matches(u,"@fixture");
+    assert(u->focus_id==HIT_SEARCH_BOX && !strcmp(u->search_buf,"@fixture"));
+    assert(u->ime_preedit_len && !strcmp(u->ime_preedit,"世界"));
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    composition(u,"local",2,"世界");
+    ui_clear_search_if_matches(u,"@Fixture");
+    assert(!strcmp(u->other_search.buf,"@fixture"));
+    ui_clear_search_if_matches(u,"@fixture");
+    assert(!u->other_search.len && !u->other_search.buf[0]);
+    assert(u->focus_id==HIT_CHANNEL_SEARCH_BOX && u->search_cursor==2);
+    assert(!strcmp(u->search_buf,"local") && u->ime_preedit_len && !strcmp(u->ime_preedit,"世界"));
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void test_channel_actions(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    u->show_filters=false;
+    u->cbs.on_download_video=callback_void;
+    u->cbs.on_view_channel=callback_void;
+    u->cbs.on_view_recommended=callback_void;
+    u->cbs.on_toggle_favorite=callback_void;
+    MediaItem item={.id="review",.kind=ITEM_VIDEO,.title="A video with a title",
+        .author="Channel author",.author_id="UCfixture",.view_count_text="123 views"};
+    for (int long_text=0;long_text<2;long_text++) {
+        if (long_text) {
+            item.title="A long title that wraps across several lines in a narrow detail pane "
+                       "and would push the action buttons below the viewport. "
+                       "This extra text forces a single line even after removing the thumbnail "
+                       "and reducing all of the vertical gaps to their minimum sizes.";
+            item.author="A channel name long enough to push metadata onto its own line";
+        }
+        MediaList list={0}; assert(media_list_append_copy(&list,&item)); ui_set_list(u,&list,false);
+        for (int wide=0;wide<2;wide++) {
+            ui_on_resize(u,wide ? 1366 : 640,wide ? 900 : 480);
+            for (int open=0;open<2;open++) {
+                if (open) assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+                ux_render(u); Layout l=u->last_layout;
+                Rect actions[]={l.act_play,l.act_autoplay,l.act_download,l.act_channel,
+                                l.act_recommended,l.act_fav,l.act_copy};
+                HitId ids[]={HIT_ACT_PLAY,HIT_ACT_AUTOPLAY,HIT_ACT_DOWNLOAD,HIT_ACT_CHANNEL,
+                             HIT_ACT_RECOMMENDED,HIT_ACT_FAVORITE,HIT_ACT_COPY_URL};
+                for (size_t i=0;i<sizeof(ids)/sizeof(*ids);i++) {
+                    Rect r=actions[i];
+                    assert(rect_inside(r,l.right_pane) && has_target(u,ids[i]));
+                    assert(hit_test(u,&l,r.x+r.w/2,r.y+r.h/2)==ids[i]);
+                }
+                assert(l.desc_area.y>=l.act_copy.y+l.act_copy.h);
+                assert(l.detail_title.y+l.detail_title.h<=l.detail_author.y);
+                assert(l.detail_author.y+l.detail_author.h<=l.act_play.y);
+                if (wide) assert(l.detail_thumb.h>=90);
+                if (!wide && long_text && open) {
+                    assert(!l.detail_thumb.w && !l.detail_thumb.h);
+                    assert(pango_layout_get_line_count(u->detail_title_layout)==1);
+                }
+                clipboard[0]=0;
+                pointer(u,TT_BTN_LEFT,true,false,l.act_copy.x+l.act_copy.w/2,l.act_copy.y+l.act_copy.h/2);
+                assert(strstr(clipboard,"review"));
+                if (open) assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+            }
+        }
+    }
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void test_channel_traversal(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    u->cbs.on_search=NULL;
+    for (int narrow=0;narrow<2;narrow++) {
+        ui_on_resize(u,narrow ? 400 : 1366,narrow ? 600 : 900);
+        for (int tab=CHANNEL_TAB_VIDEOS;tab<=CHANNEL_TAB_SEARCH;tab++) {
+            ui_set_channel_tabs(u,true,(ChannelTab)tab,CHANNEL_SORT_NEWEST);
+            for (int state=0;state<3;state++) {
+                if (state==1) assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+                ui_set_channel_search_text(u,state==2 ? "query" : "");
+                ux_render(u);
+                HitId order[10]={HIT_BTN_CHAN_VIDEOS,HIT_BTN_CHAN_LIVE,
+                                 HIT_BTN_CHAN_PLAYLISTS,HIT_BTN_SEARCH_YOUTUBE};
+                size_t n=4;
+                if (tab==CHANNEL_TAB_VIDEOS) order[n++]=HIT_BTN_CHAN_SORT;
+                if (state) {
+                    order[n++]=HIT_CHANNEL_SEARCH_BOX;
+                    if (state==2) order[n++]=HIT_BTN_CHANNEL_CLEAR;
+                    order[n++]=HIT_BTN_CHANNEL_GO;
+                    order[n++]=HIT_BTN_CHANNEL_CLOSE;
+                }
+                order[n++]=HIT_LIST_AREA;
+                review_focus(u,order[0]);
+                for (size_t i=1;i<n;i++) {
+                    ux_key(u,0,XKB_KEY_Tab); assert(u->focus_id==order[i]);
+                }
+                for (size_t i=n-1;i>0;i--) {
+                    ux_key(u,TT_MOD_SHIFT,XKB_KEY_Tab); assert(u->focus_id==order[i-1]);
+                }
+            }
+            assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+        }
+    }
+    u->cbs.on_search=observe_search;
+    u->cbs.on_channel_search=NULL;
+    assert(!has_target(u,HIT_BTN_SEARCH_YOUTUBE));
+    ui_destroy(u); config_free(&cfg);
+}
+
+static void test_channel_controls(void) {
+    TuiTubeConfig cfg; UiState *u=channel_ui(&cfg);
+    u->show_filters=true;
+    SearchFilter global={SORT_VIEW_COUNT,TYPE_PLAYLIST,true}; ui_set_filter(u,global);
+    int original=submitted_count, local=channel_searches;
+    ui_set_search_text(u,"global draft");
+    activate_control(u,HIT_BTN_SEARCH_YOUTUBE);
+    assert(u->channel_search_open && u->editing_channel && u->list.count==1);
+    composition(u,"teaser",6," 世界"); ux_render(u);
+    assert(u->editing_channel && !strcmp(u->search_buf,"teaser") &&
+           !strcmp(u->other_search.buf,"global draft"));
+    ux_key(u,0,XKB_KEY_Return);
+    assert(channel_searches==local+1 && !strcmp(channel_submitted,"teaser 世界") && submitted_count==original);
+    focus_search_editor(u,true); ui_set_channel_search_text(u,"global query"); ux_key(u,TT_MOD_CTRL,XKB_KEY_Return);
+    assert(submitted_count==original+1 && !strcmp(submitted,"global query"));
+    ui_set_search_text(u,"toolbar query");
+    assert(u->editing_channel && !strcmp(u->other_search.buf,"toolbar query"));
+    activate_control(u,HIT_BTN_GO);
+    assert(submitted_count==original+2 && !strcmp(submitted,"toolbar query"));
+    MediaList retained={0}; retained.heading=tt_strdup("retained");
+    MediaItem kept={.kind=ITEM_VIDEO,.id="kept",.title="Kept"};
+    assert(media_list_append_copy(&retained,&kept)); ui_set_list(u,&retained,false);
+    ui_set_search_text(u,""); activate_control(u,HIT_BTN_GO);
+    assert(submitted_count==original+3 && !submitted[0] && u->list.count==1 && !strcmp(u->list.items[0].id,"kept"));
+    assert(u->filter.sort==global.sort && u->filter.type==global.type && u->filter.live_only);
+    assert(activate_control(u,HIT_BTN_SORT) && activate_control(u,HIT_BTN_TYPE));
+    assert(u->filter.sort!=global.sort && u->filter.type!=global.type);
+    assert(submitted_count==original+3);
+    ux_render(u); review_focus(u,HIT_BTN_CHAN_VIDEOS); ux_key(u,0,XKB_KEY_Tab);
+    assert(u->focus_id==HIT_BTN_CHAN_LIVE); ux_key(u,0,XKB_KEY_space); assert(observed_tab==CHANNEL_TAB_LIVE);
+    ux_key(u,0,XKB_KEY_Tab); assert(u->focus_id==HIT_BTN_CHAN_PLAYLISTS);
+    ux_key(u,0,XKB_KEY_Return); assert(observed_tab==CHANNEL_TAB_PLAYLISTS);
+    ux_key(u,0,XKB_KEY_Tab); assert(u->focus_id==HIT_BTN_SEARCH_YOUTUBE);
+    review_focus(u,HIT_BTN_CHAN_SORT);
+    ux_key(u,0,XKB_KEY_space); assert(observed_sort==CHANNEL_SORT_POPULAR);
+    for (int s=0;s<3;s++) {
+        ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,(ChannelSort)s); ux_render(u);
+        Rect sort=u->last_layout.btn_chan_sort; pointer(u,TT_BTN_LEFT,true,false,sort.x+2,sort.y+2);
+        assert(observed_sort==(ChannelSort)((s+1)%3));
+    }
+    KeyAction action; assert(strstr(control_hint(u,HIT_BTN_CHAN_SORT,&action),"YouTube"));
+    ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+    assert(strstr(control_hint(u,HIT_BTN_CHAN_SORT,&action),"active live streams first"));
+    /* All measured controls are reachable, disjoint, and precede the list header. */
+    if (!u->channel_search_open) assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    focus_search_editor(u,true); ui_set_channel_search_text(u,"visible");
+    int dimensions[][3]={{1366,900,13},{800,600,13},{640,480,13},{400,600,13},
+                         {640,640,22},{640,640,24},{800,700,28},{320,800,22}};
+    for (size_t d=0;d<sizeof(dimensions)/sizeof(dimensions[0]);d++) {
+        cfg.font_size=dimensions[d][2]; ui_on_resize(u,dimensions[d][0],dimensions[d][1]); ux_render(u);
+        Layout l=u->last_layout;
+        Rect box=l.channel_search_box, clear=l.btn_channel_clear;
+        double icon=fmin(box.h-12.0,fmax(13.0,cfg.font_size));
+        assert(box.w<=360 && clear.x-4-(box.x+18+icon)>=4*cfg.font_size);
+        assert(rect_inside(clear,box) && clear.y+clear.h/2==box.y+box.h/2);
+        assert(hit_test(u,&l,clear.x+clear.w/2,clear.y+clear.h/2)==HIT_BTN_CHANNEL_CLEAR);
+        assert(has_target(u,HIT_BTN_CHANNEL_CLEAR));
+        if (dimensions[d][0]==320) assert(l.btn_channel_go.y>=box.y+box.h);
+        Rect controls[]={l.btn_chan_videos,l.btn_chan_live,l.btn_chan_playlists,l.btn_search_youtube,
+                         l.btn_chan_sort,box,l.btn_channel_go,l.btn_channel_close};
+        HitId ids[]={HIT_BTN_CHAN_VIDEOS,HIT_BTN_CHAN_LIVE,HIT_BTN_CHAN_PLAYLISTS,HIT_BTN_SEARCH_YOUTUBE,
+                     HIT_BTN_CHAN_SORT,HIT_CHANNEL_SEARCH_BOX,HIT_BTN_CHANNEL_GO,HIT_BTN_CHANNEL_CLOSE};
+        for (size_t i=0;i<sizeof(ids)/sizeof(ids[0]);i++) {
+            Rect r=controls[i]; assert(r.w>20 && r.h>20 && r.x>=0 && r.x+r.w<=dimensions[d][0]);
+            assert(r.y>=l.toolbar.y+l.toolbar.h && r.y+r.h<=l.left_header.y);
+            assert(has_target(u,ids[i]) && hit_test(u,&l,r.x+r.w/2,r.y+r.h/2)==ids[i]);
+            for(size_t j=0;j<i;j++) {
+                Rect q=controls[j]; assert(r.x>=q.x+q.w || q.x>=r.x+r.w || r.y>=q.y+q.h || q.y>=r.y+r.h);
+            }
+        }
+        assert(l.btn_sort.w>0 && l.btn_filters.w>0);
+    }
+    ui_on_resize(u,1366,900); cfg.font_size=13;
+    ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+    if (u->channel_search_open) assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE)); ux_render(u);
+    Layout search_layout=u->last_layout;
+    assert(search_layout.channel_search_box.w<=360.0 && search_layout.channel_search_box.x==SP_SM);
+    assert(search_layout.btn_search_youtube.w>=measure_btn_width(u,false,"Hide channel search",44.0));
+    assert(fabs(search_layout.btn_channel_go.x-(search_layout.channel_search_box.x+
+           search_layout.channel_search_box.w+SP_SM))<0.01);
+    assert(fabs(search_layout.btn_channel_close.x-(search_layout.btn_channel_go.x+
+           search_layout.btn_channel_go.w+SP_SM))<0.01);
+    double controls_right=search_layout.btn_chan_sort.w ?
+        search_layout.btn_chan_sort.x+search_layout.btn_chan_sort.w :
+        search_layout.btn_search_youtube.x+search_layout.btn_search_youtube.w;
+    assert(fabs(search_layout.btn_channel_close.x+search_layout.btn_channel_close.w-
+           controls_right)<0.01);
+    ui_on_resize(u,640,480); ux_render(u); search_layout=u->last_layout;
+    controls_right=search_layout.btn_chan_sort.w ?
+        search_layout.btn_chan_sort.x+search_layout.btn_chan_sort.w :
+        search_layout.btn_search_youtube.x+search_layout.btn_search_youtube.w;
+    assert(search_layout.channel_search_box.w<=360.0 &&
+           search_layout.btn_search_youtube.w>=measure_btn_width(u,false,"Hide channel search",44.0) &&
+           fabs(search_layout.btn_channel_close.x+search_layout.btn_channel_close.w-
+                controls_right)<0.01);
+    assert(activate_control(u,HIT_BTN_CHANNEL_CLOSE));
+    ui_on_resize(u,1366,900);
+    for (int t=CHANNEL_TAB_LIVE;t<=CHANNEL_TAB_SEARCH;t++) {
+        ui_set_channel_tabs(u,true,(ChannelTab)t,CHANNEL_SORT_NEWEST); ux_render(u);
+        assert(!u->last_layout.btn_chan_sort.w && !activate_control(u,HIT_BTN_CHAN_SORT));
+    }
+    ui_set_channel_search_text(u,"submitted query"); ui_set_channel_tabs(u,true,CHANNEL_TAB_SEARCH,CHANNEL_SORT_NEWEST);
+    local=channel_searches; ui_set_channel_search_text(u,"draft"); assert(channel_searches==local);
+    assert(activate_control(u,HIT_BTN_SEARCH_YOUTUBE));
+    activate_control(u,HIT_BTN_CHANNEL_CLEAR); assert(channel_searches==local && !u->search_len);
+    activate_control(u,HIT_BTN_CHANNEL_GO); assert(channel_searches==local+1 && !channel_submitted[0]);
+    ui_set_channel_tabs(u,true,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST);
+    ui_set_channel_search_text(u,"draft"); local=channel_searches; activate_control(u,HIT_BTN_CHANNEL_CLEAR);
+    assert(channel_searches==local);
+    MediaList empty={0}; empty.heading=tt_strdup("Fixture channel"); ui_set_list(u,&empty,false);
+    const char *messages[]={"No public videos","No live videos","No public playlists","No matching videos"};
+    for (int t=0;t<4;t++) {
+        ui_set_channel_search_text(u,"teaser"); ui_set_channel_tabs(u,true,(ChannelTab)t,CHANNEL_SORT_NEWEST);
+        text_cache_clear(u->text_cache);
+        help_capture[0]=0; capture_help=true; ux_render(u); capture_help=false;
+        assert(strstr(help_capture,messages[t]) && strstr(help_capture,"Fixture channel"));
+        assert(!strstr(help_capture,"Welcome to TuiTube"));
+        if(t==CHANNEL_TAB_SEARCH) assert(strstr(help_capture,"Channel video search") && strstr(help_capture,"teaser"));
+    }
+    int tabs=channel_tabs, sorts=channel_sorts;
+    ui_set_channel_tabs(u,false,CHANNEL_TAB_VIDEOS,CHANNEL_SORT_NEWEST); ux_render(u);
+    assert(!activate_control(u,HIT_BTN_CHAN_PLAYLISTS) && !activate_control(u,HIT_BTN_CHAN_SORT));
+    assert(channel_tabs==tabs && channel_sorts==sorts && u->last_layout.btn_sort.w>0);
+    ui_destroy(u); config_free(&cfg);
+}
+
 static void test_menu_identity(void) {
     TuiTubeConfig cfg; config_init_defaults(&cfg); cfg.scale=1;
     UiCallbacks cbs={.on_play_playlist=observe_detail,.on_download_video=observe_detail,
@@ -1480,10 +1913,10 @@ static void test_hint_ownership(void) {
     motion(u,u->last_layout.btn_help.x+2,u->last_layout.btn_help.y+2);
     assert(!strcmp(current_control_hint(u,&action),"Help"));
     set_focus_zone(u,FOCUS_SEARCH);ux_key(u,0,XKB_KEY_Tab);
-    assert(!strcmp(current_control_hint(u,&action),"Search"));int before=redraws;
+    assert(!strcmp(current_control_hint(u,&action),"Search YouTube"));int before=redraws;
     motion(u,u->last_layout.btn_help.x+3,u->last_layout.btn_help.y+3);
     assert(redraws>before && !strcmp(current_control_hint(u,&action),"Help"));
-    ui_on_pointer_leave(u);assert(!strcmp(current_control_hint(u,&action),"Search"));
+    ui_on_pointer_leave(u);assert(!strcmp(current_control_hint(u,&action),"Search YouTube"));
     ui_destroy(u);config_free(&cfg);
 }
 static void test_hint_bindings(void) {
@@ -2127,8 +2560,11 @@ int main(int argc,char **argv) {
     test_clear_indicator();test_results_indicator();test_hint_ownership();test_hint_bindings();
     test_typing_measurements();test_traversal_composition();test_region_composition();test_disabled_focus();
     test_menu_identity();test_go_composition();
+    test_channel_hide(); test_channel_controls(); test_channel_drafts(); test_channel_scroll();
     test_suspended_links();test_link_visibility();test_menu_consumption();test_modal_geometry();
     test_sponsorblock_help();test_regions();test_grouped_settings_geometry();test_toolbar_navigation();
+    test_handle_draft(); test_channel_actions(); test_channel_traversal();
+    reset_hooks();test_empty_channel_escape();
     reset_hooks();test_keyboard_controls();
     reset_hooks();test_settings_overlay_controls();
     reset_hooks();test_filter_restore();

@@ -78,6 +78,13 @@ typedef enum {
     HIT_BTN_LIVE,
     HIT_BTN_CHAN_VIDEOS,
     HIT_BTN_CHAN_LIVE,
+    HIT_BTN_CHAN_PLAYLISTS,
+    HIT_BTN_CHAN_SORT,
+    HIT_BTN_SEARCH_YOUTUBE,
+    HIT_CHANNEL_SEARCH_BOX,
+    HIT_BTN_CHANNEL_CLEAR,
+    HIT_BTN_CHANNEL_GO,
+    HIT_BTN_CHANNEL_CLOSE,
     HIT_BTN_NEXT_PAGE,
     HIT_BTN_RETRY,
     HIT_NOW_PLAYING,
@@ -165,7 +172,11 @@ typedef struct {
     Rect btn_back, search_box, btn_search_clear;
     Rect btn_go, btn_filters, btn_feed, btn_favs, btn_history, btn_help, btn_settings;
     Rect filter_bar, btn_sort, btn_type, btn_live;
-    Rect left_pane, left_header, btn_chan_videos, btn_chan_live, btn_next_page, list_area, scrollbar;
+    Rect channel_bar, channel_scope;
+    Rect btn_chan_videos, btn_chan_live, btn_chan_playlists, btn_chan_sort, btn_search_youtube;
+    Rect channel_search_box, btn_channel_clear, btn_channel_go, btn_channel_close;
+    bool channel_search_input;
+    Rect left_pane, left_header, btn_next_page, list_area, scrollbar;
     Rect btn_retry;
     Rect splitter;
     Rect right_pane;
@@ -290,6 +301,17 @@ struct UiState {
     PangoLayout *detail_desc_layout;
     double detail_layout_scale;
 
+    /* The existing editor operates on the focused input; park the other draft. */
+    struct {
+        char *buf;
+        size_t len, cap, cursor;
+        bool sel_all;
+        double tx;
+    } other_search;
+    bool editing_channel;
+    bool channel_search_open;
+    bool channel_search_saved_scroll;
+    double channel_search_scroll;
     char *search_buf;
     size_t search_len;
     size_t search_cap;
@@ -319,7 +341,9 @@ struct UiState {
     UiViewKind view_kind;
     bool can_go_back;
     bool show_channel_tabs;
-    bool channel_live_tab;
+    ChannelTab channel_tab;
+    ChannelSort channel_sort;
+    char channel_query[512];
     bool busy;
     char error_text[256];
 
@@ -1041,11 +1065,23 @@ static const char *type_label(SearchType t) {
     }
 }
 
+static const char *channel_sort_label(ChannelSort sort) {
+    switch (sort) {
+        case CHANNEL_SORT_POPULAR: return "Sort: Popular";
+        case CHANNEL_SORT_OLDEST: return "Sort: Oldest";
+        default: return "Sort: Newest";
+    }
+}
+
 static Rect modal_frame(const UiState *ui, double w, double h) {
     double width = fmin(ui->cfg->font_size * 48.0 + 2.0 * SP_LG,
                         w - 2.0 * fmin(SP_LG, w * 0.04));
     double height = h - 2.0 * fmin(SP_LG, h * 0.04);
     return (Rect){(w - width) * 0.5, (h - height) * 0.5, width, height};
+}
+
+static double search_icon_size(const UiState *ui, double height) {
+    return fmin(height - 12.0, fmax(13.0, ui->cfg->font_size));
 }
 
 static void compute_layout(const UiState *ui, Layout *L) {
@@ -1076,12 +1112,12 @@ static void compute_layout(const UiState *ui, Layout *L) {
     double by = y + (tb_h - btn_h) * 0.5;
 
     bool history = ui->view_kind == UI_VIEW_HISTORY;
+    bool scoped = ui->show_channel_tabs;
     bool compact = (W < 760.0);
     double w_back = btn_h;
     double w_help = btn_h;
     double w_settings = compact ? btn_h : measure_btn_width(ui, true, "Settings", 76.0);
-    double w_go = history ? measure_btn_width(ui, false, "Search YouTube", 60.0)
-                          : compact ? btn_h : measure_btn_width(ui, false, "Search", 60.0);
+    double w_go = history || !compact ? measure_btn_width(ui, false, "Search YouTube", 60.0) : btn_h;
     double w_flt = history ? 0.0 : compact ? btn_h : measure_btn_width(ui, true, "Filters", 64.0);
     double w_feed = compact ? btn_h : measure_btn_width(ui, true, "Feed", 58.0);
     double w_fav  = compact ? btn_h : measure_btn_width(ui, true, "Favorites", 78.0);
@@ -1148,6 +1184,64 @@ static void compute_layout(const UiState *ui, Layout *L) {
         y += fb_h;
     }
 
+    double lw = (double)ui->cfg->playlist_width;
+    double max_lw = W - 240.0;
+    if (W < 720.0) {
+        double lim = W * 0.52;
+        if (lim < max_lw) max_lw = lim;
+    }
+    if (max_lw < 180.0) max_lw = W * 0.5;
+    if (lw < 180.0) lw = 180.0;
+    if (lw > max_lw) lw = max_lw;
+    double sb_bar_w = 12.0;
+
+    if (scoped) {
+        double start = y;
+        double scope_h = fmax(24.0, align4(ui->cfg->font_size * 1.6));
+        L->channel_scope = (Rect){pad, y, W - 2 * pad, scope_h};
+        y += scope_h + SP_XS;
+        Rect *buttons[] = {&L->btn_chan_videos, &L->btn_chan_live, &L->btn_chan_playlists,
+                           &L->btn_search_youtube, &L->btn_chan_sort};
+        const char *labels[] = {"Videos", "Live", "Playlists",
+                                ui->channel_search_open ? "Hide channel search" : "Search this channel",
+                                channel_sort_label(ui->channel_sort)};
+        double x = pad;
+        size_t count = ui->channel_tab == CHANNEL_TAB_VIDEOS ? 5 : 4;
+        for (size_t i = 0; i < count; i++) {
+            double width = fmin(W - 2 * pad, measure_btn_width(ui, false, labels[i], 44.0));
+            if (x > pad && x + width > W - pad) { x = pad; y += btn_h + SP_SM; }
+            *buttons[i] = (Rect){x, y, width, btn_h};
+            x += width + SP_SM;
+        }
+        y += btn_h + SP_SM;
+        if (ui->channel_search_open) {
+            double budget = fmax(1.0, W - 2 * pad);
+            double go_w = fmin(budget, measure_btn_width(ui, false, "Search", 60.0));
+            double close_w = fmin(budget, measure_btn_width(ui, false, "Close", 44.0));
+            double actions = go_w + close_w + 2 * SP_SM;
+            double clear = btn_h - 6.0;
+            double min_box = 18.0 + search_icon_size(ui, btn_h) + 4 * ui->cfg->font_size + clear + 8.0;
+            Rect last = *buttons[count - 1];
+            double aligned = last.x + last.w - pad - actions;
+            double box_w = last.y == buttons[0]->y && aligned >= min_box ? aligned : budget - actions;
+            bool inline_buttons = box_w >= min_box;
+            box_w = fmin(360.0, inline_buttons ? box_w : budget);
+            L->channel_search_box = (Rect){pad, y, box_w, btn_h};
+            clear = fmin(clear, box_w * 0.45);
+            L->btn_channel_clear = (Rect){pad + box_w - clear - fmin(4.0, box_w - clear),
+                y + (btn_h - clear) * 0.5, clear, clear};
+            x = pad;
+            if (inline_buttons) x += box_w + SP_SM;
+            else y += btn_h + SP_SM;
+            L->btn_channel_go = (Rect){x, y, go_w, btn_h};
+            x += go_w + SP_SM;
+            if (x + close_w > W - pad) { x = pad; y += btn_h + SP_SM; }
+            L->btn_channel_close = (Rect){x, y, close_w, btn_h};
+            y += btn_h + SP_SM;
+        }
+        L->channel_bar = (Rect){0, start, W, y - start};
+    }
+
     double status_h = fmax(26.0, align4(ui->cfg->font_size * 1.8));
     L->status_bar = (Rect){0, H - status_h, W, status_h};
     if (ui->playing) {
@@ -1158,16 +1252,6 @@ static void compute_layout(const UiState *ui, Layout *L) {
     if (body_h < 60.0) body_h = 60.0;
 
     double split_w = 5.0;
-    double lw = (double)ui->cfg->playlist_width;
-    double max_lw = W - 240.0;
-    if (W < 720.0) {
-        double lim = W * 0.52;
-        if (lim < max_lw) max_lw = lim;
-    }
-    if (max_lw < 180.0) max_lw = W * 0.5;
-    if (lw < 180.0) lw = 180.0;
-    if (lw > max_lw) lw = max_lw;
-
     L->left_pane = (Rect){0, y, lw, body_h};
     double hdr_h = fmax(32.0, align4(ui->cfg->font_size * 2.1));
     L->left_header = (Rect){0, y, lw, hdr_h};
@@ -1178,16 +1262,7 @@ static void compute_layout(const UiState *ui, Layout *L) {
         L->btn_next_page = (Rect){hdr_right - nw, y + 3.0, nw, hdr_h - 6.0};
         hdr_right = L->btn_next_page.x - SP_XS;
     }
-    if (ui->show_channel_tabs) {
-        double vw = measure_btn_width(ui, false, "Videos", 54.0);
-        double lvw = measure_btn_width(ui, false, "Live", 44.0);
-        if (vw + SP_XS + lvw < lw - 60.0) {
-            L->btn_chan_live = (Rect){hdr_right - lvw, y + 3.0, lvw, hdr_h - 6.0};
-            L->btn_chan_videos = (Rect){L->btn_chan_live.x - SP_XS - vw, y + 3.0, vw, hdr_h - 6.0};
-        }
-    }
 
-    double sb_bar_w = 12.0;
     L->list_area = (Rect){0, y + hdr_h, lw - sb_bar_w, body_h - hdr_h};
     L->scrollbar = (Rect){lw - sb_bar_w, y + hdr_h, sb_bar_w, body_h - hdr_h};
 
@@ -1356,10 +1431,31 @@ static void ime_sync_surrounding(UiState *ui, bool external_change) {
                                 cursor, anchor, external_change);
 }
 
+static void set_focus_zone(UiState *ui, FocusZone zone);
+
+static void swap_search_editors(UiState *ui) {
+    char *buf = ui->search_buf; ui->search_buf = ui->other_search.buf; ui->other_search.buf = buf;
+    size_t value = ui->search_len; ui->search_len = ui->other_search.len; ui->other_search.len = value;
+    value = ui->search_cap; ui->search_cap = ui->other_search.cap; ui->other_search.cap = value;
+    value = ui->search_cursor; ui->search_cursor = ui->other_search.cursor; ui->other_search.cursor = value;
+    bool selected = ui->search_sel_all; ui->search_sel_all = ui->other_search.sel_all; ui->other_search.sel_all = selected;
+    double tx = ui->last_search_tx; ui->last_search_tx = ui->other_search.tx; ui->other_search.tx = tx;
+    ui->editing_channel = !ui->editing_channel;
+}
+
+static void focus_search_editor(UiState *ui, bool channel) {
+    if (ui->editing_channel != channel) {
+        ime_clear_preedit(ui);
+        swap_search_editors(ui);
+    }
+    set_focus_zone(ui, FOCUS_SEARCH);
+    ui->focus_id = channel ? HIT_CHANNEL_SEARCH_BOX : HIT_SEARCH_BOX;
+}
+
 static void set_focus_zone(UiState *ui, FocusZone zone) {
     if (!ui) return;
     ui->focus_invalidated = false;
-    ui->focus_id = zone == FOCUS_SEARCH ? HIT_SEARCH_BOX :
+    ui->focus_id = zone == FOCUS_SEARCH ? (ui->editing_channel ? HIT_CHANNEL_SEARCH_BOX : HIT_SEARCH_BOX) :
                    zone == FOCUS_LIST ? HIT_LIST_AREA : HIT_DETAIL_DESCRIPTION;
     ui->focus_link = -1;
     FocusZone prev = ui->focus_zone;
@@ -1397,6 +1493,13 @@ UiState *ui_create(TuiTubeConfig *cfg, WaylandApp *wl, ThumbCache *thumbs,
     ui->search_cap = 256;
     ui->search_buf = calloc(1, ui->search_cap);
     if (!ui->search_buf) {
+        free(ui);
+        return NULL;
+    }
+    ui->other_search.cap = 256;
+    ui->other_search.buf = calloc(1, ui->other_search.cap);
+    if (!ui->other_search.buf) {
+        free(ui->search_buf);
         free(ui);
         return NULL;
     }
@@ -1464,6 +1567,7 @@ void ui_destroy(UiState *ui) {
     g_clear_object(&ui->settings.message_layout);
     desc_links_reset(ui);
     free(ui->search_buf);
+    free(ui->other_search.buf);
     ime_clear_preedit(ui);
     media_list_free(&ui->list);
     media_item_free_fields(&ui->detail_item);
@@ -1635,6 +1739,7 @@ void ui_set_list(UiState *ui, MediaList *new_list, bool append) {
         ui->list.continuation_token = tt_strdup(new_list->continuation_token);
         media_list_free(new_list);
     } else {
+        ui->channel_search_saved_scroll = false;
         media_list_free(&ui->list);
         ui->list = *new_list;
         memset(new_list, 0, sizeof(*new_list));
@@ -1770,10 +1875,28 @@ void ui_set_nav_state(UiState *ui, UiViewKind view_kind, bool can_go_back) {
     wayland_request_redraw(ui->wl);
 }
 
-void ui_set_channel_tabs(UiState *ui, bool show_tabs, bool live_tab) {
+static void close_channel_search(UiState *ui, bool dismiss) {
+    ui->channel_search_open = false;
+    if (dismiss && ui->channel_search_saved_scroll)
+        ui->list_scroll_y = ui->channel_search_scroll;
+    ui->channel_search_saved_scroll = false;
+    if (ui->editing_channel) {
+        ime_clear_preedit(ui);
+        swap_search_editors(ui);
+    }
+    if (dismiss || ui->focus_id == HIT_CHANNEL_SEARCH_BOX)
+        set_focus_zone(ui, FOCUS_LIST);
+}
+
+void ui_set_channel_tabs(UiState *ui, bool show_tabs, ChannelTab tab, ChannelSort sort) {
     if (!ui) return;
+    if (!show_tabs || !ui->show_channel_tabs ||
+        (tab != ui->channel_tab && tab != CHANNEL_TAB_SEARCH))
+        close_channel_search(ui, false);
     ui->show_channel_tabs = show_tabs;
-    ui->channel_live_tab = live_tab;
+    ui->channel_tab = tab;
+    ui->channel_sort = sort;
+    validate_focus(ui);
     wayland_request_redraw(ui->wl);
 }
 
@@ -1818,12 +1941,14 @@ void ui_set_filter(UiState *ui, SearchFilter filter) {
 
 void ui_set_search_text(UiState *ui, const char *text) {
     if (!ui) return;
+    bool restore_channel = ui->editing_channel;
+    if (restore_channel) swap_search_editors(ui);
     const char *s = text ? text : "";
     size_t len = strlen(s);
     if (len + 1 > ui->search_cap) {
         size_t nc = len + 64;
         char *nb = realloc(ui->search_buf, nc);
-        if (!nb) return;
+        if (!nb) { if (restore_channel) swap_search_editors(ui); return; }
         ui->search_buf = nb;
         ui->search_cap = nc;
     }
@@ -1831,8 +1956,43 @@ void ui_set_search_text(UiState *ui, const char *text) {
     ui->search_len = len;
     ui->search_cursor = len;
     ui->search_sel_all = false;
-    ime_clear_preedit(ui);
-    ime_sync_surrounding(ui, true);
+    if (restore_channel) swap_search_editors(ui);
+    else {
+        ime_clear_preedit(ui);
+        ime_sync_surrounding(ui, true);
+    }
+    wayland_request_redraw(ui->wl);
+}
+
+void ui_clear_search_if_matches(UiState *ui, const char *submitted) {
+    if (!ui || !submitted || !submitted[0]) return;
+    if (!ui->editing_channel && ui->ime_preedit_len) return;
+    const char *draft = ui->editing_channel ? ui->other_search.buf : ui->search_buf;
+    if (draft && !strcmp(draft, submitted)) ui_set_search_text(ui, "");
+}
+
+void ui_set_channel_search_text(UiState *ui, const char *text) {
+    if (!ui) return;
+    bool restore_global = !ui->editing_channel;
+    if (restore_global) swap_search_editors(ui);
+    const char *s = text ? text : "";
+    size_t len = strlen(s);
+    if (len + 1 > ui->search_cap) {
+        size_t nc = len + 64;
+        char *nb = realloc(ui->search_buf, nc);
+        if (!nb) { if (restore_global) swap_search_editors(ui); return; }
+        ui->search_buf = nb;
+        ui->search_cap = nc;
+    }
+    memcpy(ui->search_buf, s, len + 1);
+    ui->search_len = ui->search_cursor = len;
+    ui->search_sel_all = false;
+    snprintf(ui->channel_query, sizeof(ui->channel_query), "%s", s);
+    if (restore_global) swap_search_editors(ui);
+    else {
+        ime_clear_preedit(ui);
+        ime_sync_surrounding(ui, true);
+    }
     wayland_request_redraw(ui->wl);
 }
 
@@ -1854,6 +2014,7 @@ static void clamp_list_scroll(UiState *ui, const Layout *L) {
 
 void ui_restore_list_state(UiState *ui, MediaList *restored, ssize_t selected_idx, double scroll_y) {
     if (!ui || !restored) return;
+    ui->channel_search_saved_scroll = false;
     if (ui->modal_focus == HIT_DESC_LINK) {
         ui->modal_link = -1;
         ui->modal_focus = HIT_SEARCH_BOX;
@@ -2446,13 +2607,9 @@ static bool desc_links_ensure_rects(UiState *ui, const Layout *L) {
     return ui->desc_link_rect_count > 0;
 }
 
-static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
-                                      const MediaItem *item, double *io_meta_x,
-                                      double y, double cw, double *io_line_h) {
-    if (!item->author || !item->author[0]) return;
-    const Theme *t = &ui->cfg->theme;
-    bool has_author_link = (item->author_id && item->author_id[0]) || item->kind == ITEM_CHANNEL;
-
+static PangoLayout *measure_detail_author(UiState *ui, cairo_t *cr, const MediaItem *item,
+                                          double pad_x, double *width, double *line_h) {
+    if (!item->author || !item->author[0]) return NULL;
     /* Measure with the same Cairo/Pango context that draws the text.
        The shared measurement layout can differ slightly from the scaled
        render context, which makes Pango ellipsize a name that fits. */
@@ -2466,15 +2623,18 @@ static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
     int aw = 0, ah = 0;
     pango_layout_get_pixel_size(al, &aw, &ah);
 
-    double pad_x = has_author_link ? 7.0 : 0.0;
-    double needed_w = (double)aw + pad_x * 2.0 + 1.0;
-    double pill_w = fmin(cw, needed_w);
-    double pill_h = fmax(*io_line_h, (double)ah + 4.0);
-    bool fits = needed_w <= cw;
+    *width = aw + pad_x * 2.0 + 1.0;
+    *line_h = fmax(*line_h, ah + 4.0);
+    return al;
+}
 
+static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L, PangoLayout *al,
+                                      Rect pill, double pad_x, bool fits) {
+    const Theme *t = &ui->cfg->theme;
+    bool has_author_link = pad_x > 0;
     bool ahot = false;
     if (has_author_link) {
-        Rect ar = {*io_meta_x, y, pill_w, pill_h};
+        Rect ar = pill;
         L->detail_author = ar;
         ahot = (ui->hover_id == HIT_DETAIL_AUTHOR || ui->pressed_id == HIT_DETAIL_AUTHOR);
         draw_rounded_rect(cr, ar, 4.0);
@@ -2483,18 +2643,18 @@ static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
     }
 
     if (!fits) {
-        double text_max_w = pill_w - pad_x * 2.0;
+        double text_max_w = fmax(1.0, pill.w - pad_x * 2.0);
         pango_layout_set_width(al, (int)(text_max_w * PANGO_SCALE));
         pango_layout_set_ellipsize(al, PANGO_ELLIPSIZE_END);
     }
     int lw = 0, lh = 0;
     pango_layout_get_pixel_size(al, &lw, &lh);
-    double ty = y + (pill_h - lh) * 0.5;
+    double ty = pill.y + (pill.h - lh) * 0.5;
     set_cairo_color(cr,
                     has_author_link ? (ahot ? t->elem_hover.fg : t->elem_normal.fg)
                                     : t->text_normal.fg,
                     has_author_link ? 1.0 : 0.88);
-    cairo_move_to(cr, *io_meta_x + pad_x, ty);
+    cairo_move_to(cr, pill.x + pad_x, ty);
     pango_cairo_show_layout(cr, al);
     cairo_new_path(cr);
 
@@ -2508,8 +2668,44 @@ static void render_detail_author_pill(UiState *ui, cairo_t *cr, Layout *L,
     }
 
     g_object_unref(al);
-    *io_meta_x += pill_w + SP_SM;
-    *io_line_h = pill_h;
+}
+
+static void render_detail_thumbnail(UiState *ui, cairo_t *cr, const MediaItem *item, Rect thumb_box) {
+    const Theme *t = &ui->cfg->theme;
+    draw_rounded_rect(cr, thumb_box, 8.0);
+    set_cairo_color(cr, t->base.bg, 1.0);
+    cairo_fill(cr);
+
+    cairo_surface_t *thumb = acquire_thumb(ui, item);
+    if (thumb) {
+        draw_thumbnail_surface(cr, thumb, thumb_box, 8.0);
+    } else {
+        draw_thumb_placeholder(cr, t, thumb_box, item->kind);
+    }
+
+    if (item->kind == ITEM_VIDEO) {
+        bool thumb_hot = (ui->hover_id == HIT_DETAIL_THUMB || ui->pressed_id == HIT_DETAIL_THUMB);
+        double diam = thumb_hot ? 44.0 : 36.0;
+        double cx = thumb_box.x + thumb_box.w * 0.5;
+        double cy = thumb_box.y + thumb_box.h * 0.5;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, cx, cy, diam * 0.5, 0.0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, 0.05, 0.06, 0.09, thumb_hot ? 0.86 : 0.72);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, thumb_hot ? 0.75 : 0.35);
+        cairo_set_line_width(cr, thumb_hot ? 1.5 : 1.0);
+        cairo_stroke(cr);
+
+        double isz = diam * 0.44;
+        draw_icon(cr, ICON_PLAY, (Rect){cx - isz * 0.44, cy - isz * 0.5, isz, isz},
+                  (ColorRGBA){255, 255, 255, 255}, thumb_hot ? 1.0 : 0.92);
+    }
+
+    draw_rounded_rect(cr, thumb_box, 8.0);
+    set_cairo_color(cr, ui->hover_id == HIT_DETAIL_THUMB ? t->elem_selected.bg : t->base.fg,
+                    ui->hover_id == HIT_DETAIL_THUMB ? 0.85 : 0.25);
+    cairo_set_line_width(cr, ui->hover_id == HIT_DETAIL_THUMB ? 1.5 : 1.0);
+    cairo_stroke(cr);
 }
 
 static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
@@ -2555,83 +2751,35 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     }
 
     double pad = SP_LG;
-    double y = rp.y + pad;
     double cw = rp.w - pad * 2.0;
 
-    /* 16:9 Hero Thumbnail with 8px rounded corners */
-    double max_th = fmin(210.0, rp.h * 0.34);
-    if (max_th < 90.0) max_th = 90.0;
-    double tw = max_th * 16.0 / 9.0;
-    if (tw > cw) {
-        tw = cw;
-        max_th = tw * 9.0 / 16.0;
-    }
-    Rect thumb_box = {rp.x + pad, y, tw, max_th};
-    L->detail_thumb = thumb_box;
-
-    draw_rounded_rect(cr, thumb_box, 8.0);
-    set_cairo_color(cr, t->base.bg, 1.0);
-    cairo_fill(cr);
-
-    cairo_surface_t *thumb = acquire_thumb(ui, item);
-    if (thumb) {
-        draw_thumbnail_surface(cr, thumb, thumb_box, 8.0);
-    } else {
-        draw_thumb_placeholder(cr, t, thumb_box, item->kind);
-    }
-
-    if (item->kind == ITEM_VIDEO) {
-        bool thumb_hot = (ui->hover_id == HIT_DETAIL_THUMB || ui->pressed_id == HIT_DETAIL_THUMB);
-        double diam = thumb_hot ? 44.0 : 36.0;
-        double cx = thumb_box.x + thumb_box.w * 0.5;
-        double cy = thumb_box.y + thumb_box.h * 0.5;
-        cairo_new_sub_path(cr);
-        cairo_arc(cr, cx, cy, diam * 0.5, 0.0, 2.0 * M_PI);
-        cairo_set_source_rgba(cr, 0.05, 0.06, 0.09, thumb_hot ? 0.86 : 0.72);
-        cairo_fill_preserve(cr);
-        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, thumb_hot ? 0.75 : 0.35);
-        cairo_set_line_width(cr, thumb_hot ? 1.5 : 1.0);
-        cairo_stroke(cr);
-
-        double isz = diam * 0.44;
-        draw_icon(cr, ICON_PLAY, (Rect){cx - isz * 0.44, cy - isz * 0.5, isz, isz},
-                  (ColorRGBA){255, 255, 255, 255}, thumb_hot ? 1.0 : 0.92);
-    }
-
-    draw_rounded_rect(cr, thumb_box, 8.0);
-    set_cairo_color(cr, ui->hover_id == HIT_DETAIL_THUMB ? t->elem_selected.bg : t->base.fg,
-                    ui->hover_id == HIT_DETAIL_THUMB ? 0.85 : 0.25);
-    cairo_set_line_width(cr, ui->hover_id == HIT_DETAIL_THUMB ? 1.5 : 1.0);
-    cairo_stroke(cr);
-    y += max_th + SP_MD;
+    /* Measure wrapped actions once, then translate the entire group below the content. */
+    double desc_y;
+    compute_right_action_rects(ui, L, item, 0,
+                               &L->act_play, &L->act_autoplay, &L->act_playlist,
+                               &L->act_download, &L->act_channel, &L->act_recommended,
+                               &L->act_fav, &L->act_copy, &desc_y);
 
     /* Title (wrapped, 1.22x bold) */
     const char *disp_title = media_item_display_title_for(item, ui->cfg->original_titles);
+    PangoLayout *tl = NULL;
+    int title_h = 0;
     if (disp_title && disp_title[0]) {
-        PangoLayout *tl = pango_cairo_create_layout(cr);
+        tl = pango_cairo_create_layout(cr);
         PangoFontDescription *td = make_font_desc(ui, 1.22, true);
         pango_layout_set_font_description(tl, td);
         pango_font_description_free(td);
         pango_layout_set_text(tl, disp_title, -1);
         pango_layout_set_width(tl, (int)(cw * PANGO_SCALE));
         pango_layout_set_wrap(tl, PANGO_WRAP_WORD_CHAR);
-        int pw = 0, ph = 0;
-        pango_layout_get_pixel_size(tl, &pw, &ph);
-        L->detail_title = (Rect){rp.x + pad, y, cw, ph};
-        ui->detail_title_layout = tl;
-        set_cairo_color(cr, t->text_normal.fg, 1.0);
-        draw_detail_selection(cr, ui, L, tl, TEXT_SELECTION_TITLE);
-        cairo_move_to(cr, rp.x + pad, y);
-        pango_cairo_show_layout(cr, tl);
-        cairo_new_path(cr);
-        y += ph + SP_SM;
+        pango_layout_get_pixel_size(tl, NULL, &title_h);
     }
 
-    /* Clickable Author pill/link + metadata line */
-    double meta_x = rp.x + pad;
-    double line_h = ui->cfg->font_size * 1.6;
-    render_detail_author_pill(ui, cr, L, item, &meta_x, y, cw, &line_h);
-
+    bool linked = (item->author_id && item->author_id[0]) || item->kind == ITEM_CHANNEL;
+    double author_pad = linked ? 7.0 : 0.0;
+    double line_h = ui->cfg->font_size * 1.6, author_w = 0;
+    PangoLayout *al = measure_detail_author(ui, cr, item, author_pad, &author_w, &line_h);
+    double pill_w = fmin(cw, author_w);
     StrBuf meta;
     sb_init(&meta);
     if (item->view_count_text && item->view_count_text[0]) sb_append(&meta, item->view_count_text);
@@ -2643,27 +2791,74 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
         if (meta.len > 0) sb_append(&meta, "  •  ");
         sb_append(&meta, item->duration_text);
     }
-    if (meta.len > 0) {
-        double rem_w = (rp.x + pad + cw) - meta_x;
-        if (rem_w < 120.0 && item->author && item->author[0]) {
-            y += line_h + SP_XS;
-            meta_x = rp.x + pad;
-            rem_w = cw;
+    bool wrap_meta = al && meta.len && cw - pill_w - SP_SM < 120.0;
+    double meta_h = (al || meta.len) ? line_h : 0;
+    if (wrap_meta) meta_h += line_h + SP_XS;
+
+    double top = pad, gap = SP_SM, thumb_gap = SP_MD;
+    double thumb_h = fmin(cw * 9.0 / 16.0, fmax(90.0, fmin(210.0, rp.h * 0.34)));
+    if (ui->show_channel_tabs) {
+        /* desc_y includes the gap after the final action row. */
+        double available = rp.h - SP_SM - (desc_y - SP_MD);
+        int gaps = (tl != NULL) + (meta_h > 0);
+        double spare = available - title_h - meta_h - top - gaps * gap;
+        const double overlay = 44.0; /* Hovered play button diameter. */
+        if (spare - thumb_gap < overlay) {
+            top = gap = thumb_gap = SP_XS;
+            spare = available - title_h - meta_h - top - gaps * gap;
         }
-        draw_text_line(cr, ui, meta.data, meta_x, y, rem_w, line_h,
-                       t->text_normal.fg, 0.78, 0.92, false, PANGO_ALIGN_LEFT, true);
-        y += line_h + SP_SM;
-    } else if (item->author && item->author[0]) {
-        y += line_h + SP_SM;
+        thumb_h = fmin(thumb_h, spare - thumb_gap);
+        if (thumb_h < overlay) thumb_h = 0;
+        if (spare < 0) {
+            if (tl) {
+                pango_layout_set_single_paragraph_mode(tl, TRUE);
+                pango_layout_set_ellipsize(tl, PANGO_ELLIPSIZE_END);
+                pango_layout_set_height(tl, -1);
+                pango_layout_get_pixel_size(tl, NULL, &title_h);
+            }
+            if (wrap_meta) {
+                wrap_meta = false;
+                pill_w = fmin(pill_w, (cw - SP_SM) * 0.5);
+            }
+        }
     }
+
+    double y = rp.y + top;
+    if (thumb_h > 0) {
+        L->detail_thumb = (Rect){rp.x + pad, y, thumb_h * 16.0 / 9.0, thumb_h};
+        render_detail_thumbnail(ui, cr, item, L->detail_thumb);
+        y += thumb_h + thumb_gap;
+    }
+    if (tl) {
+        L->detail_title = (Rect){rp.x + pad, y, cw, title_h};
+        ui->detail_title_layout = tl;
+        set_cairo_color(cr, t->text_normal.fg, 1.0);
+        draw_detail_selection(cr, ui, L, tl, TEXT_SELECTION_TITLE);
+        cairo_move_to(cr, rp.x + pad, y);
+        pango_cairo_show_layout(cr, tl);
+        cairo_new_path(cr);
+        y += title_h + gap;
+    }
+
+    double meta_x = rp.x + pad;
+    if (al) {
+        Rect pill = {meta_x, y, pill_w, line_h};
+        render_detail_author_pill(ui, cr, L, al, pill, author_pad, author_w <= pill_w);
+        if (wrap_meta) y += line_h + SP_XS;
+        else meta_x += pill_w + SP_SM;
+    }
+    if (meta.len) {
+        draw_text_line(cr, ui, meta.data, meta_x, y, rp.x + pad + cw - meta_x, line_h,
+                       t->text_normal.fg, 0.78, 0.92, false, PANGO_ALIGN_LEFT, true);
+    }
+    if (meta_h > 0) y += line_h + gap;
     sb_free(&meta);
 
-    /* Action buttons */
-    double desc_y = y;
-    compute_right_action_rects(ui, L, item, y,
-                               &L->act_play, &L->act_autoplay, &L->act_playlist,
-                               &L->act_download, &L->act_channel, &L->act_recommended,
-                               &L->act_fav, &L->act_copy, &desc_y);
+    Rect *actions[] = {&L->act_play, &L->act_autoplay, &L->act_playlist, &L->act_download,
+                       &L->act_channel, &L->act_recommended, &L->act_fav, &L->act_copy};
+    for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++)
+        if (actions[i]->h > 0) actions[i]->y += y;
+    desc_y += y;
 
     draw_button_ex(cr, ui, L->act_play, ICON_PLAY,
                    primary_label(item),
@@ -2782,11 +2977,22 @@ static void render_right_pane(UiState *ui, cairo_t *cr, Layout *L) {
     cairo_restore(cr);
 }
 
+static bool search_focused(const UiState *ui, bool channel) {
+    return ui->focus_zone == FOCUS_SEARCH &&
+        ui->focus_id == (channel ? HIT_CHANNEL_SEARCH_BOX : HIT_SEARCH_BOX);
+}
+
+static bool search_has_content(const UiState *ui, bool channel) {
+    size_t len = channel == ui->editing_channel ? ui->search_len : ui->other_search.len;
+    return len || (search_focused(ui, channel) && ui->ime_preedit_len);
+}
+
 static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     const Theme *t = &ui->cfg->theme;
     Rect sb = L->search_box;
-    bool focused = (ui->focus_zone == FOCUS_SEARCH);
-    bool has_text = (ui->search_len > 0 || ui->ime_preedit_len > 0);
+    bool focused = search_focused(ui, L->channel_search_input);
+    bool composing = focused && ui->ime_preedit_len > 0;
+    bool has_text = search_has_content(ui, L->channel_search_input);
 
     draw_rounded_rect(cr, sb, 6.0);
     set_cairo_color(cr, t->text_normal.bg, 1.0);
@@ -2795,7 +3001,7 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     cairo_set_line_width(cr, focused ? 2.0 : 1.0);
     cairo_stroke(cr);
 
-    double icon_sz = fmin(sb.h - 12.0, fmax(13.0, ui->cfg->font_size * 1.0));
+    double icon_sz = search_icon_size(ui, sb.h);
     draw_icon(cr, ICON_SEARCH,
               (Rect){sb.x + 10.0, sb.y + (sb.h - icon_sz) * 0.5, icon_sz, icon_sz},
               t->base.fg, focused ? 0.9 : 0.6);
@@ -2811,8 +3017,8 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
 
     StrBuf composed;
     sb_init(&composed);
-    const char *disp = ui->view_kind == UI_VIEW_HISTORY ? "Search watch history..."
-                                                      : "Search YouTube or paste URL...";
+    const char *disp = L->channel_search_input ? "Search this channel..." :
+        ui->view_kind == UI_VIEW_HISTORY ? "Search watch history..." : "Search YouTube or paste URL...";
     bool is_placeholder = !has_text;
     size_t preedit_start = ui->search_cursor;
     size_t preedit_end = ui->search_cursor;
@@ -2822,7 +3028,7 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     size_t preedit_sel_b = 0;
 
     if (has_text) {
-        if (ui->ime_preedit_len > 0 && ui->ime_preedit) {
+        if (composing && ui->ime_preedit) {
             sb_append_n(&composed, ui->search_buf, ui->search_cursor);
             preedit_start = composed.len;
             sb_append_n(&composed, ui->ime_preedit, ui->ime_preedit_len);
@@ -2875,13 +3081,13 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     }
     ui->last_search_tx = tx;
 
-    if (!is_placeholder && ui->search_sel_all && focused && ui->ime_preedit_len == 0) {
+    if (!is_placeholder && ui->search_sel_all && focused && !composing) {
         set_cairo_color(cr, t->text_selected.bg, 0.35);
         cairo_rectangle(cr, tx, sb.y + 4.0, tw, sb.h - 8.0);
         cairo_fill(cr);
     }
 
-    if (ui->ime_preedit_len > 0 && preedit_sel_b > preedit_sel_a) {
+    if (composing && preedit_sel_b > preedit_sel_a) {
         PangoRectangle pa, pb;
         pango_layout_get_cursor_pos(pl, (int)preedit_sel_a, &pa, NULL);
         pango_layout_get_cursor_pos(pl, (int)preedit_sel_b, &pb, NULL);
@@ -2899,7 +3105,7 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
     pango_cairo_show_layout(cr, pl);
     cairo_new_path(cr);
 
-    if (ui->ime_preedit_len > 0 && preedit_end > preedit_start) {
+    if (composing && preedit_end > preedit_start) {
         PangoRectangle p1, p2;
         pango_layout_get_cursor_pos(pl, (int)preedit_start, &p1, NULL);
         pango_layout_get_cursor_pos(pl, (int)preedit_end, &p2, NULL);
@@ -2945,18 +3151,19 @@ static void render_search_box(UiState *ui, cairo_t *cr, const Layout *L) {
 
     if (has_text) {
         Rect cr_btn = L->btn_search_clear;
-        bool hot = (ui->hover_id == HIT_BTN_SEARCH_CLEAR || ui->pressed_id == HIT_BTN_SEARCH_CLEAR);
+        HitId clear_id = L->channel_search_input ? HIT_BTN_CHANNEL_CLEAR : HIT_BTN_SEARCH_CLEAR;
+        bool hot = (ui->hover_id == clear_id || ui->pressed_id == clear_id);
         if (hot) {
             draw_rounded_rect(cr, cr_btn, 4.0);
-            set_cairo_color(cr, ui->pressed_id == HIT_BTN_SEARCH_CLEAR ? t->elem_pressed.bg : t->elem_hover.bg, 1.0);
+            set_cairo_color(cr, ui->pressed_id == clear_id ? t->elem_pressed.bg : t->elem_hover.bg, 1.0);
             cairo_fill(cr);
         }
         double csz = fmin(cr_btn.w, cr_btn.h) * 0.58;
         draw_icon(cr, ICON_CLEAR,
                   (Rect){cr_btn.x + (cr_btn.w - csz) * 0.5, cr_btn.y + (cr_btn.h - csz) * 0.5, csz, csz},
                   hot ? t->elem_hover.fg : t->base.fg, hot ? 1.0 : 0.75);
-        if (ui->focus_id == HIT_BTN_SEARCH_CLEAR)
-            focus_outline(cr, ui, cr_btn, hot ? (ui->pressed_id == HIT_BTN_SEARCH_CLEAR ?
+        if (ui->focus_id == clear_id)
+            focus_outline(cr, ui, cr_btn, hot ? (ui->pressed_id == clear_id ?
                 t->elem_pressed.bg : t->elem_hover.bg) : t->text_normal.bg);
     }
 }
@@ -3002,7 +3209,14 @@ static void render_empty_or_error_list(UiState *ui, cairo_t *cr, const Layout *L
     const char *sub = "Type a query or paste a YouTube URL above to begin.";
     char tip1[96] = {0}, tip2[96] = {0}, tip3[96] = {0}, tip4[96] = {0};
 
-    if (ui->view_kind == UI_VIEW_FAVORITES) {
+    if (ui->show_channel_tabs) {
+        title = ui->channel_tab == CHANNEL_TAB_SEARCH ? "No matching videos" :
+                ui->channel_tab == CHANNEL_TAB_PLAYLISTS ? "No public playlists" :
+                ui->channel_tab == CHANNEL_TAB_LIVE ? "No live videos" : "No public videos";
+        sub = ui->list.continuation_token ? "More results may be available on the next page." :
+              ui->channel_tab == CHANNEL_TAB_SEARCH ? "Try another channel query or choose Videos." :
+                                                    "Choose another channel tab or search this channel.";
+    } else if (ui->view_kind == UI_VIEW_FAVORITES) {
         title = "No favorite channels or playlists";
         sub = "Select an item and favorite its channel or playlist.";
     } else if (ui->view_kind == UI_VIEW_HISTORY) {
@@ -3224,8 +3438,12 @@ static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) 
     switch (id) {
         case HIT_BTN_BACK: *action = ACT_NAV_BACK; return "Back";
         case HIT_SEARCH_BOX: *action = ACT_FOCUS_SEARCH_INPUT; return "Search input";
+        case HIT_CHANNEL_SEARCH_BOX: *action = ACT_FOCUS_SEARCH_INPUT; return "Search this channel";
         case HIT_BTN_SEARCH_CLEAR: return "Clear search";
-        case HIT_BTN_GO: return ui->view_kind == UI_VIEW_HISTORY ? "Search YouTube" : "Search";
+        case HIT_BTN_CHANNEL_CLEAR: return "Clear channel search";
+        case HIT_BTN_GO: return "Search YouTube";
+        case HIT_BTN_CHANNEL_GO: return "Search this channel";
+        case HIT_BTN_CHANNEL_CLOSE: return "Close channel search";
         case HIT_BTN_FILTERS: return "Search filters";
         case HIT_BTN_FEED: *action = ACT_SHOW_FEED; return "Feed";
         case HIT_BTN_FAVS: *action = ACT_SHOW_FAVORITES; return "Favorites — channels and playlists";
@@ -3237,6 +3455,10 @@ static const char *control_hint(const UiState *ui, HitId id, KeyAction *action) 
         case HIT_BTN_LIVE: return "Live filter";
         case HIT_BTN_CHAN_VIDEOS: return "Channel videos";
         case HIT_BTN_CHAN_LIVE: return "Channel live streams";
+        case HIT_BTN_CHAN_PLAYLISTS: return "Channel playlists";
+        case HIT_BTN_SEARCH_YOUTUBE: return ui->channel_search_open ? "Hide channel search" : "Search this channel";
+        case HIT_BTN_CHAN_SORT: return ui->channel_sort == CHANNEL_SORT_NEWEST ?
+            "Newest uploads; active live streams first" : "Channel video order from YouTube";
         case HIT_BTN_NEXT_PAGE: *action = ACT_NEXT_PAGE; return "Next page";
         case HIT_BTN_RETRY: return "Retry";
         case HIT_NOW_PLAYING: return "Show playing video";
@@ -4291,11 +4513,14 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
 
     draw_button_ex(cr, ui, L.btn_back, ICON_BACK, NULL, HIT_BTN_BACK,
                    false, ui->can_go_back, false);
+    bool restore_channel_editor = ui->editing_channel;
+    if (restore_channel_editor) swap_search_editors(ui);
     render_search_box(ui, cr, &L);
+    if (restore_channel_editor) swap_search_editors(ui);
     bool history = ui->view_kind == UI_VIEW_HISTORY;
     bool compact_search = L.compact_toolbar && !history;
     draw_button_ex(cr, ui, L.btn_go, compact_search ? ICON_SEARCH : ICON_NONE,
-                   history ? "Search YouTube" : compact_search ? NULL : "Search",
+                   history ? "Search YouTube" : compact_search ? NULL : "Search YouTube",
                    HIT_BTN_GO, false, true, true);
     if (!history) {
         draw_button_ex(cr, ui, L.btn_filters, ICON_SLIDERS,
@@ -4345,6 +4570,41 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
                        HIT_BTN_LIVE, ui->filter.live_only, true, false);
     }
 
+    if (ui->show_channel_tabs) {
+        char scope[1024];
+         snprintf(scope, sizeof(scope), ui->channel_tab == CHANNEL_TAB_SEARCH ?
+                  "Channel video search: %s — %s" : "Channel: %s",
+                 ui->list.heading ? ui->list.heading : "Channel", ui->channel_query);
+        draw_text_line(cr, ui, scope, L.channel_scope.x, L.channel_scope.y,
+                       L.channel_scope.w, L.channel_scope.h, t->base.fg,
+                       1.0, 0.92, false, PANGO_ALIGN_LEFT, true);
+        draw_button_ex(cr, ui, L.btn_chan_videos, ICON_NONE, "Videos",
+                       HIT_BTN_CHAN_VIDEOS, ui->channel_tab == CHANNEL_TAB_VIDEOS, true, false);
+        draw_button_ex(cr, ui, L.btn_chan_live, ICON_NONE, "Live",
+                       HIT_BTN_CHAN_LIVE, ui->channel_tab == CHANNEL_TAB_LIVE, true, false);
+        draw_button_ex(cr, ui, L.btn_chan_playlists, ICON_NONE, "Playlists",
+                       HIT_BTN_CHAN_PLAYLISTS, ui->channel_tab == CHANNEL_TAB_PLAYLISTS, true, false);
+        draw_button_ex(cr, ui, L.btn_search_youtube, ICON_NONE,
+                       ui->channel_search_open ? "Hide channel search" : "Search this channel",
+                       HIT_BTN_SEARCH_YOUTUBE, ui->channel_search_open, true, false);
+        if (L.btn_chan_sort.w > 0) draw_button_ex(cr, ui, L.btn_chan_sort, ICON_NONE,
+            channel_sort_label(ui->channel_sort), HIT_BTN_CHAN_SORT, false, true, false);
+        if (ui->channel_search_open && L.channel_search_box.w > 0) {
+            Layout channel_layout = L;
+            channel_layout.search_box = L.channel_search_box;
+            channel_layout.btn_search_clear = L.btn_channel_clear;
+            channel_layout.channel_search_input = true;
+            bool restore_global_editor = !ui->editing_channel;
+            if (restore_global_editor) swap_search_editors(ui);
+            render_search_box(ui, cr, &channel_layout);
+            draw_button_ex(cr, ui, L.btn_channel_go, ICON_NONE, "Search",
+                           HIT_BTN_CHANNEL_GO, false, true, false);
+            draw_button_ex(cr, ui, L.btn_channel_close, ICON_NONE, "Close",
+                           HIT_BTN_CHANNEL_CLOSE, false, true, false);
+            if (restore_global_editor) swap_search_editors(ui);
+        }
+    }
+
     /* Left pane header */
     set_cairo_color(cr, t->elem_normal.bg, 1.0);
     cairo_rectangle(cr, L.left_header.x, L.left_header.y, L.left_header.w, L.left_header.h);
@@ -4352,21 +4612,13 @@ void ui_on_render(void *ctx, cairo_t *cr, int width, int height) {
 
     const char *hdr = (ui->list.heading && ui->list.heading[0]) ? ui->list.heading : "Results";
     double hdr_right_edge = L.left_header.x + L.left_header.w - SP_SM;
-    if (L.btn_chan_videos.w > 0) {
-        hdr_right_edge = L.btn_chan_videos.x - SP_SM;
-    } else if (L.btn_next_page.w > 0) {
+    if (L.btn_next_page.w > 0) {
         hdr_right_edge = L.btn_next_page.x - SP_SM;
     }
     double hdr_text_w = hdr_right_edge - (L.left_header.x + SP_SM);
     if (hdr_text_w < 0.0) hdr_text_w = 0.0;
     draw_text_line(cr, ui, hdr, L.left_header.x + SP_SM, L.left_header.y, hdr_text_w, L.left_header.h,
                    t->elem_normal.fg, 1.0, 0.95, true, PANGO_ALIGN_LEFT, true);
-    if (L.btn_chan_videos.w > 0) {
-        draw_button_ex(cr, ui, L.btn_chan_videos, ICON_NONE, "Videos",
-                       HIT_BTN_CHAN_VIDEOS, !ui->channel_live_tab, true, false);
-        draw_button_ex(cr, ui, L.btn_chan_live, ICON_NONE, "Live",
-                       HIT_BTN_CHAN_LIVE, ui->channel_live_tab, true, false);
-    }
     if (L.btn_next_page.w > 0) {
         draw_button_ex(cr, ui, L.btn_next_page, ICON_NONE,
                        ui->loading_more ? "Loading..." : "Next Page",
@@ -4594,9 +4846,13 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     }
     if (ui->playing && pt_in_rect(x, y, L->now_playing)) return HIT_NOW_PLAYING;
     if (pt_in_rect(x, y, L->btn_back)) return HIT_BTN_BACK;
-    if ((ui->search_len > 0 || ui->ime_preedit_len > 0) && pt_in_rect(x, y, L->btn_search_clear)) {
+    if (pt_in_rect(x, y, L->btn_search_clear) && control_enabled(ui, HIT_BTN_SEARCH_CLEAR))
         return HIT_BTN_SEARCH_CLEAR;
-    }
+    if (pt_in_rect(x, y, L->btn_channel_clear) && control_enabled(ui, HIT_BTN_CHANNEL_CLEAR))
+        return HIT_BTN_CHANNEL_CLEAR;
+    if (ui->channel_search_open && pt_in_rect(x, y, L->channel_search_box)) return HIT_CHANNEL_SEARCH_BOX;
+    if (ui->channel_search_open && pt_in_rect(x, y, L->btn_channel_go)) return HIT_BTN_CHANNEL_GO;
+    if (ui->channel_search_open && pt_in_rect(x, y, L->btn_channel_close)) return HIT_BTN_CHANNEL_CLOSE;
     if (pt_in_rect(x, y, L->search_box)) return HIT_SEARCH_BOX;
     if (pt_in_rect(x, y, L->btn_go)) return HIT_BTN_GO;
     if (ui->view_kind != UI_VIEW_HISTORY && pt_in_rect(x, y, L->btn_filters)) return HIT_BTN_FILTERS;
@@ -4612,6 +4868,9 @@ static HitId hit_test(UiState *ui, const Layout *L, double x, double y) {
     }
     if (pt_in_rect(x, y, L->btn_chan_videos)) return HIT_BTN_CHAN_VIDEOS;
     if (pt_in_rect(x, y, L->btn_chan_live)) return HIT_BTN_CHAN_LIVE;
+    if (pt_in_rect(x, y, L->btn_chan_playlists)) return HIT_BTN_CHAN_PLAYLISTS;
+    if (pt_in_rect(x, y, L->btn_chan_sort)) return HIT_BTN_CHAN_SORT;
+    if (pt_in_rect(x, y, L->btn_search_youtube)) return HIT_BTN_SEARCH_YOUTUBE;
     if (pt_in_rect(x, y, L->btn_next_page)) return HIT_BTN_NEXT_PAGE;
     if (pt_in_rect(x, y, L->btn_retry)) return HIT_BTN_RETRY;
     if (pt_in_rect(x, y, L->splitter)) return HIT_SPLITTER;
@@ -5146,8 +5405,16 @@ static void notify_history_search(UiState *ui) {
     }
 }
 
+static void submit_search(UiState *ui, bool global) {
+    if (!global && ui->editing_channel && ui->show_channel_tabs) {
+        if (ui->cbs.on_channel_search) ui->cbs.on_channel_search(ui->user_ctx, ui->search_buf);
+    } else if (ui->cbs.on_search) {
+        ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+    }
+}
+
 static void trigger_filter_search_if_active(UiState *ui) {
-    if (ui->view_kind == UI_VIEW_HISTORY || ui->search_len == 0 || !ui->cbs.on_search) return;
+    if (ui->show_channel_tabs || ui->view_kind == UI_VIEW_HISTORY || ui->search_len == 0 || !ui->cbs.on_search) return;
     ParsedUrl pu;
     if (innertube_parse_input_url(ui->search_buf, &pu)) return;
     ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
@@ -5738,10 +6005,21 @@ static bool control_enabled(const UiState *ui, HitId id) {
     switch (id) {
         case HIT_BTN_BACK: return ui->can_go_back && ui->cbs.on_navigate_back;
         case HIT_BTN_GO: return ui->cbs.on_search != NULL;
+        case HIT_BTN_CHANNEL_GO: return ui->show_channel_tabs && ui->channel_search_open && ui->cbs.on_channel_search;
+        case HIT_BTN_CHANNEL_CLOSE: return ui->show_channel_tabs && ui->channel_search_open;
+        case HIT_BTN_SEARCH_CLEAR: return search_has_content(ui, false);
+        case HIT_BTN_CHANNEL_CLEAR: return ui->show_channel_tabs && ui->channel_search_open &&
+            search_has_content(ui, true);
+        case HIT_BTN_FILTERS: return ui->view_kind != UI_VIEW_HISTORY;
+        case HIT_BTN_SORT: case HIT_BTN_TYPE: case HIT_BTN_LIVE:
+            return ui->show_filters && ui->view_kind != UI_VIEW_HISTORY;
         case HIT_BTN_FEED: return ui->cbs.on_show_feed != NULL;
         case HIT_BTN_FAVS: return ui->cbs.on_show_favorites != NULL;
         case HIT_BTN_HISTORY: return ui->cbs.on_show_history != NULL;
-        case HIT_BTN_CHAN_VIDEOS: case HIT_BTN_CHAN_LIVE: return ui->cbs.on_switch_channel_tab != NULL;
+        case HIT_BTN_CHAN_VIDEOS: case HIT_BTN_CHAN_LIVE: case HIT_BTN_CHAN_PLAYLISTS:
+            return ui->show_channel_tabs && ui->cbs.on_switch_channel_tab != NULL;
+        case HIT_BTN_CHAN_SORT: return ui->show_channel_tabs && ui->channel_tab == CHANNEL_TAB_VIDEOS && ui->cbs.on_channel_sort;
+        case HIT_BTN_SEARCH_YOUTUBE: return ui->show_channel_tabs && ui->cbs.on_channel_search;
         case HIT_BTN_NEXT_PAGE: return !ui->loading_more && ui->cbs.on_next_page;
         case HIT_NOW_PLAYING: return ui->playing && ui->cbs.on_now_playing;
         case HIT_BTN_RETRY: return ui->cbs.on_retry != NULL;
@@ -5762,7 +6040,8 @@ static size_t focus_targets_mode(UiState *ui, FocusTarget *out, bool include_dis
     Layout l;
     compute_layout(ui, &l);
     const MediaItem *current = ui_get_detail_item(ui);
-    if (current && l.act_play.h > 0) {
+    /* Channel actions and the description share the height reserved at render time. */
+    if (!ui->show_channel_tabs && current && l.act_play.h > 0) {
         double next_y;
         compute_right_action_rects(ui, &l, current, l.act_play.y,
             &l.act_play, &l.act_autoplay, &l.act_playlist, &l.act_download,
@@ -5783,7 +6062,7 @@ static size_t focus_targets_mode(UiState *ui, FocusTarget *out, bool include_dis
 } while (0)
     ADD(HIT_BTN_BACK, l.btn_back, ui->can_go_back && ui->cbs.on_navigate_back);
     ADD(HIT_SEARCH_BOX, l.search_box, true);
-    ADD(HIT_BTN_SEARCH_CLEAR, l.btn_search_clear, ui->search_len || ui->ime_preedit_len);
+    ADD(HIT_BTN_SEARCH_CLEAR, l.btn_search_clear, true);
     ADD(HIT_BTN_GO, l.btn_go, ui->cbs.on_search);
     ADD(HIT_BTN_FILTERS, l.btn_filters, ui->view_kind != UI_VIEW_HISTORY);
     ADD(HIT_BTN_FEED, l.btn_feed, ui->cbs.on_show_feed);
@@ -5796,6 +6075,13 @@ static size_t focus_targets_mode(UiState *ui, FocusTarget *out, bool include_dis
     ADD(HIT_BTN_LIVE, l.btn_live, ui->show_filters);
     ADD(HIT_BTN_CHAN_VIDEOS, l.btn_chan_videos, ui->show_channel_tabs && ui->cbs.on_switch_channel_tab);
     ADD(HIT_BTN_CHAN_LIVE, l.btn_chan_live, ui->show_channel_tabs && ui->cbs.on_switch_channel_tab);
+    ADD(HIT_BTN_CHAN_PLAYLISTS, l.btn_chan_playlists, ui->show_channel_tabs && ui->cbs.on_switch_channel_tab);
+    ADD(HIT_BTN_SEARCH_YOUTUBE, l.btn_search_youtube, true);
+    ADD(HIT_BTN_CHAN_SORT, l.btn_chan_sort, true);
+    ADD(HIT_CHANNEL_SEARCH_BOX, l.channel_search_box, ui->show_channel_tabs && ui->channel_search_open);
+    ADD(HIT_BTN_CHANNEL_CLEAR, l.btn_channel_clear, true);
+    ADD(HIT_BTN_CHANNEL_GO, l.btn_channel_go, ui->show_channel_tabs && ui->channel_search_open && ui->cbs.on_channel_search);
+    ADD(HIT_BTN_CHANNEL_CLOSE, l.btn_channel_close, ui->show_channel_tabs && ui->channel_search_open);
     ADD(HIT_BTN_NEXT_PAGE, l.btn_next_page, ui->cbs.on_next_page);
     clip = l.list_area;
     ADD(HIT_BTN_RETRY, l.btn_retry, ui->cbs.on_retry);
@@ -5841,9 +6127,11 @@ static size_t focus_targets(UiState *ui, FocusTarget *out) {
 }
 
 static void focus_target(UiState *ui, FocusTarget t) {
-    FocusZone zone = t.id == HIT_SEARCH_BOX ? FOCUS_SEARCH :
+    FocusZone zone = (t.id == HIT_SEARCH_BOX || t.id == HIT_CHANNEL_SEARCH_BOX) ? FOCUS_SEARCH :
                      t.id >= HIT_ACT_PLAY || t.id == HIT_DETAIL_DESCRIPTION ? FOCUS_DETAIL : FOCUS_LIST;
-    set_focus_zone(ui, zone);
+    if (t.id == HIT_SEARCH_BOX) focus_search_editor(ui, false);
+    else if (t.id == HIT_CHANNEL_SEARCH_BOX) focus_search_editor(ui, true);
+    else set_focus_zone(ui, zone);
     ui->focus_id = t.id;
     ui->focus_link = t.link;
     const MediaItem *it = ui_get_detail_item(ui);
@@ -5887,7 +6175,7 @@ static bool validate_focus(UiState *ui) {
 
 static void traverse_focus(UiState *ui, bool reverse) {
     ui->keyboard_hints = true;
-    if (ui->focus_id == HIT_SEARCH_BOX ||
+    if (ui->focus_id == HIT_SEARCH_BOX || ui->focus_id == HIT_CHANNEL_SEARCH_BOX ||
         (ui->focus_id == HIT_NONE && ui->focus_zone == FOCUS_SEARCH))
         ime_commit_preedit_locally(ui);
     ui_clear_text_selection(ui);
@@ -5906,7 +6194,16 @@ static bool activate_control(UiState *ui, HitId id) {
     bool button = (id >= HIT_BTN_BACK && id <= HIT_NOW_PLAYING && id != HIT_SEARCH_BOX) ||
                   (id >= HIT_ACT_PLAY && id <= HIT_ACT_COPY_URL);
     if (!button || !control_enabled(ui, id)) return false;
-    if (id == HIT_BTN_GO) ime_commit_preedit_locally(ui);
+    if ((id == HIT_BTN_GO || id == HIT_BTN_SEARCH_CLEAR) && !ui->editing_channel)
+        ime_commit_preedit_locally(ui);
+    if ((id == HIT_BTN_CHANNEL_GO || id == HIT_BTN_CHANNEL_CLEAR) && ui->editing_channel)
+        ime_commit_preedit_locally(ui);
+    if (id == HIT_BTN_SEARCH_YOUTUBE && ui->editing_channel) ime_commit_preedit_locally(ui);
+    if (id == HIT_BTN_GO || id == HIT_BTN_SEARCH_CLEAR) {
+        if (ui->editing_channel) swap_search_editors(ui);
+    } else if (id == HIT_BTN_CHANNEL_GO || id == HIT_BTN_CHANNEL_CLEAR) {
+        if (!ui->editing_channel) swap_search_editors(ui);
+    }
     FocusTarget targets[100];
     size_t n = focus_targets(ui, targets), i;
     for (i = 0; i < n && targets[i].id != id; i++) {}
@@ -5919,20 +6216,25 @@ static bool activate_control(UiState *ui, HitId id) {
             }
             break;
         case HIT_BTN_SEARCH_CLEAR:
+        case HIT_BTN_CHANNEL_CLEAR: {
+            bool channel = id == HIT_BTN_CHANNEL_CLEAR;
+            if (channel != ui->editing_channel) swap_search_editors(ui);
             ime_clear_preedit(ui);
             ui->search_len = 0;
             ui->search_cursor = 0;
             ui->search_buf[0] = '\0';
             ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_SEARCH);
+            focus_search_editor(ui, channel);
             notify_history_search(ui);
             ime_sync_surrounding(ui, true);
             break;
+        }
         case HIT_BTN_GO:
             ime_commit_preedit_locally(ui);
             ui->search_sel_all = false;
+            if (ui->editing_channel) swap_search_editors(ui);
             set_focus_zone(ui, FOCUS_LIST);
-            if (ui->cbs.on_search) ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+            submit_search(ui, true);
             break;
         case HIT_BTN_FILTERS:
             ui->show_filters = !ui->show_filters;
@@ -5971,10 +6273,35 @@ static bool activate_control(UiState *ui, HitId id) {
             trigger_filter_search_if_active(ui);
             break;
         case HIT_BTN_CHAN_VIDEOS:
-            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, false);
+            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, CHANNEL_TAB_VIDEOS);
             break;
         case HIT_BTN_CHAN_LIVE:
-            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, true);
+            if (ui->cbs.on_switch_channel_tab) ui->cbs.on_switch_channel_tab(ui->user_ctx, CHANNEL_TAB_LIVE);
+            break;
+        case HIT_BTN_CHAN_PLAYLISTS:
+            ui->cbs.on_switch_channel_tab(ui->user_ctx, CHANNEL_TAB_PLAYLISTS);
+            break;
+        case HIT_BTN_SEARCH_YOUTUBE:
+            if (!ui->channel_search_open) {
+                ui->channel_search_scroll = ui->list_scroll_y;
+                ui->channel_search_saved_scroll = true;
+                ui->channel_search_open = true;
+                focus_search_editor(ui, true);
+            } else {
+                close_channel_search(ui, true);
+            }
+            break;
+        case HIT_BTN_CHANNEL_GO:
+            ime_commit_preedit_locally(ui);
+            ui->search_sel_all = false;
+            set_focus_zone(ui, FOCUS_LIST);
+            submit_search(ui, false);
+            break;
+        case HIT_BTN_CHANNEL_CLOSE:
+            close_channel_search(ui, true);
+            break;
+        case HIT_BTN_CHAN_SORT:
+            ui->cbs.on_channel_sort(ui->user_ctx, (ChannelSort)((ui->channel_sort + 1) % 3));
             break;
         case HIT_BTN_NEXT_PAGE:
             if (!ui->loading_more && ui->cbs.on_next_page) {
@@ -6186,6 +6513,7 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
             break;
         case HIT_SEARCH_BOX:
             ime_commit_preedit_locally(ui);
+            focus_search_editor(ui, false);
             if (double_click) {
                 ui->search_sel_all = true;
                 ui->search_cursor = ui->search_len;
@@ -6193,7 +6521,17 @@ void ui_on_pointer_button(void *ctx, TtMouseButton btn, bool pressed,
                 ui->search_sel_all = false;
                 ui->search_cursor = search_cursor_from_click(ui, lx);
             }
-            set_focus_zone(ui, FOCUS_SEARCH);
+            break;
+        case HIT_CHANNEL_SEARCH_BOX:
+            ime_commit_preedit_locally(ui);
+            focus_search_editor(ui, true);
+            if (double_click) {
+                ui->search_sel_all = true;
+                ui->search_cursor = ui->search_len;
+            } else {
+                ui->search_sel_all = false;
+                ui->search_cursor = search_cursor_from_click(ui, lx);
+            }
             break;
         case HIT_SPLITTER:
             ui->dragging_splitter = true;
@@ -6726,6 +7064,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
     if (ui->restore_focus_pending) return;
     bool valid = !activate_key || validate_focus(ui);
     if (activate_key && ui->focus_id != HIT_NONE && ui->focus_id != HIT_SEARCH_BOX &&
+        ui->focus_id != HIT_CHANNEL_SEARCH_BOX &&
         ui->focus_id != HIT_LIST_AREA && ui->focus_id != HIT_DETAIL_DESCRIPTION) {
         if (valid) {
             if (ui->focus_id == HIT_DESC_LINK) {
@@ -6740,7 +7079,8 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
     if (ui->focus_zone == FOCUS_SEARCH) {
         if (sym == XKB_KEY_Escape) {
             ui->search_sel_all = false;
-            set_focus_zone(ui, FOCUS_LIST);
+            if (ui->editing_channel) close_channel_search(ui, true);
+            else set_focus_zone(ui, FOCUS_LIST);
             wayland_request_redraw(ui->wl);
             return;
         }
@@ -6750,8 +7090,8 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
             set_focus_zone(ui, FOCUS_LIST);
             if (ui->view_kind == UI_VIEW_HISTORY && !(mods & TT_MOD_CTRL)) {
                 notify_history_search(ui);
-            } else if (ui->cbs.on_search) {
-                ui->cbs.on_search(ui->user_ctx, ui->search_buf, ui->filter);
+            } else {
+                submit_search(ui, (mods & TT_MOD_CTRL) != 0);
             }
             wayland_request_redraw(ui->wl);
             return;
@@ -7000,6 +7340,7 @@ void ui_on_key(void *ctx, uint32_t mods, xkb_keysym_t sym,
 bool ui_can_escape_internally(const UiState *ui) {
     if (!ui) return false;
     if (ui->show_help || ui->ctx_menu.open || ui->settings.mode != SETTINGS_CLOSED) return true;
+    if (ui->channel_search_open && search_focused(ui, true)) return true;
     if (ui->focus_zone == FOCUS_SEARCH &&
         (ui->search_len > 0 || ui->ime_preedit_len > 0 || ui->list.count > 0)) {
         return true;

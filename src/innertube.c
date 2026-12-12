@@ -269,7 +269,9 @@ bool innertube_parse_input_url(const char *input, ParsedUrl *out) {
         if (out->id[0]) {
             const char *after = p + 8 + strlen(out->id);
             if (has_path_seg(after, "/streams") || has_path_seg(after, "/live")) {
-                out->prefer_live_tab = true;
+                out->channel_tab = CHANNEL_TAB_LIVE;
+            } else if (has_path_seg(after, "/playlists")) {
+                out->channel_tab = CHANNEL_TAB_PLAYLISTS;
             }
             out->kind = URL_CHANNEL;
             return true;
@@ -283,14 +285,15 @@ bool innertube_parse_input_url(const char *input, ParsedUrl *out) {
             const char *after = p + strlen(out->id);
             out->kind = URL_HANDLE;
             if (has_path_seg(after, "/streams")) {
-                out->prefer_live_tab = true;
+                out->channel_tab = CHANNEL_TAB_LIVE;
                 snprintf(out->resolved_url, sizeof(out->resolved_url),
                          "https://www.youtube.com/%s", out->id);
             } else if (has_path_seg(after, "/live")) {
-                out->prefer_live_tab = true;
+                out->channel_tab = CHANNEL_TAB_LIVE;
                 snprintf(out->resolved_url, sizeof(out->resolved_url),
                          "https://www.youtube.com/%s/live", out->id);
             } else {
+                if (has_path_seg(after, "/playlists")) out->channel_tab = CHANNEL_TAB_PLAYLISTS;
                 snprintf(out->resolved_url, sizeof(out->resolved_url),
                          "https://www.youtube.com/%s", out->id);
             }
@@ -1422,7 +1425,10 @@ bool innertube_parse_resolve_url_json(const char *json, size_t len, ParsedUrl *o
                 yyjson_val *bp = yyjson_obj_get(be, "params");
                 if (bp && yyjson_is_str(bp) &&
                     strncmp(yyjson_get_str(bp), "EgdzdHJlYW1z", 12) == 0) {
-                    out->prefer_live_tab = true;
+                    out->channel_tab = CHANNEL_TAB_LIVE;
+                } else if (bp && yyjson_is_str(bp) &&
+                           strcmp(yyjson_get_str(bp), INNERTUBE_CHAN_PLAYLISTS_PARAMS) == 0) {
+                    out->channel_tab = CHANNEL_TAB_PLAYLISTS;
                 }
             }
             ok = true;
@@ -1960,15 +1966,20 @@ void innertube_filter_and_sort_feed(MediaList *list, int64_t now_epoch, int64_t 
     }
 }
 
-static void add_innertube_context(yyjson_mut_doc *doc, yyjson_mut_val *root) {
+static void add_innertube_context_locale(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                        const char *hl) {
     yyjson_mut_val *ctx = yyjson_mut_obj(doc);
     yyjson_mut_val *cli = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_str(doc, cli, "hl", g_innertube_hl);
+    yyjson_mut_obj_add_str(doc, cli, "hl", hl);
     yyjson_mut_obj_add_str(doc, cli, "gl", g_innertube_gl);
     yyjson_mut_obj_add_str(doc, cli, "clientName", "WEB");
     yyjson_mut_obj_add_str(doc, cli, "clientVersion", INNERTUBE_CLIENT_VER);
     yyjson_mut_obj_add_val(doc, ctx, "client", cli);
     yyjson_mut_obj_add_val(doc, root, "context", ctx);
+}
+
+static void add_innertube_context(yyjson_mut_doc *doc, yyjson_mut_val *root) {
+    add_innertube_context_locale(doc, root, g_innertube_hl);
 }
 
 static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc,
@@ -2313,6 +2324,140 @@ bool innertube_browse_channel(CURL *curl, const char *channel_id, bool live_tab,
     return true;
 }
 
+/* Only commands in the selected video grid's header can change its ordering. */
+static char *channel_sort_command(const char *json, size_t len, ChannelSort sort) {
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return NULL;
+    yyjson_val *contents = yyjson_obj_get(yyjson_doc_get_root(doc), "contents");
+    yyjson_val *two = yyjson_obj_get(contents, "twoColumnBrowseResultsRenderer");
+    yyjson_val *tabs = yyjson_obj_get(two, "tabs");
+    char *token = NULL;
+    size_t i, n; yyjson_val *tab;
+    yyjson_arr_foreach(tabs, i, n, tab) {
+        yyjson_val *tr = yyjson_obj_get(tab, "tabRenderer");
+        if (!tr || (n > 1 && !yyjson_get_bool(yyjson_obj_get(tr, "selected")))) continue;
+        yyjson_val *grid = yyjson_obj_get(yyjson_obj_get(tr, "content"), "richGridRenderer");
+        yyjson_val *header = yyjson_obj_get(grid, "header");
+        yyjson_val *bar = yyjson_obj_get(header, "chipBarViewModel");
+        bool modern = bar != NULL;
+        if (!bar) bar = yyjson_obj_get(header, "chipCloudRenderer");
+        yyjson_val *chips = yyjson_obj_get(bar, "chips");
+        size_t j, count; yyjson_val *chip;
+        yyjson_arr_foreach(chips, j, count, chip) {
+            yyjson_val *view = yyjson_obj_get(chip, modern ? "chipViewModel" : "chipCloudChipRenderer");
+            char *label = extract_text(yyjson_obj_get(view, "text"));
+            bool match = label && ((sort == CHANNEL_SORT_POPULAR && !strcmp(label, "Popular")) ||
+                (sort == CHANNEL_SORT_OLDEST && !strcmp(label, "Oldest")) ||
+                (sort == CHANNEL_SORT_NEWEST && (!strcmp(label, "Latest") || !strcmp(label, "Newest"))));
+            free(label);
+            if (!match) continue;
+            yyjson_val *cmd = yyjson_obj_get(view, modern ? "tapCommand" : "navigationEndpoint");
+            if (modern) cmd = yyjson_obj_get(cmd, "innertubeCommand");
+            cmd = yyjson_obj_get(cmd, "continuationCommand");
+            const char *value = yyjson_get_str(yyjson_obj_get(cmd, "token"));
+            if (value && value[0]) token = tt_strdup(value);
+            break;
+        }
+        break;
+    }
+    yyjson_doc_free(doc);
+    return token;
+}
+
+static bool channel_view_post(CURL *curl, const char *id, const char *params,
+                               const char *query, const char *continuation,
+                               bool english, HttpResponse *resp, char *err, size_t cap) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        if (err && cap) snprintf(err, cap, "Out of memory building channel request");
+        return false;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    add_innertube_context_locale(doc, root, english ? "en" : g_innertube_hl);
+    if (continuation && continuation[0]) {
+        yyjson_mut_obj_add_str(doc, root, "continuation", continuation);
+    } else {
+        yyjson_mut_obj_add_str(doc, root, "browseId", id);
+        yyjson_mut_obj_add_str(doc, root, "params", params);
+        if (query) yyjson_mut_obj_add_str(doc, root, "query", query);
+    }
+    bool ok = innertube_post(curl, "browse", doc, resp, err, cap);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool innertube_browse_channel_view(CURL *curl, const char *channel_id,
+                                   ChannelTab tab, ChannelSort sort, const char *query,
+                                   const char *continuation, bool hide_members_only,
+                                   bool hide_shorts, MediaList *out_list,
+                                   char *err_buf, size_t err_cap) {
+    if (!out_list || !channel_id || strncmp(channel_id, "UC", 2) != 0) return false;
+    if (tab == CHANNEL_TAB_SEARCH) {
+        const char *p = query ? query : "";
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) { tab = CHANNEL_TAB_VIDEOS; sort = CHANNEL_SORT_NEWEST; }
+    }
+    if (tab == CHANNEL_TAB_LIVE || (tab == CHANNEL_TAB_VIDEOS && sort == CHANNEL_SORT_NEWEST)) {
+        return innertube_browse_channel(curl, channel_id, tab == CHANNEL_TAB_LIVE,
+            continuation, hide_members_only, hide_shorts, out_list, err_buf, err_cap);
+    }
+    const char *params = tab == CHANNEL_TAB_PLAYLISTS ? INNERTUBE_CHAN_PLAYLISTS_PARAMS :
+        tab == CHANNEL_TAB_SEARCH ? INNERTUBE_CHAN_SEARCH_PARAMS : INNERTUBE_CHAN_VIDEOS_PARAMS;
+    bool discover = tab == CHANNEL_TAB_VIDEOS && (!continuation || !continuation[0]);
+    HttpResponse resp;
+    if (!channel_view_post(curl, channel_id, params, tab == CHANNEL_TAB_SEARCH ? query : NULL,
+                           continuation, discover, &resp, err_buf, err_cap)) return false;
+    if (discover) {
+        char *command = channel_sort_command(resp.data, resp.len, sort);
+        /* Retain only identity from discovery, never its media or paging token. */
+        MediaList identity = {0};
+        bool parsed = innertube_parse_browse_json(resp.data, resp.len, &identity, err_buf, err_cap);
+        http_response_free(&resp);
+        if (parsed && !out_list->heading) {
+            out_list->heading = identity.heading;
+            identity.heading = NULL;
+        }
+        media_list_free(&identity);
+        if (!parsed || !command) {
+            free(command);
+            if (parsed && err_buf && err_cap) snprintf(err_buf, err_cap,
+                "This channel's requested sort is unavailable; choose Newest or retry");
+            return false;
+        }
+        bool posted = channel_view_post(curl, channel_id, params, NULL, command,
+                                         false, &resp, err_buf, err_cap);
+        free(command);
+        if (!posted) return false;
+    }
+    bool ok = innertube_parse_browse_json(resp.data, resp.len, out_list, err_buf, err_cap);
+    http_response_free(&resp);
+    if (!ok) return false;
+    if (!out_list->source_id) out_list->source_id = tt_strdup(channel_id);
+    size_t write = 0;
+    for (size_t i = 0; i < out_list->count; i++) {
+        MediaItem *it = &out_list->items[i];
+        bool drop = tab == CHANNEL_TAB_PLAYLISTS ? it->kind != ITEM_PLAYLIST : it->kind != ITEM_VIDEO;
+        if (it->kind == ITEM_VIDEO && ((hide_members_only && it->is_members_only) ||
+                                      (hide_shorts && it->is_short))) drop = true;
+        if (drop) { media_item_free_fields(it); continue; }
+        /* Curated playlists may have another creator. Fill only wholly absent
+           author data, with identity supplied by the channel response itself. */
+        bool missing_author = !it->author || !it->author[0];
+        bool missing_id = !it->author_id || !it->author_id[0];
+        if (it->kind == ITEM_VIDEO || (missing_author && missing_id && out_list->heading)) {
+            if (missing_id) { free(it->author_id); it->author_id = tt_strdup(channel_id); }
+            if (missing_author && out_list->heading) {
+                free(it->author); it->author = tt_strdup(out_list->heading);
+            }
+        }
+        if (write != i) { out_list->items[write] = *it; memset(it, 0, sizeof(*it)); }
+        write++;
+    }
+    out_list->count = write;
+    return true;
+}
+
 bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
                                     bool hide_members_only, MediaItem *out) {
     if (!json || !video_id || !out) return false;
@@ -2397,7 +2542,7 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
     if (!url || !out) return false;
     ParsedUrl in_url;
     bool parsed_input = innertube_parse_input_url(url, &in_url);
-    bool url_prefers_live = parsed_input && in_url.prefer_live_tab;
+    ChannelTab url_tab = parsed_input ? in_url.channel_tab : CHANNEL_TAB_VIDEOS;
     bool url_is_short = parsed_input && in_url.is_short;
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -2413,8 +2558,8 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
 
     bool ok = innertube_parse_resolve_url_json(resp.data, resp.len, out);
     http_response_free(&resp);
-    if (ok && url_prefers_live && out->kind == URL_CHANNEL) {
-        out->prefer_live_tab = true;
+    if (ok && url_tab != CHANNEL_TAB_VIDEOS && out->kind == URL_CHANNEL) {
+        out->channel_tab = url_tab;
     }
     if (ok && url_is_short && out->kind == URL_VIDEO) {
         out->is_short = true;

@@ -77,7 +77,8 @@ void ui_set_status(UiState *u,const char *fmt,...) {
 void ui_set_busy(UiState *u,bool b) {u->busy=b;}
 void ui_set_error(UiState *u,const char *e) {(void)u;(void)e;}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b) {(void)u;(void)k;(void)b;}
-void ui_set_channel_tabs(UiState *u,bool a,bool b) {(void)u;(void)a;(void)b;}
+void ui_set_channel_tabs(UiState *u,bool a,ChannelTab t,ChannelSort s) {(void)u;(void)a;(void)t;(void)s;}
+SearchFilter ui_get_filter(const UiState *u) {return u->filter;}
 void ui_set_loading_more(UiState *u,bool b) {u->loading=b;}
 MediaList *ui_get_list(UiState *u) {return &u->list;}
 ssize_t ui_get_selected_index(const UiState *u) {return u->selected;}
@@ -87,6 +88,10 @@ const MediaItem *ui_get_selected_item(const UiState *u) {
 }
 void ui_set_filter(UiState *u,SearchFilter f) {u->filter=f;}
 void ui_set_search_text(UiState *u,const char *s) {snprintf(u->search,sizeof(u->search),"%s",s?s:"");}
+void ui_clear_search_if_matches(UiState *u,const char *s) {
+    if (s && *s && !strcmp(u->search,s)) ui_set_search_text(u,"");
+}
+void ui_set_channel_search_text(UiState *u,const char *s) {snprintf(u->search,sizeof(u->search),"%s",s?s:"");}
 void ui_set_list(UiState *u,MediaList *l,bool append) {
     assert(!append);media_list_free(&u->list);u->list=*l;memset(l,0,sizeof(*l));
 }

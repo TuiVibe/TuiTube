@@ -665,6 +665,8 @@ bool nav_stack_push(NavStack *ns, const NavEntry *snapshot) {
     copy.filter_sort = snapshot->filter_sort;
     copy.filter_type = snapshot->filter_type;
     copy.filter_live_only = snapshot->filter_live_only;
+    copy.channel_tab = snapshot->channel_tab;
+    copy.channel_sort = snapshot->channel_sort;
     copy.query = tt_strdup(snapshot->query);
     if (snapshot->query && !copy.query) { nav_entry_free_fields(&copy); return false; }
     copy.browse_id = tt_strdup(snapshot->browse_id);

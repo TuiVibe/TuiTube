@@ -13,6 +13,7 @@ static bool queue_shape(const AppPlayback *play, const PlayerPlayback *state, bo
 static void follow_detach(AppState *app);
 static void follow_confirm(AppState *app, AppPlayback *play);
 static void follow_bind_route(AppState *app);
+static bool in_channel(const AppState *app);
 
 static UiViewKind view_mode_to_ui_kind(ViewMode m) {
     switch (m) {
@@ -34,15 +35,15 @@ static void sync_ui_nav(AppState *app) {
                      nav_stack_can_pop(&app->nav_stack));
     bool is_chan = app->has_view && app->view_mode == MODE_BROWSE &&
                    app->last_browse_id && strncmp(app->last_browse_id, "UC", 2) == 0;
-    bool is_live_tab = is_chan && app->last_browse_params &&
-                       strncmp(app->last_browse_params, "EgdzdHJlYW1z", 12) == 0;
-    ui_set_channel_tabs(app->ui, is_chan, is_live_tab);
+    ui_set_channel_tabs(app->ui, is_chan, app->channel_tab, app->channel_sort);
 }
 
 static void push_current_nav(AppState *app) {
     if (!app || !app->ui) return;
     MediaList *cur = ui_get_list(app->ui);
-    if (!cur || (cur->count == 0 && app->view_mode != MODE_HISTORY)) return;
+    bool channel = app->has_view && in_channel(app);
+    if (!cur || (channel && !app->channel_snapshot_valid) ||
+        (cur->count == 0 && app->view_mode != MODE_HISTORY && !channel)) return;
 
     NavEntry snap = {0};
     snap.list = *cur;
@@ -52,6 +53,8 @@ static void push_current_nav(AppState *app) {
     snap.filter_sort = (int)app->last_filter.sort;
     snap.filter_type = (int)app->last_filter.type;
     snap.filter_live_only = app->last_filter.live_only;
+    snap.channel_tab = app->channel_tab;
+    snap.channel_sort = app->channel_sort;
     snap.query = app->last_query;
     snap.browse_id = app->last_browse_id;
     snap.browse_params = app->last_browse_params;
@@ -129,6 +132,9 @@ typedef struct {
     char *params;
     char *continuation;
     char *heading;
+    char *query;
+    ChannelTab channel_tab;
+    ChannelSort channel_sort;
     bool append;
     bool hide_members_only;
     bool hide_shorts;
@@ -141,6 +147,7 @@ static void free_browse_req(void *p) {
     free(r->params);
     free(r->continuation);
     free(r->heading);
+    free(r->query);
     free(r);
 }
 
@@ -151,10 +158,9 @@ static void *run_browse_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool)
     if (!res) return NULL;
     media_list_init(&res->list);
     res->append = req->append;
-    if (req->heading) res->list.heading = tt_strdup(req->heading);
     if (req->browse_id && strncmp(req->browse_id, "UC", 2) == 0) {
-        bool live_tab = req->params && strncmp(req->params, "EgdzdHJlYW1z", 12) == 0;
-        res->ok = innertube_browse_channel(curl, req->browse_id, live_tab,
+        res->ok = innertube_browse_channel_view(curl, req->browse_id,
+                                           req->channel_tab, req->channel_sort, req->query,
                                            req->continuation, req->hide_members_only,
                                            req->hide_shorts,
                                            &res->list, res->error, sizeof(res->error));
@@ -166,7 +172,7 @@ static void *run_browse_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool)
         }
         if (res->ok && req->hide_shorts) media_list_filter_shorts(&res->list);
     }
-    if (!res->list.heading) res->list.heading = tt_strdup("Browse");
+    if (!res->list.heading) res->list.heading = tt_strdup(req->heading ? req->heading : "Browse");
     return res;
 }
 
@@ -311,7 +317,7 @@ static void *run_original_title_job(CURL *curl, void *arg, uint64_t gen, HttpPoo
 
 typedef struct {
     char *url;
-    bool prefer_live_tab;
+    ChannelTab channel_tab;
     bool hide_members_only;
     bool hide_shorts;
 } ResolveJobReq;
@@ -344,12 +350,13 @@ static void *run_resolve_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool
     if (!res) return NULL;
     media_list_init(&res->list);
     res->ok = innertube_resolve_url(curl, req->url, &res->parsed, res->error, sizeof(res->error));
-    if (res->ok && req->prefer_live_tab && res->parsed.kind == URL_CHANNEL) {
-        res->parsed.prefer_live_tab = true;
+    if (res->ok && req->channel_tab != CHANNEL_TAB_VIDEOS && res->parsed.kind == URL_CHANNEL) {
+        res->parsed.channel_tab = req->channel_tab;
     }
     if (res->ok && res->parsed.kind == URL_CHANNEL) {
-        res->ok = innertube_browse_channel(curl, res->parsed.id, res->parsed.prefer_live_tab,
-                                           NULL, req->hide_members_only, req->hide_shorts,
+        res->ok = innertube_browse_channel_view(curl, res->parsed.id, res->parsed.channel_tab,
+                                           CHANNEL_SORT_NEWEST, NULL, NULL,
+                                           req->hide_members_only, req->hide_shorts,
                                            &res->list, res->error, sizeof(res->error));
     } else if (res->ok && res->parsed.kind == URL_PLAYLIST) {
         char *vl = tt_asprintf("VL%s", res->parsed.id);
@@ -452,6 +459,7 @@ static void *run_thumb_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) 
 
 /* UI Callback helpers */
 static uint64_t bump_list_gen(AppState *app) {
+    app->browse_pending = false;
     app->list_gen++;
     http_pool_set_active_gen(app->pool, app->list_gen);
     return app->list_gen;
@@ -494,22 +502,28 @@ static void enqueue_original_title_jobs_from(AppState *app, size_t start) {
 }
 
 static void request_failed(AppState *app) {
+    app->browse_pending = false;
     ui_set_busy(app->ui, false);
     ui_set_loading_more(app->ui, false);
     ui_set_error(app->ui, "Could not start or complete request; retry");
     ui_set_status(app->ui, "Could not start or complete request; retry");
 }
 
-static void submit_browse(AppState *app, const char *browse_id, const char *params,
-                          const char *continuation, const char *heading,
-                          bool append, bool push_nav) {
+static void submit_browse_view(AppState *app, const char *browse_id, const char *params,
+                           const char *continuation, const char *heading,
+                           bool append, bool push_nav, ChannelTab tab,
+                           ChannelSort sort, const char *query) {
+    if (append && app->browse_pending) return;
     BrowseJobReq *req = calloc(1, sizeof(BrowseJobReq));
     if (!req) { request_failed(app); return; }
     req->browse_id = tt_strdup(browse_id);
     req->params = tt_strdup(params);
     req->continuation = tt_strdup(continuation);
     req->heading = tt_strdup(heading);
-    if ((browse_id && !req->browse_id) || (params && !req->params) || (continuation && !req->continuation) || (heading && !req->heading)) { free_browse_req(req); request_failed(app); return; }
+    req->query = tt_strdup(query);
+    req->channel_tab = tab;
+    req->channel_sort = sort;
+    if ((browse_id && !req->browse_id) || (params && !req->params) || (continuation && !req->continuation) || (heading && !req->heading) || (query && !req->query)) { free_browse_req(req); request_failed(app); return; }
     req->append = append;
     req->hide_members_only = app->cfg.hide_members_only;
     req->hide_shorts = app->cfg.hide_shorts;
@@ -517,19 +531,32 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
     char *retry_id = append ? NULL : tt_strdup(req->browse_id);
     char *retry_params = append ? NULL : tt_strdup(req->params);
     char *retry_heading = append ? NULL : tt_strdup(req->heading);
+    char *retry_query = append ? NULL : tt_strdup(req->query);
+    MediaList pending = {0};
+    if (!append) pending.heading = tt_strdup(req->heading);
     if (!append && ((req->browse_id && !retry_id) || (req->params && !retry_params) ||
-                    (req->heading && !retry_heading))) {
-        free(retry_id); free(retry_params); free(retry_heading);
+                    (req->heading && (!retry_heading || !pending.heading)) ||
+                    (req->query && !retry_query))) {
+        free(retry_id); free(retry_params); free(retry_heading); free(retry_query);
+        media_list_free(&pending);
         free_browse_req(req); request_failed(app); return;
     }
     if (!append && push_nav) push_current_nav(app);
     uint64_t gen = bump_list_gen(app);
     app->view_mode = MODE_BROWSE;
     app->has_view = true;
+    app->browse_pending = true;
     if (!append) {
+        app->channel_snapshot_valid = false;
         free(app->last_browse_id); app->last_browse_id = retry_id;
         free(app->last_browse_params); app->last_browse_params = retry_params;
         free(app->last_heading); app->last_heading = retry_heading;
+        free(app->last_query); app->last_query = retry_query;
+        app->channel_tab = tab;
+        app->channel_sort = sort;
+        ui_set_channel_search_text(app->ui, tab == CHANNEL_TAB_SEARCH ? req->query : "");
+        ui_set_list(app->ui, &pending, false);
+        http_pool_set_active_detail_gen(app->pool, ++app->detail_gen);
         ui_set_error(app->ui, NULL);
         ui_set_busy(app->ui, true);
     }
@@ -538,6 +565,13 @@ static void submit_browse(AppState *app, const char *browse_id, const char *para
     ui_set_status(app->ui, append ? "Loading more..." : "Loading %s...",
                   req->heading ? req->heading : "list");
     if (!http_pool_submit(app->pool, JOB_BROWSE, gen, req, run_browse_job, free_browse_req, free_list_res)) request_failed(app);
+}
+
+static void submit_browse(AppState *app, const char *id, const char *params,
+                           const char *continuation, const char *heading,
+                           bool append, bool push_nav) {
+    submit_browse_view(app, id, params, continuation, heading, append, push_nav,
+                       CHANNEL_TAB_VIDEOS, CHANNEL_SORT_NEWEST, NULL);
 }
 
 static void submit_next(AppState *app, const char *video_id, const char *continuation,
@@ -636,9 +670,8 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             free(vl);
             return;
         } else if (parsed.kind == URL_CHANNEL) {
-            submit_browse(app, parsed.id,
-                          parsed.prefer_live_tab ? INNERTUBE_CHAN_STREAMS_PARAMS : INNERTUBE_CHAN_VIDEOS_PARAMS,
-                          NULL, "Channel Videos", false, push_nav);
+            submit_browse_view(app, parsed.id, NULL, NULL, "Channel", false, push_nav,
+                               parsed.channel_tab, CHANNEL_SORT_NEWEST, NULL);
             return;
         } else if (parsed.kind == URL_HANDLE) {
             char *qcopy = tt_strdup(query);
@@ -658,7 +691,7 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
             ui_set_error(app->ui, NULL);
             ui_set_busy(app->ui, true);
             sync_ui_nav(app);
-            req->prefer_live_tab = parsed.prefer_live_tab;
+            req->channel_tab = parsed.channel_tab;
             req->hide_members_only = app->cfg.hide_members_only;
             req->hide_shorts = app->cfg.hide_shorts;
             ui_set_status(app->ui, "Resolving %s...", parsed.id);
@@ -699,11 +732,13 @@ static void run_search_query(AppState *app, const char *query, SearchFilter filt
 static void cb_search(void *ctx, const char *query, SearchFilter filter) {
     AppState *app = ctx;
     follow_detach(app);
+    if (in_channel(app) && query[0]) ui_set_search_text(app->ui, query);
     if (app->view_mode == MODE_HISTORY && !query[0]) {
         push_current_nav(app);
         bump_list_gen(app);
         app->has_view = false;
         app->view_mode = MODE_SEARCH;
+        free(app->last_query); app->last_query = NULL;
         MediaList empty;
         media_list_init(&empty);
         ui_set_list(app->ui, &empty, false);
@@ -739,8 +774,9 @@ static void cb_next_page(void *ctx) {
         ui_set_status(app->ui, "Loading next page...");
         if (!http_pool_submit(app->pool, JOB_SEARCH, gen, req, run_search_job, free_search_req, free_list_res)) request_failed(app);
     } else if (app->view_mode == MODE_BROWSE) {
-        submit_browse(app, app->last_browse_id, app->last_browse_params,
-                      cur->continuation_token, app->last_heading, true, false);
+        submit_browse_view(app, app->last_browse_id, app->last_browse_params,
+                      cur->continuation_token, app->last_heading, true, false,
+                      app->channel_tab, app->channel_sort, app->last_query);
     } else if (app->view_mode == MODE_NEXT || app->view_mode == MODE_VIDEO) {
         submit_next(app, app->last_next_video_id, cur->continuation_token,
                     true, true, false, app->view_mode, false);
@@ -2255,15 +2291,45 @@ static void cb_view_channel(void *ctx) {
     submit_browse(app, cid, INNERTUBE_CHAN_VIDEOS_PARAMS, NULL, name ? name : "Channel", false, true);
 }
 
-static void cb_switch_channel_tab(void *ctx, bool live_tab) {
+static bool in_channel(const AppState *app) {
+    return app && app->view_mode == MODE_BROWSE && app->last_browse_id &&
+        !strncmp(app->last_browse_id, "UC", 2);
+}
+
+static void cb_switch_channel_tab(void *ctx, ChannelTab tab) {
     AppState *app = ctx;
+    if (!in_channel(app) || tab < CHANNEL_TAB_VIDEOS || tab > CHANNEL_TAB_PLAYLISTS ||
+        app->channel_tab == tab) return;
     follow_detach(app);
-    if (!app || app->view_mode != MODE_BROWSE || !app->last_browse_id || !app->last_browse_id[0]) {
+    submit_browse_view(app, app->last_browse_id, NULL, NULL, app->last_heading,
+                       false, true, tab, CHANNEL_SORT_NEWEST, NULL);
+}
+
+static void cb_channel_sort(void *ctx, ChannelSort sort) {
+    AppState *app = ctx;
+    if (!in_channel(app) || app->channel_tab != CHANNEL_TAB_VIDEOS ||
+        sort < CHANNEL_SORT_NEWEST || sort > CHANNEL_SORT_OLDEST || app->channel_sort == sort) return;
+    follow_detach(app);
+    submit_browse_view(app, app->last_browse_id, NULL, NULL, app->last_heading,
+                       false, true, CHANNEL_TAB_VIDEOS, sort, NULL);
+}
+
+static void cb_channel_search(void *ctx, const char *query) {
+    AppState *app = ctx;
+    if (!in_channel(app) || !query) return;
+    ParsedUrl parsed;
+    if (innertube_parse_input_url(query, &parsed)) {
+        cb_search(app, query, ui_get_filter(app->ui));
         return;
     }
-    submit_browse(app, app->last_browse_id,
-                  live_tab ? INNERTUBE_CHAN_STREAMS_PARAMS : INNERTUBE_CHAN_VIDEOS_PARAMS,
-                  NULL, app->last_heading, false, true);
+    const char *p = query + strspn(query, " \t\r\n\v\f");
+    ChannelTab tab = *p ? CHANNEL_TAB_SEARCH : CHANNEL_TAB_VIDEOS;
+    if (tab == app->channel_tab &&
+        (tab == CHANNEL_TAB_SEARCH ? (app->last_query && !strcmp(app->last_query, query)) :
+                                    app->channel_sort == CHANNEL_SORT_NEWEST)) return;
+    follow_detach(app);
+    submit_browse_view(app, app->last_browse_id, NULL, NULL, app->last_heading,
+                       false, true, tab, CHANNEL_SORT_NEWEST, *p ? query : NULL);
 }
 
 static void cb_view_recommended(void *ctx) {
@@ -2292,6 +2358,8 @@ static void cb_navigate_back(void *ctx) {
         (SearchType)entry.filter_type,
         entry.filter_live_only
     };
+    app->channel_tab = entry.channel_tab;
+    app->channel_sort = entry.channel_sort;
     if (app->view_mode == MODE_SEARCH) ui_set_filter(app->ui, app->last_filter);
     free(app->last_query); app->last_query = entry.query; entry.query = NULL;
     free(app->last_browse_id); app->last_browse_id = entry.browse_id; entry.browse_id = NULL;
@@ -2301,9 +2369,11 @@ static void cb_navigate_back(void *ctx) {
 
     ui_set_error(app->ui, NULL);
     ui_set_busy(app->ui, false);
-    if (app->view_mode == MODE_HISTORY || app->view_mode == MODE_SEARCH) {
+    app->channel_snapshot_valid = in_channel(app);
+    if (app->channel_snapshot_valid) ui_set_channel_search_text(app->ui,
+        app->channel_tab == CHANNEL_TAB_SEARCH ? app->last_query : "");
+    else if (app->view_mode == MODE_HISTORY || app->view_mode == MODE_SEARCH)
         ui_set_search_text(app->ui, app->last_query);
-    }
     bool history_loaded = true;
     if (app->view_mode == MODE_HISTORY) {
         char selected_id[sizeof(((MediaItem *)0)->id)] = {0};
@@ -2353,8 +2423,9 @@ static void cb_retry(void *ctx) {
             break;
         case MODE_BROWSE:
             if (app->last_browse_id && app->last_browse_id[0]) {
-                submit_browse(app, app->last_browse_id, app->last_browse_params,
-                              NULL, app->last_heading, false, false);
+                submit_browse_view(app, app->last_browse_id, app->last_browse_params,
+                              NULL, app->last_heading, false, false,
+                              app->channel_tab, app->channel_sort, app->last_query);
             }
             break;
         case MODE_VIDEO:
@@ -2536,6 +2607,8 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_browse = cb_browse,
         .on_now_playing = cb_now_playing,
         .on_switch_channel_tab = cb_switch_channel_tab,
+        .on_channel_search = cb_channel_search,
+        .on_channel_sort = cb_channel_sort,
     };
 
     app->ui = ui_create(&app->cfg, app->wl, app->thumbs, &app->favs, &app->history, &ui_cbs, app);
@@ -2633,6 +2706,7 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
     if (res->request_gen != app->list_gen) return;
     if (!res->data) { request_failed(app); return; }
     ListJobRes *lr = res->data;
+    app->browse_pending = false;
     ui_set_busy(app->ui, false);
     if (lr->ok) {
         ui_set_error(app->ui, NULL);
@@ -2642,6 +2716,12 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
             if (cur) title_start = cur->count;
         }
         ui_set_list(app->ui, &lr->list, lr->append);
+        if (!lr->append) app->channel_snapshot_valid = in_channel(app);
+        if (!lr->append && app->view_mode == MODE_BROWSE) {
+            const MediaList *current = ui_get_list(app->ui);
+            char *heading = tt_strdup(current->heading);
+            if (heading) { free(app->last_heading); app->last_heading = heading; }
+        }
         if (!lr->append) {
             sync_selected_item_details(app);
         }
@@ -2819,19 +2899,25 @@ static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
         if (rr->parsed.kind == URL_VIDEO) {
             submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO, rr->parsed.is_short);
         } else {
+            char *id = rr->parsed.kind == URL_PLAYLIST ? tt_asprintf("VL%s", rr->parsed.id) : tt_strdup(rr->parsed.id);
+            char *heading = tt_strdup(rr->list.heading ? rr->list.heading : app->last_heading);
+            if (!id || !heading) { free(id); free(heading); request_failed(app); return; }
             ui_set_busy(app->ui, false);
             ui_set_error(app->ui, NULL);
             app->view_mode = MODE_BROWSE;
             app->has_view = true;
             free(app->last_browse_id);
-            app->last_browse_id = tt_strdup(rr->parsed.id);
+            app->last_browse_id = id;
             free(app->last_browse_params);
-            app->last_browse_params = (rr->parsed.kind == URL_CHANNEL)
-                                          ? tt_strdup(rr->parsed.prefer_live_tab
-                                                          ? INNERTUBE_CHAN_STREAMS_PARAMS
-                                                          : INNERTUBE_CHAN_VIDEOS_PARAMS)
-                                          : NULL;
+            app->last_browse_params = NULL;
+            free(app->last_heading); app->last_heading = heading;
+            ui_clear_search_if_matches(app->ui, app->last_query);
+            free(app->last_query); app->last_query = NULL;
+            app->channel_tab = rr->parsed.kind == URL_CHANNEL ? rr->parsed.channel_tab : CHANNEL_TAB_VIDEOS;
+            app->channel_sort = CHANNEL_SORT_NEWEST;
+            app->browse_pending = false;
             ui_set_list(app->ui, &rr->list, false);
+            app->channel_snapshot_valid = in_channel(app);
             sync_ui_nav(app);
             sync_selected_item_details(app);
             enqueue_original_title_jobs_from(app, 0);

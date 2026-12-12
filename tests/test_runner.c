@@ -284,36 +284,47 @@ static void test_url_parsing(void) {
 
     assert(innertube_parse_input_url("https://www.youtube.com/channel/UCabcdef123456", &u));
     assert(u.kind == URL_CHANNEL && strcmp(u.id, "UCabcdef123456") == 0);
-    assert(!u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_VIDEOS);
 
     assert(innertube_parse_input_url("https://www.youtube.com/channel/UCabcdef123456/streams", &u));
     assert(u.kind == URL_CHANNEL && strcmp(u.id, "UCabcdef123456") == 0);
-    assert(u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_LIVE);
 
     assert(innertube_parse_input_url("https://www.youtube.com/channel/UCabcdef123456/live", &u));
     assert(u.kind == URL_CHANNEL && strcmp(u.id, "UCabcdef123456") == 0);
-    assert(u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_LIVE);
 
     assert(innertube_parse_input_url("https://www.youtube.com/@BocchiTheRock", &u));
     assert(u.kind == URL_HANDLE && strcmp(u.id, "@BocchiTheRock") == 0);
-    assert(!u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_VIDEOS);
     assert(strcmp(u.resolved_url, "https://www.youtube.com/@BocchiTheRock") == 0);
 
     assert(innertube_parse_input_url("https://www.youtube.com/@BocchiTheRock/streams", &u));
     assert(u.kind == URL_HANDLE && strcmp(u.id, "@BocchiTheRock") == 0);
-    assert(u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_LIVE);
     assert(strcmp(u.resolved_url, "https://www.youtube.com/@BocchiTheRock") == 0);
 
     assert(innertube_parse_input_url("https://www.youtube.com/@BocchiTheRock/live", &u));
     assert(u.kind == URL_HANDLE && strcmp(u.id, "@BocchiTheRock") == 0);
-    assert(u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_LIVE);
     assert(strcmp(u.resolved_url, "https://www.youtube.com/@BocchiTheRock/live") == 0);
 
     const char *res_json =
         "{\"endpoint\":{\"browseEndpoint\":{\"browseId\":\"UCstreamChan\",\"params\":\"EgdzdHJlYW1z8gYECgJ6AA==\"}}}";
     assert(innertube_parse_resolve_url_json(res_json, strlen(res_json), &u));
     assert(u.kind == URL_CHANNEL && strcmp(u.id, "UCstreamChan") == 0);
-    assert(u.prefer_live_tab);
+    assert(u.channel_tab == CHANNEL_TAB_LIVE);
+
+    assert(innertube_parse_input_url("https://www.youtube.com/channel/UCfixture/playlists", &u));
+    assert(u.kind == URL_CHANNEL && u.channel_tab == CHANNEL_TAB_PLAYLISTS);
+    assert(innertube_parse_input_url("https://www.youtube.com/@fixture/playlists", &u));
+    assert(u.kind == URL_HANDLE && u.channel_tab == CHANNEL_TAB_PLAYLISTS);
+    assert(!strcmp(u.resolved_url, "https://www.youtube.com/@fixture"));
+    assert(innertube_parse_input_url("https://www.youtube.com/@fixture/videos", &u));
+    assert(u.channel_tab == CHANNEL_TAB_VIDEOS);
+    const char *playlist_tab = "{\"endpoint\":{\"browseEndpoint\":{\"browseId\":\"UCfixture\",\"params\":\"EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA\"}}}";
+    assert(innertube_parse_resolve_url_json(playlist_tab, strlen(playlist_tab), &u));
+    assert(u.kind == URL_CHANNEL && u.channel_tab == CHANNEL_TAB_PLAYLISTS);
 
     assert(!innertube_parse_input_url("c programming wayland tutorial", &u));
     assert(u.kind == URL_NONE);
@@ -1428,6 +1439,8 @@ static void test_nav_stack_push_pop_and_eviction(void) {
         snap.selected_idx = i;
         snap.scroll_y = (double)i * 12.5;
         snap.view_mode = i % 3;
+        snap.channel_tab = (ChannelTab)(i % 4);
+        snap.channel_sort = (ChannelSort)(i % 3);
         snap.query = tt_asprintf("query_%d", i);
         snap.heading = tt_asprintf("Heading %d", i);
 
@@ -1443,6 +1456,11 @@ static void test_nav_stack_push_pop_and_eviction(void) {
         NavEntry popped = {0};
         assert(nav_stack_pop(&ns, &popped));
         assert(popped.selected_idx == expected);
+        assert(popped.channel_tab == (ChannelTab)(expected % 4));
+        assert(popped.channel_sort == (ChannelSort)(expected % 3));
+        char exp_query[32];
+        snprintf(exp_query, sizeof(exp_query), "query_%d", expected);
+        assert(!strcmp(popped.query, exp_query));
         assert(popped.list.count == 1);
         char exp_id[32];
         snprintf(exp_id, sizeof(exp_id), "vid_%d", expected);

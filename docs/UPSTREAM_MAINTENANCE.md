@@ -9,8 +9,12 @@ see [Contributing](../CONTRIBUTING.md#updating-youtube-parsers).
 | Failure | Inspect |
 | --- | --- |
 | YouTube HTTP errors | `src/innertube.c`: `INNERTUBE_CLIENT_VER`, `add_innertube_context`, `INNERTUBE_HEADERS`. |
-| Missing results/fields | `parse_*`, `innertube_parse_browse_json`, `innertube_parse_next_json`; `search_ytdlp_fallback` for failed search. |
-| Filters/pagination | `innertube_encode_search_params`, `extract_continuation_token`, `parse_continuation_array`. |
+| Missing results or fields | Check `parse_*`, `innertube_parse_browse_json` and `innertube_parse_next_json` against the response. |
+| Missing channel tabs or playlists | Inspect the selected `tabRenderer` or `expandableTabRenderer` and playlist rows in `lockupViewModel`. |
+| Wrong search scope or filters | Check `innertube_encode_search_params` and the channel parameters in `innertube_browse_channel_view`. Only global search uses `search_ytdlp_fallback`. |
+| Wrong channel order | For Popular and Oldest, `channel_sort_command` reads the selected Videos grid’s chip header in English. Fetch results in the configured locale. Report missing commands as errors. |
+| Pagination stops early | Check `extract_continuation_token` and `parse_continuation_array` for legacy tokens and `continuationItemViewModel`. Keep the next token even if filters hide every row. |
+| Wrong next page | Inspect append and reload commands in response actions, commands and endpoints. Ignore tokens from header replacements. |
 | Localized originals | `innertube_resolve_original_title` and player metadata; failed best-effort lookups retain localized text. |
 | Shorts classification | Explicit Shorts URLs / supported `SHORTS` markers; duration alone is insufficient. Unknown shapes stay visible. |
 | Empty RSS Feed | `innertube_parse_rss_xml`, `innertube_fetch_feed`; `feed_use_rss: false` selects InnerTube. |
