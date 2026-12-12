@@ -78,8 +78,6 @@ STAGING_DIR=
 STAGED_APP=
 BACKUP_DIR=
 MANIFEST_FILE=
-MANIFEST_TMP=
-MANIFEST_BACKUP=
 OLD_MANIFEST_OK=0
 OLD_VERSION=
 OLD_YTDLP_MANAGED=0
@@ -103,7 +101,6 @@ INSTALL_SUCCESS=0
 ROLLBACK_DONE=0
 APP_SWAPPED=0
 APP_BACKED_UP=0
-NEW_INSTALL=0
 SHIM_CHANGED=0
 SHIM_EXISTED=0
 SHIM_OLD_TARGET=
@@ -113,15 +110,11 @@ YTDLP_REPLACED_BACKUP=
 PLUGIN_NEW_INSTALLED=0
 PLUGIN_EXISTED=0
 PLUGIN_BACKUP=
-MANIFEST_WRITTEN=0
 MPV_INSTALLED_BY_INSTALLER=0
 FFMPEG_INSTALLED_BY_INSTALLER=0
-PRESERVED_STAGED_FILES=
 
 YTDLP_MANAGED=0
 YTDLP_PATH=
-YTDLP_NEED_INSTALL=0
-YTDLP_SOURCE=
 YTDLP_READY=0
 YTDLP_FORCE_REPLACE=0
 YTDLP_UPDATE_CONSENT=0
@@ -399,10 +392,6 @@ ask_menu() {
     done
     PROMPT_RESULT=cancel
     return 0
-}
-
-ask_choice() {
-    ask_menu "$1" "$2" "$3"
 }
 
 # print_summary_row <label> <value> — aligned two-column row for the proceed summary.
@@ -2343,8 +2332,6 @@ install_app_swap() {
                 "Check permissions for $INSTALL_DIR and re-run."
         APP_BACKED_UP=1
         log_install "Backed up existing install to $BACKUP_DIR"
-    else
-        NEW_INSTALL=1
     fi
     mv "$STAGED_APP" "$INSTALL_DIR" ||
         fail 9 "Could not move the staged app into place" \
@@ -2750,7 +2737,6 @@ write_manifest() {
         fail 9 "Could not move the install manifest into place" \
             "Check permissions for $INSTALL_DIR and re-run."
     }
-    MANIFEST_WRITTEN=1
     log_install "Saving installation details to $MANIFEST_FILE"
 }
 

@@ -73,7 +73,6 @@ $script:RollbackDone = $false
 $script:Cleaned = $false
 $script:AppBackedUp = $false
 $script:AppSwapped = $false
-$script:NewInstall = $false
 $script:ShimChanged = $false
 $script:ShimExisted = $false
 $script:ShimBackupPath = $null
@@ -93,7 +92,6 @@ $script:PluginNewFiles = @()
 $script:PluginBackups = @()
 $script:PluginForceBackups = @()
 $script:PreservedFiles = @()
-$script:PreservedDirs = @()
 $script:LauncherDir = $null
 $script:LauncherPath = $null
 $script:LauncherManaged = $false
@@ -102,7 +100,6 @@ $script:LauncherExisted = $false
 $script:LauncherBackupPath = $null
 $script:LauncherWritten = $false
 $script:LauncherEnabled = $true
-$script:IconCarriedForward = $false
 $script:IconAvailable = $false
 $script:PromptTestReader = $null
 $script:MpvInstalledByInstaller = $false
@@ -337,10 +334,6 @@ function Show-Menu([string]$Question, [string[]]$Options) {
         Show-PromptLine ("Enter a number from 1 to {0} (or q to cancel)." -f $Options.Count)
     }
     return $null
-}
-
-function Show-Choice([string]$Question, [string]$Option1, [string]$Option2) {
-    return Show-Menu $Question @($Option1, $Option2)
 }
 
 # Write-SummaryRow <label> <value> — aligned two-column row for the proceed summary.
@@ -767,10 +760,6 @@ function Test-CommandAvailable([string]$Name) {
     return ($null -ne (Get-Command $Name -ErrorAction SilentlyContinue))
 }
 
-function Test-UpdateFlag {
-    return [bool]$script:Update
-}
-
 function Download-Once([string]$Url, [string]$Destination, [switch]$ApiHeaders) {
     if ($Url -match '^file://') {
         $path = ([Uri]$Url).LocalPath
@@ -1089,15 +1078,6 @@ function Apply-ManifestBinDir([object]$Manifest) {
     if ($script:TestRoot -and -not (Test-PathWithin $binDir $script:TestRoot)) { return }
     $script:BinDir = $binDir
     $script:ShimPath = Join-Path $script:BinDir 'tuitube.cmd'
-}
-
-function ConvertTo-JsonArrayString([object[]]$Items) {
-    $escaped = @()
-    foreach ($item in @($Items)) {
-        if ($null -eq $item) { continue }
-        $escaped += ('"' + (ConvertTo-Json ([string]$item) -Compress) + '"')
-    }
-    return '[' + ($escaped -join ',') + ']'
 }
 
 function Get-ManifestArray([object]$Manifest, [string]$Name) {
@@ -1955,8 +1935,6 @@ function Install-AppSwap {
         Move-Item -LiteralPath $script:InstallDir -Destination $script:BackupDir
         $script:AppBackedUp = $true
         Write-Install "Backed up existing install to $($script:BackupDir)"
-    } else {
-        $script:NewInstall = $true
     }
     Move-Item -LiteralPath $script:StagedApp -Destination $script:InstallDir
     $script:AppSwapped = $true
@@ -2729,7 +2707,6 @@ function Invoke-Install([switch]$SkipPluginUpdate) {
             (Get-ManifestArray $script:OldManifest 'managed_files') -contains 'tuitube.ico' -and
             (Test-Path -LiteralPath $oldIcon -PathType Leaf)) {
             Copy-Item -LiteralPath $oldIcon -Destination (Join-Path $script:StagedApp 'tuitube.ico') -Force
-            $script:IconCarriedForward = $true
         }
     }
     $script:IconAvailable = Test-Path -LiteralPath (Join-Path $script:StagedApp 'tuitube.ico') -PathType Leaf

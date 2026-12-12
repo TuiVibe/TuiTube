@@ -49,7 +49,6 @@ size_t utf8_next_char(const char *s, size_t pos, size_t len);
 size_t utf8_clamp_pos(const char *s, size_t pos, size_t len);
 
 int tt_base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap);
-char *tt_url_encode(const char *s);
 char *tt_xml_unescape(const char *s);
 
 typedef struct {

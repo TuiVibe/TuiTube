@@ -38,9 +38,8 @@ Windows distinguishes detected mpv from mpv supplied by the selected bundle.
 
 Setup creates a launcher by default. Linux prints PATH advice; Windows changes
 user PATH, so open a new shell. User config, history and downloads are retained.
-The success output includes an immediate launch command. In TuiTube, use F1 for
-effective shortcuts and Ctrl+, for Settings (unless remapped). With the plugin
-installed, F12 opens TuiTube inside mpv.
+The success output includes an immediate launch command. For app and plugin
+controls, see [Configuration](CONFIGURATION.md#default-shortcuts-and-upgrading).
 
 ## Options
 

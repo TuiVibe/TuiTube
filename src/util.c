@@ -256,21 +256,6 @@ int tt_base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap
     return (int)j;
 }
 
-char *tt_url_encode(const char *s) {
-    if (!s) return tt_strdup("");
-    StrBuf sb;
-    sb_init(&sb);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        unsigned char c = *p;
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            sb_append_char(&sb, (char)c);
-        } else {
-            sb_appendf(&sb, "%%%02X", c);
-        }
-    }
-    return sb_take(&sb);
-}
-
 static void sb_append_utf8(StrBuf *sb, uint32_t cp) {
     if (cp == 0 || cp > 0x10FFFF) return;
     if (cp <= 0x7F) {
