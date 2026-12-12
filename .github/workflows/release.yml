@@ -19,6 +19,9 @@ on:
 permissions:
   contents: read
 
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
@@ -51,7 +54,6 @@ jobs:
 
       - name: Lint, build, and test
         run: |
-          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           if [ -z "$TAG" ]; then
             echo "Error: release tag is empty" >&2
             exit 1
@@ -77,7 +79,6 @@ jobs:
 
       - name: Package Linux tarball
         run: |
-          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           mkdir -p dist/tuitube-linux-x64/docs dist/tuitube-linux-x64/examples
           cp tuitube tuitube.so README.md LICENSE dist/tuitube-linux-x64/
           cp assets/icons/tuitube-256.png dist/tuitube-linux-x64/tuitube.png
@@ -125,7 +126,6 @@ jobs:
 
       - name: Lint, build, and test
         run: |
-          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           if [ -z "$TAG" ]; then
             echo "Error: release tag is empty" >&2
             exit 1
@@ -150,7 +150,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
           mkdir -p dist/tuitube-windows-x64/docs dist/tuitube-windows-x64/examples
           cp tuitube.exe tuitube.dll tuitube-plugin.dll README.md LICENSE dist/tuitube-windows-x64/
           cp assets/icons/tuitube.ico dist/tuitube-windows-x64/tuitube.ico
@@ -266,8 +265,6 @@ jobs:
 
       - name: Verify installed mpv plugins on Windows
         shell: powershell
-        env:
-          TUITUBE_SMOKE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           $dist = (Resolve-Path ./dist).Path
           $installer = (Resolve-Path ./install.ps1).Path
@@ -339,7 +336,7 @@ jobs:
             foreach ($archive in $archives) {
               $env:TUITUBE_TEST_ROOT = Join-Path $root $archive
               New-Item -ItemType Directory -Path $env:TUITUBE_TEST_ROOT -Force | Out-Null
-              $arguments = @('-Version', $env:TUITUBE_SMOKE_TAG, '-InstallPlugin', '-Yes')
+              $arguments = @('-Version', $env:TAG, '-InstallPlugin', '-Yes')
               if ($archive -eq $archives[0]) { $arguments += '-NoYtdlp' }
               & $powershell -NoProfile -ExecutionPolicy Bypass -File $installer @arguments
               if ($LASTEXITCODE -ne 0) { throw "Installer failed for $archive" }
@@ -390,21 +387,27 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            TAG="$REF_NAME"
-          else
-            TAG="$INPUT_TAG"
-          fi
-
           if [ -z "$TAG" ]; then
             echo "Error: release tag is empty" >&2
             exit 1
+          fi
+
+          # A manual run builds the selected ref, which can differ from an existing tag.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+            # Prefer the peeled commit for annotated tags.
+            tagged_sha=$(printf '%s\n' "$refs" | awk '
+              /\^\{\}$/ { peeled = $1 }
+              { object = $1 }
+              END { print (peeled ? peeled : object) }
+            ')
+            if [ -n "$tagged_sha" ] && [ "$tagged_sha" != "$COMMIT_SHA" ]; then
+              echo "Error: select $TAG as the workflow ref to rebuild this release" >&2
+              exit 1
+            fi
           fi
 
           PRERELEASE_FLAG=""

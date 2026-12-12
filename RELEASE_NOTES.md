@@ -10,6 +10,12 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.2.1
+
+- **Channel browsing.** Search a channel’s videos, sort by newest, oldest, or most popular, and browse its playlists.
+- **Feed settings.** Choose RSS or YouTube as your subscription feed source in Settings.
+- **Easier setup.** The installer now offers Deno to help yt-dlp handle YouTube playback challenges.
+
 ### What's New in v0.2.0
 
 - **Navigable autoplay queues.** Compatible mpv 0.42+ releases retain titled videos for Previous/Next and playlist selection, following YouTube's designated Up next with up to 41 entries. Turning Autoplay off removes only an unplayed prefetched tail and keeps played history available. Older or incompatible players retain replacement autoplay.

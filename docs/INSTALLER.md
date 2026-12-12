@@ -116,7 +116,7 @@ Uninstall removes managed plugins; manual plugins need manual removal.
 
 ```sh
 tuitube --update           # latest stable
-tuitube --update v0.2.0    # exact tag, including prereleases
+tuitube --update v0.2.1    # exact tag, including prereleases
 tuitube --uninstall        # remove managed install
 ```
 
