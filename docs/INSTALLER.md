@@ -23,6 +23,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $installer
 Run in a terminal for prompts: Linux uses `/dev/tty`, Windows needs unredirected
 console input/output. Enter accepts defaults; declining final confirmation, `q`
 or EOF cancels. Without a prompt channel, unattended defaults apply.
+The final review lists the app **Location**, **Command** path and selected
+components, and confirms that user configuration, history and downloads are kept.
+Windows distinguishes detected mpv from mpv supplied by the selected bundle.
 
 <a id="interactive-prompts"></a>
 
@@ -35,6 +38,9 @@ or EOF cancels. Without a prompt channel, unattended defaults apply.
 
 Setup creates a launcher by default. Linux prints PATH advice; Windows changes
 user PATH, so open a new shell. User config, history and downloads are retained.
+The success output includes an immediate launch command. In TuiTube, use F1 for
+effective shortcuts and Ctrl+, for Settings (unless remapped). With the plugin
+installed, F12 opens TuiTube inside mpv.
 
 ## Options
 
@@ -68,6 +74,9 @@ require their explicit flags. Force backs up conflicts before replacement.
 
 Updates refresh managed dependencies/plugins and leave external copies and system
 packages alone. Plain reinstall does not update dependencies.
+When selected during installation, optional FFmpeg uses the detected system
+package manager and may request elevation; this is disclosed before final
+confirmation. System package changes are separate from app rollback.
 
 <a id="design-notes-and-scope"></a>
 

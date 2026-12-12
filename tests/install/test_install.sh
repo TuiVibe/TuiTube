@@ -406,6 +406,11 @@ test_prompt_defaults_enter() {
     ok "default prompt asks proceed question"
     check "default prompt installs plugin" test -f "$CASE/root/config/mpv/scripts/tuitube.so"
     check "default prompt creates launcher" test -f "$CASE/root/data/applications/tuitube.desktop"
+    check "summary includes location" grep -Fq "Location        $CASE/root/data/tuitube" "$CASE/out"
+    check "summary includes command" grep -Fq 'Command' "$CASE/out"
+    check "summary explains retained data" grep -Fq 'User configuration, history and downloads are kept.' "$CASE/out"
+    check "success includes app guidance" grep -Fq 'In TuiTube: F1 for shortcuts; Ctrl+, for Settings.' "$CASE/out"
+    check "installed plugin includes F12 guidance" grep -Fq 'In mpv: F12 opens TuiTube.' "$CASE/out"
 }
 
 test_prompt_plugin_declined() {
@@ -420,6 +425,7 @@ test_prompt_plugin_declined() {
     check "plugin Skip does not install plugin" test ! -e "$CASE/root/config/mpv/scripts/tuitube.so"
     grep -q 'mpv plugin      Skip' "$CASE/out" || { not_ok "plugin Skip appears in summary"; return 1; }
     ok "plugin Skip appears in summary"
+    check "declined plugin omits F12 guidance" sh -c '! grep -Fq "In mpv: F12 opens TuiTube." "$1"' sh "$CASE/out"
 }
 
 test_prompt_launcher_declined_fresh() {
@@ -1291,6 +1297,8 @@ printf '%s\\n' \"\$*\" >> '$CASE/pacman.log'"
     check "ffmpeg prompt shown" grep -q 'Install ffmpeg to enable higher-quality video downloads?' "$CASE/out"
     check "ffmpeg install invoked" test -s "$CASE/pacman.log"
     check "ffmpeg row in summary" grep -q 'ffmpeg          Install' "$CASE/out"
+    check "ffmpeg discloses package manager and elevation" grep -Fq 'system package manager (pacman); it may request elevation.' "$CASE/out"
+    check "ffmpeg explains separate rollback" grep -Fq 'System package changes are separate from app rollback.' "$CASE/out"
 }
 
 test_ffmpeg_failure_does_not_hide_app_success() {

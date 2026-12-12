@@ -394,7 +394,8 @@ function Test-PromptDefaultsEnter {
     Assert-Exit 'prompt defaults install exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','','') }
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'default prompt asks operation menu' ($out -like '*Choose your operation:*')
-    Assert-True 'default prompt asks plugin question' ($out -like '*mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?*')
+    Assert-True 'bundle-only prompt explains supplied mpv' ($out.Contains('The selected bundle includes mpv. Install the TuiTube plugin to browse YouTube inside mpv?'))
+    Assert-True 'bundle-only prompt does not claim detection' (-not $out.Contains('mpv was found.'))
     Assert-True 'welcome explains defaults and cancellation' ($out.Contains('Press Enter to accept the first option; enter q to cancel.'))
     Assert-True 'default prompt asks launcher question' ($out -like '*Create a Start Menu shortcut for TuiTube?*')
     Assert-True 'default prompt prints installation summary' ($out.Contains('Installation summary:'))
@@ -410,6 +411,16 @@ function Test-PromptDefaultsEnter {
     Assert-True 'fresh result includes actual location' ($out.Contains("  Location            $(Join-Path $case 'root\AppData\Local\TuiTube')"))
     Assert-True 'fresh result includes immediate PowerShell command' ($out.Contains("To start now: & '$(Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')'"))
     Assert-True 'fresh result includes Start Menu shortcut path' ($out.Contains("  Start Menu shortcut $launcherLnk"))
+    Assert-True 'summary explains retained data' ($out.Contains('User configuration, history and downloads are kept.'))
+    Assert-True 'success includes app guidance' ($out.Contains('In TuiTube: F1 for shortcuts; Ctrl+, for Settings.'))
+    Assert-True 'installed plugin includes F12 guidance' ($out.Contains('In mpv: F12 opens TuiTube.'))
+    Assert-True 'bundle welcome names both tools' ($out.Contains('The bundled archive includes mpv and yt-dlp.'))
+    Assert-True 'summary includes command path' ($out.Contains("  Command             $(Join-Path $case 'root\AppData\Local\TuiTube\bin\tuitube.cmd')"))
+    $case = Setup-Case 'prompt-detected-mpv'
+    Add-FakeMpv $case
+    Assert-Exit 'detected mpv prompt exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('','','','') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'detected mpv prompt reports detection' ($out.Contains('mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?'))
 }
 
 function Test-PromptPluginDeclined {
@@ -419,6 +430,7 @@ function Test-PromptPluginDeclined {
     Assert-True 'plugin Skip does not install plugin' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Roaming\mpv\scripts\tuitube\main.dll')))
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'plugin Skip appears in summary' ($out.Contains('  mpv plugin          Skip'))
+    Assert-True 'declined plugin omits F12 guidance' (-not $out.Contains('In mpv: F12 opens TuiTube.'))
 }
 
 function Test-PromptLauncherDeclinedFresh {
@@ -490,6 +502,8 @@ function Test-FfmpegPromptDefaultYes {
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'ffmpeg default prompt shown' ($out -like '*Install ffmpeg to enable higher-quality video downloads?*')
     Assert-True 'summary shows ffmpeg Install row' ($out.Contains('  ffmpeg              Install'))
+    Assert-True 'ffmpeg discloses package manager and elevation' ($out.Contains('system package manager (winget); it may request elevation.'))
+    Assert-True 'ffmpeg explains separate rollback' ($out.Contains('System package changes are separate from app rollback.'))
     Assert-True 'ffmpeg default invokes package manager' ((Test-Path -LiteralPath (Join-Path $case 'winget.log') -PathType Leaf) -or ((Test-Path -LiteralPath $script:LastOut) -and ([IO.File]::ReadAllText($script:LastOut) -like '*Installing ffmpeg with*')))
 }
 

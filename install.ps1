@@ -351,7 +351,7 @@ function Write-SummaryRow([string]$Label, [string]$Value) {
 
 function Show-Welcome {
     if ($script:ArchiveIsBundled) {
-        $dependencyLine = 'The bundled archive includes yt-dlp.'
+        $dependencyLine = 'The bundled archive includes mpv and yt-dlp.'
     } else {
         $dependencyLine = 'The slim archive requires mpv on PATH.'
     }
@@ -397,6 +397,8 @@ function Show-InstallSuccess([bool]$AlreadyInstalled = $false) {
     }
     Show-PromptLine 'Update: tuitube --update'
     Show-PromptLine 'Uninstall: tuitube --uninstall'
+    Show-PromptLine 'In TuiTube: F1 for shortcuts; Ctrl+, for Settings.'
+    if ($script:PluginManaged) { Show-PromptLine 'In mpv: F12 opens TuiTube.' }
 }
 
 function Test-Tag([string]$Tag) {
@@ -2881,7 +2883,11 @@ function Invoke-Main {
                 # when mpv is not yet on PATH but will ship with TuiTube.
                 $mpvUsable = (Test-CommandAvailable 'mpv') -or $script:ArchiveIsBundled
                 if ($mpvUsable -and -not $script:InstallPlugin -and -not $oldPluginManaged) {
-                    $pluginChoice = Show-Menu 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?' @('Install (recommended)', 'Skip for now')
+                    $pluginQuestion = 'The selected bundle includes mpv. Install the TuiTube plugin to browse YouTube inside mpv?'
+                    if (Test-CommandAvailable 'mpv') {
+                        $pluginQuestion = 'mpv was found. Install the TuiTube plugin to browse YouTube inside mpv?'
+                    }
+                    $pluginChoice = Show-Menu $pluginQuestion @('Install (recommended)', 'Skip for now')
                     if ($null -eq $pluginChoice) {
                         Write-Log 'Installation cancelled; nothing was changed.'
                         return
@@ -2939,6 +2945,9 @@ function Invoke-Main {
                 Show-PromptLine ''
                 Show-PromptLine 'Update summary:'
                 Write-SummaryRow 'Operation' 'Update'
+                Write-SummaryRow 'Location' $script:InstallDir
+                Write-SummaryRow 'Command' $script:ShimPath
+                Show-PromptLine 'User configuration, history and downloads are kept.'
                 if ($script:YtdlpUpdateAvailable) {
                     if ($script:YtdlpUpdateConsent) {
                         Write-SummaryRow 'yt-dlp' "Yes ($($script:YtdlpUpdateCurrent) -> $($script:YtdlpUpdateLatest))"
@@ -2956,6 +2965,9 @@ function Invoke-Main {
                 Show-PromptLine ''
                 Show-PromptLine 'Installation summary:'
                 Write-SummaryRow 'Operation' 'Install'
+                Write-SummaryRow 'Location' $script:InstallDir
+                Write-SummaryRow 'Command' $script:ShimPath
+                Show-PromptLine 'User configuration, history and downloads are kept.'
                 # No plugin row when the manifest already records an installer-managed
                 # plugin: there is nothing to decide and 'Skip' would be misleading
                 # (the plugin stays installed).
@@ -2969,6 +2981,9 @@ function Invoke-Main {
                 if (-not (Test-CommandAvailable 'ffmpeg')) {
                     if ($script:InstallFfmpeg) {
                         Write-SummaryRow 'ffmpeg' 'Install'
+                        $ffmpegManager = if (Test-CommandAvailable 'winget') { 'winget' } else { 'scoop' }
+                        Show-PromptLine "FFmpeg uses the detected system package manager ($ffmpegManager); it may request elevation."
+                        Show-PromptLine 'System package changes are separate from app rollback.'
                     } else {
                         Write-SummaryRow 'ffmpeg' 'Skip'
                     }

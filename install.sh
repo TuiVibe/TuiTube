@@ -335,6 +335,10 @@ print_success() {
     fi
     log_line 'Update: tuitube --update'
     log_line 'Uninstall: tuitube --uninstall'
+    log_line 'In TuiTube: F1 for shortcuts; Ctrl+, for Settings.'
+    if [ "$PLUGIN_MANAGED" -eq 1 ]; then
+        log_line 'In mpv: F12 opens TuiTube.'
+    fi
 }
 
 # ask_menu <question> <option1> [option2 ...]
@@ -3313,6 +3317,9 @@ main() {
             prompt_print ''
             prompt_print 'Update summary:'
             print_summary_row 'Operation' 'Update'
+            print_summary_row 'Location' "$INSTALL_DIR"
+            print_summary_row 'Command' "$SHIM_PATH"
+            prompt_print 'User configuration, history and downloads are kept.'
             if [ "$YTDLP_UPDATE_AVAILABLE" -eq 1 ]; then
                 if [ "$YTDLP_UPDATE_CONSENT" -eq 1 ]; then
                     print_summary_row 'yt-dlp' "Yes ($YTDLP_UPDATE_CURRENT -> $YTDLP_UPDATE_LATEST)"
@@ -3330,6 +3337,9 @@ main() {
             prompt_print ''
             prompt_print 'Installation summary:'
             print_summary_row 'Operation' 'Install'
+            print_summary_row 'Location' "$INSTALL_DIR"
+            print_summary_row 'Command' "$SHIM_PATH"
+            prompt_print 'User configuration, history and downloads are kept.'
             # No plugin row when the manifest already records an installer-managed
             # plugin: there is nothing to decide and 'Skip' would be misleading
             # (the plugin stays installed).
@@ -3343,6 +3353,8 @@ main() {
             if ! command -v ffmpeg >/dev/null 2>&1; then
                 if [ "$INSTALL_FFMPEG" -eq 1 ]; then
                     print_summary_row 'ffmpeg' 'Install'
+                    prompt_print "FFmpeg uses the detected system package manager ($(ffmpeg_package_manager)); it may request elevation."
+                    prompt_print 'System package changes are separate from app rollback.'
                 else
                     print_summary_row 'ffmpeg' 'Skip'
                 fi
