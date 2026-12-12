@@ -496,6 +496,63 @@ static void test_innertube_search_browse_next_json(void) {
     media_list_free(&ml);
 }
 
+static void test_channel_browse_shapes(void) {
+    /* Minimal public response shapes; all IDs and commands are synthetic. */
+    const char *search =
+        "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":["
+        "{\"tabRenderer\":{\"content\":{\"richGridRenderer\":{\"contents\":["
+        "{\"videoRenderer\":{\"videoId\":\"unselected\"}}]}}}},"
+        "{\"expandableTabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":["
+        "{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"match\",\"title\":{\"simpleText\":\"Match\"}}}]}},"
+        "{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"search-page\"}}}}]}}}}]}}}";
+    const char *playlists =
+        "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,"
+        "\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"gridRenderer\":{\"items\":["
+        "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_PLAYLIST\",\"contentId\":\"VLPLfixture\","
+        "\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Playlist\"}}},"
+        "\"contentImage\":{\"collectionThumbnailViewModel\":{\"primaryThumbnail\":{\"thumbnailViewModel\":{"
+        "\"image\":{\"sources\":[{\"url\":\"https://example.com/playlist.jpg\"}]}}}}}}}"
+        "]}}]}}]}}}}]}}}";
+    const char *reload =
+        "{\"onResponseReceivedActions\":[{\"reloadContinuationItemsCommand\":{\"continuationItems\":["
+        "{\"chipBarViewModel\":{\"chips\":[{\"chipViewModel\":{\"tapCommand\":{\"innertubeCommand\":{"
+        "\"continuationCommand\":{\"token\":\"sort-command-not-a-page\"}}}}}]}}]}},"
+        "{\"reloadContinuationItemsCommand\":{\"continuationItems\":["
+        "{\"richItemRenderer\":{\"content\":{\"lockupViewModel\":{\"contentId\":\"ordered-first\",\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\"}}}},"
+        "{\"videoRenderer\":{\"videoId\":\"ordered-second\"}},"
+        "{\"continuationItemViewModel\":{\"continuationCommand\":{\"innertubeCommand\":{\"continuationCommand\":{\"token\":\"grid-page\"}}}}}"
+        "]}}]}";
+    const char *append =
+        "{\"onResponseReceivedEndpoints\":[{\"appendContinuationItemsAction\":{\"continuationItems\":["
+        "{\"videoRenderer\":{\"videoId\":\"next-video\"}},"
+        "{\"continuationItemViewModel\":{\"continuationCommand\":{\"innertubeCommand\":{\"continuationCommand\":{\"token\":\"next-page\"}}}}}"
+        "]}}]}";
+    const char *malformed =
+        "{\"onResponseReceivedCommands\":[{\"reloadContinuationItemsCommand\":{\"continuationItems\":["
+        "{\"continuationItemViewModel\":{\"continuationCommand\":null}},"
+        "{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":42}}}}]}}]}";
+    MediaList list = {0}; char err[256] = {0};
+    assert(innertube_parse_browse_json(search, strlen(search), &list, err, sizeof(err)));
+    assert(list.count == 1 && !strcmp(list.items[0].id, "match"));
+    assert(!strcmp(list.continuation_token, "search-page"));
+    media_list_free(&list);
+    assert(innertube_parse_browse_json(playlists, strlen(playlists), &list, err, sizeof(err)));
+    assert(list.count == 1 && list.items[0].kind == ITEM_PLAYLIST);
+    assert(!strcmp(list.items[0].id, "PLfixture") && !strcmp(list.items[0].title, "Playlist"));
+    assert(!strcmp(list.items[0].thumbnail_url, "https://example.com/playlist.jpg"));
+    media_list_free(&list);
+    assert(innertube_parse_browse_json(reload, strlen(reload), &list, err, sizeof(err)));
+    assert(list.count == 2 && !strcmp(list.items[0].id, "ordered-first"));
+    assert(!strcmp(list.items[1].id, "ordered-second") && !strcmp(list.continuation_token, "grid-page"));
+    media_list_free(&list);
+    assert(innertube_parse_browse_json(append, strlen(append), &list, err, sizeof(err)));
+    assert(list.count == 1 && !strcmp(list.continuation_token, "next-page"));
+    media_list_free(&list);
+    assert(innertube_parse_browse_json(malformed, strlen(malformed), &list, err, sizeof(err)));
+    assert(!list.count && !list.continuation_token);
+    media_list_free(&list);
+}
+
 static void test_browse_alerts_and_ytdlp_title(void) {
     char err[256] = {0};
     MediaList ml;
@@ -5332,6 +5389,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_url_parsing);
     RUN_TEST(test_innertube_search_browse_next_json);
     RUN_TEST(test_browse_alerts_and_ytdlp_title);
+    RUN_TEST(test_channel_browse_shapes);
     RUN_TEST(test_rss_and_feed_filtering);
     RUN_TEST(test_asset_lookup_portable_contract);
 #ifndef _WIN32

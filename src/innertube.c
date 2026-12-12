@@ -833,6 +833,7 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
             }
         }
         if (!id_src || !id_src[0]) return;
+        if (it.kind == ITEM_PLAYLIST && strncmp(id_src, "VL", 2) == 0) id_src += 2;
         snprintf(it.id, sizeof(it.id), "%s", id_src);
     }
 
@@ -942,6 +943,12 @@ static void extract_continuation_token(yyjson_val *cir, MediaList *out_list) {
     yyjson_val *ep = yyjson_obj_get(cir, "continuationEndpoint");
     yyjson_val *cmd = ep ? yyjson_obj_get(ep, "continuationCommand") : NULL;
     yyjson_val *tok = cmd ? yyjson_obj_get(cmd, "token") : NULL;
+    if (!tok) {
+        cmd = yyjson_obj_get(cir, "continuationCommand");
+        cmd = yyjson_obj_get(cmd, "innertubeCommand");
+        cmd = yyjson_obj_get(cmd, "continuationCommand");
+        tok = yyjson_obj_get(cmd, "token");
+    }
     if (tok && yyjson_is_str(tok)) {
         out_list->continuation_token = tt_strdup(yyjson_get_str(tok));
     }
@@ -989,6 +996,7 @@ static void parse_item_container(yyjson_val *item, MediaList *out_list) {
     }
 
     yyjson_val *cir = yyjson_obj_get(item, "continuationItemRenderer");
+    if (!cir) cir = yyjson_obj_get(item, "continuationItemViewModel");
     if (cir) {
         extract_continuation_token(cir, out_list);
         return;
@@ -1060,6 +1068,7 @@ static void parse_continuation_array(yyjson_val *actions, MediaList *out_list) {
     yyjson_val *act;
     yyjson_arr_foreach(actions, idx, max, act) {
         yyjson_val *acia = yyjson_obj_get(act, "appendContinuationItemsAction");
+        if (!acia) acia = yyjson_obj_get(act, "reloadContinuationItemsCommand");
         if (!acia) continue;
         yyjson_val *items = yyjson_obj_get(acia, "continuationItems");
         if (!items || !yyjson_is_arr(items)) continue;
@@ -1169,6 +1178,7 @@ bool innertube_parse_browse_json(const char *json, size_t len, MediaList *out_li
         yyjson_val *tab;
         yyjson_arr_foreach(tabs, tidx, tmax, tab) {
             yyjson_val *tr = yyjson_obj_get(tab, "tabRenderer");
+            if (!tr) tr = yyjson_obj_get(tab, "expandableTabRenderer");
             if (!tr) continue;
             yyjson_val *sel = yyjson_obj_get(tr, "selected");
             if (yyjson_arr_size(tabs) > 1 && (!sel || !yyjson_get_bool(sel))) {
@@ -1204,6 +1214,7 @@ bool innertube_parse_browse_json(const char *json, size_t len, MediaList *out_li
     }
 
     parse_continuation_array(yyjson_obj_get(root, "onResponseReceivedActions"), out_list);
+    parse_continuation_array(yyjson_obj_get(root, "onResponseReceivedEndpoints"), out_list);
     parse_continuation_contents(yyjson_obj_get(root, "continuationContents"), out_list);
     parse_continuation_array(yyjson_obj_get(root, "onResponseReceivedCommands"), out_list);
     yyjson_doc_free(doc);
