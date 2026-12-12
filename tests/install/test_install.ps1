@@ -205,6 +205,7 @@ function Setup-Case([string]$Name) {
     $script:ArchiveKind = 'bundled'
     $fakeBin = Join-Path $case 'fakebin'
     New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+    Write-Executable (Join-Path $fakeBin 'deno.cmd') ('@echo ran > "%TUITUBE_TEST_ROOT%\deno-ran"')
     [IO.File]::WriteAllText((Join-Path $fakeBin 'ffmpeg.cmd'), "@exit /b 0`r`n")
     # Host tools can trigger conflict checks or change the installer prompts.
     $env:PATH = Get-ScrubbedPath $case ''
@@ -363,10 +364,12 @@ function Test-UpdateWithoutPriorInstall {
 
 function Test-ManifestFailureNoSuccess {
     $case = Setup-Case 'manifest-failure'
+    Add-DenoManagers $case
     $old = $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST
     try {
         $env:TUITUBE_TEST_FAIL_BEFORE_MANIFEST = '1'
-        Assert-Exit 'failure before manifest commit exits 9' 9 { Invoke-Installer @('-Version','v0.1.0-test') }
+        Assert-Exit 'failure before manifest commit exits 9' 9 { Invoke-Installer @('-Version','v0.1.0-test','-InstallDeno','-Yes') }
+        Assert-True 'no Deno call before manifest commit' (-not (Test-Path (Join-Path $case 'packages.log')))
         $out = [IO.File]::ReadAllText($script:LastOut)
         Assert-True 'pre-manifest failure does not report success' (-not $out.Contains('[success]'))
         Assert-True 'pre-manifest failure rolls app back' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe')))
@@ -490,6 +493,102 @@ function Test-MenuNumericBounds {
         $out = [IO.File]::ReadAllText($script:LastOut)
         Assert-True 'numeric boundary shows guidance' ($out.Contains('Enter a number from 1 to 3'))
         Assert-True 'numeric boundary leaves app absent' (-not (Test-Path -LiteralPath (Join-Path $case 'root\AppData\Local\TuiTube\tuitube.exe')))
+    }
+}
+
+function Add-DenoManagers([string]$CaseDir, [string]$Result = 'success') {
+    $bin = Join-Path $CaseDir 'fakebin'
+    Remove-Item -LiteralPath (Join-Path $bin 'deno.cmd')
+    $action = switch ($Result) {
+        'failure' { 'exit /b 1' }
+        'stale' { 'exit /b 0' }
+        'success' { 'echo @exit /b 0 > "%~dp0deno.cmd"' }
+    }
+    foreach ($manager in 'winget','scoop') {
+        $lines = @(
+            '@echo off'
+            "echo $manager %*>>`"$CaseDir\packages.log`""
+            "if not exist `"$CaseDir\root\AppData\Local\TuiTube\.tuitube-install.json`" exit /b 1"
+            $action
+            'exit /b 0'
+        )
+        Write-Executable (Join-Path $bin "$manager.cmd") (($lines -join "`r`n") + "`r`n")
+    }
+}
+
+function Test-DenoConsent {
+    $case = Setup-Case 'deno-present'
+    Copy-Item (Join-Path $case 'fakebin\deno.cmd') (Join-Path $case 'fakebin\winget.cmd')
+    Assert-Exit 'present Deno is left alone' 0 { Invoke-Installer @('-InstallDeno','-Yes') }
+    Assert-True 'Deno presence reported' ([IO.File]::ReadAllText($script:LastOut).Contains('Deno found on PATH'))
+    Assert-True 'neither Deno nor manager executed' (-not (Test-Path (Join-Path $case 'root\deno-ran')))
+
+    $case = Setup-Case 'deno-default'
+    Add-DenoManagers $case
+    Assert-Exit 'Deno requires confirmation' 2 { Invoke-Installer @('-InstallDeno') }
+    foreach ($flag in '-Update','-Uninstall','-NoYtdlp') {
+        Assert-Exit "Deno rejects $flag even in dry runs" 2 { Invoke-Installer @('-InstallDeno','-Yes','-DryRun',$flag) }
+    }
+    Assert-Exit 'Deno preview' 0 { Invoke-Installer @('-InstallDeno','-Yes','-DryRun') }
+    Assert-True 'preview names winget' ([IO.File]::ReadAllText($script:LastOut).Contains('would install Deno with winget'))
+    Assert-True 'preview leaves app absent' ($null -eq (Get-Manifest $case))
+    $version = @('-Version','v0.1.0-test')
+    foreach ($answers in @(@('1','2','q'), @('1','2'), @('1','2','1','1','2'))) {
+        Assert-Exit 'cancel, EOF or refusal exits cleanly' 0 { Invoke-InstallerPrompt $version $answers }
+        Assert-True 'cancelled before app install' ($null -eq (Get-Manifest $case))
+        Assert-True 'Deno prompt reached' ([IO.File]::ReadAllText($script:LastOut).Contains('Deno helps yt-dlp'))
+    }
+    Assert-Exit 'option 2 skips Deno' 0 { Invoke-InstallerPrompt $version @('1','2','2','1','1') }
+    Assert-True 'summary skips Deno' ([IO.File]::ReadAllText($script:LastOut) -match 'Deno +Skip')
+    Assert-True 'skipping gives manual setup' ([IO.File]::ReadAllText($script:LastErr).Contains('https://docs.deno.com/'))
+    Assert-Exit 'Yes alone skips Deno' 0 { Invoke-Installer @('-Yes') }
+    Assert-Exit 'redirected output skips Deno' 0 { Invoke-InstallerRaw $version }
+    Assert-Exit 'update skips Deno' 0 { Invoke-Installer @('-Update') }
+    Assert-Exit 'menu uninstall skips Deno' 0 { Invoke-InstallerPrompt $version @('3') }
+    Assert-True 'no Deno package calls without consent' (-not (Test-Path (Join-Path $case 'packages.log')))
+}
+
+function Test-DenoInstall {
+    $case = Setup-Case 'deno-install'
+    Add-DenoManagers $case
+    Add-FakeYtdlp $case
+    $log = Join-Path $case 'packages.log'
+    $deno = Join-Path $case 'fakebin\deno.cmd'
+    Remove-Item -LiteralPath (Join-Path $case 'fakebin\ffmpeg.cmd')
+    # Install, skip plugin and FFmpeg, install Deno, accept shortcut and proceed.
+    Assert-Exit 'Enter installs Deno with external yt-dlp' 0 { Invoke-InstallerPrompt @('-Version','v0.1.0-test') @('1','2','2','','1','1') }
+    $out = [IO.File]::ReadAllText($script:LastOut)
+    Assert-True 'summary discloses Deno manager and elevation' ($out -match 'Deno.*winget.*elevation')
+    Assert-True 'summary explains Deno ownership' ($out.Contains('managed separately'))
+    Assert-True 'detect newly installed Deno' ($out.Contains('Deno found on PATH'))
+    Assert-Equal 'one winget invocation' 'winget install --id DenoLand.Deno --exact --silent --accept-package-agreements --accept-source-agreements' ((Get-Content -LiteralPath $log) -join '|')
+    Remove-Item -LiteralPath $deno,$log,(Join-Path $case 'fakebin\winget.cmd')
+    Assert-Exit 'same-version Scoop repair' 0 { Invoke-Installer @('-InstallDeno','-Yes') }
+    Assert-True 'repair skips app replacement' ([IO.File]::ReadAllText($script:LastOut).Contains('app files were not changed'))
+    Assert-Equal 'one scoop invocation' 'scoop install deno' ((Get-Content -LiteralPath $log) -join '|')
+    Assert-Exit 'uninstall after Deno install' 0 { Invoke-Installer @('-Uninstall') }
+    Assert-True 'external Deno survives' (Test-Path -LiteralPath $deno)
+}
+
+function Test-DenoWarnings {
+    foreach ($reason in 'unsupported','failure','stale') {
+        $case = Setup-Case "deno-$reason"
+        if ($reason -eq 'unsupported') {
+            Remove-Item -LiteralPath (Join-Path $case 'fakebin\deno.cmd')
+        } else {
+            Add-DenoManagers $case $reason
+        }
+        Assert-Exit "Deno $reason preserves app result" 0 { Invoke-Installer @('-InstallDeno','-Yes') }
+        $out = [IO.File]::ReadAllText($script:LastOut)
+        $err = [IO.File]::ReadAllText($script:LastErr)
+        Assert-Equal 'one app success' '1' ([regex]::Matches($out, '\[success\]').Count)
+        Assert-True 'no false Deno success' (-not $out.Contains('Deno found on PATH'))
+        Assert-True "Deno $reason manual recovery" ($err.Contains('https://docs.deno.com/'))
+        if ($reason -ne 'unsupported') {
+            $calls = @(Get-Content -LiteralPath (Join-Path $case 'packages.log'))
+            Assert-True 'no second manager attempt' ($calls.Count -eq 1 -and $calls[0] -like 'winget *')
+        }
+        if ($reason -eq 'stale') { Assert-True 'stale PATH advice' ($err.Contains('restart mpv')) }
     }
 }
 
@@ -658,12 +757,14 @@ function Test-UpdatePromptManagedPlugin {
 function Test-UpdateMenuOperation {
     $case = Setup-Case 'update-menu'
     Initialize-ManagedYtdlpCase $case
+    Add-DenoManagers $case
     New-Release 'v0.2.0-test' (Join-Path $case 'release')
     # Interactive run with no mode flag: pick Update from the operation menu.
     # Answers: menu=2 (Update), yt-dlp=Enter (Yes), proceed=Enter.
     Assert-Exit 'menu-driven update exits zero' 0 { Invoke-InstallerPrompt @('-Version','v0.2.0-test') @('2','','') }
     $out = [IO.File]::ReadAllText($script:LastOut)
     Assert-True 'menu update shows update summary' ($out.Contains('Update summary:'))
+    Assert-True 'menu update skips Deno' (-not $out.Contains('Deno') -and -not (Test-Path (Join-Path $case 'packages.log')))
     Assert-True 'menu update never upsells packages' (
         -not ($out -like '*install ffmpeg*') -and
         -not ($out -like '*Install the TuiTube plugin*'))
@@ -857,7 +958,10 @@ function Test-NoYtdlpSlim {
     $oldPath = $env:PATH
     $env:PATH = (Join-Path $case 'fakebin') + ';' + $oldPath
     try {
+        Add-DenoManagers $case
         Assert-Exit 'no-ytdlp slim install exits zero' 0 { Invoke-Installer @('-Version','v0.1.0-test','-NoYtdlp') }
+        Assert-True 'no Deno advice' (-not [IO.File]::ReadAllText($script:LastErr).Contains('Deno'))
+        Assert-True 'no Deno installation' (-not (Test-Path (Join-Path $case 'packages.log')))
     } finally {
         $env:PATH = $oldPath
     }
@@ -1460,6 +1564,9 @@ try {
     Test-MenuNumericBounds
     Test-FfmpegPromptDefaultYes
     Test-FfmpegPromptNo
+    Test-DenoConsent
+    Test-DenoInstall
+    Test-DenoWarnings
     Test-PromptFallbackWithoutInput
     Test-PromptReinstallSkipsLauncherQuestion
     Test-PromptReinstallManagedPluginNoRow

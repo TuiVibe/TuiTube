@@ -9,6 +9,7 @@ param(
     [switch]$NoYtdlp,
     [switch]$InstallMpv,
     [switch]$InstallFfmpeg,
+    [switch]$InstallDeno,
     [switch]$Update,
     [switch]$InstallPlugin,
     [switch]$Uninstall,
@@ -104,6 +105,7 @@ $script:IconAvailable = $false
 $script:PromptTestReader = $null
 $script:MpvInstalledByInstaller = $false
 $script:FfmpegInstalledByInstaller = $false
+$script:DenoManager = $null
 $script:YtdlpUpdateConsent = $false
 $script:YtdlpUpdateAvailable = $false
 $script:YtdlpUpdateCurrent = ''
@@ -128,6 +130,7 @@ Options:
   -NoYtdlp             Use the slim archive and do not install yt-dlp (requires mpv)
   -InstallMpv          Install mpv with winget/scoop when a slim archive needs it
   -InstallFfmpeg       Install ffmpeg with winget/scoop when missing
+  -InstallDeno         Install missing Deno with winget or scoop (requires -Yes)
   -Update              Refresh TuiTube-managed dependencies and app files
   -InstallPlugin       Install the mpv plugin as %APPDATA%\mpv\scripts\tuitube\main.dll with runtime DLLs beside it
   -Uninstall           Remove installer-managed files and the PATH entry
@@ -735,6 +738,12 @@ function Initialize-Arguments {
     if ($script:InstallFfmpeg -and -not $script:Yes) {
         Usage-Error '-InstallFfmpeg requires -Yes to consent to package-manager installation'
     }
+    if ($script:InstallDeno) {
+        if (-not $script:Yes) { Usage-Error '-InstallDeno requires -Yes' }
+        if ($script:Update -or $script:Uninstall -or $script:NoYtdlp) {
+            Usage-Error '-InstallDeno cannot be combined with -Update, -Uninstall or -NoYtdlp'
+        }
+    }
     if ($script:Update) {
         if ($script:InstallMpv) { Usage-Error '-Update cannot be combined with -InstallMpv' }
         if ($script:InstallFfmpeg) { Usage-Error '-Update cannot be combined with -InstallFfmpeg' }
@@ -1249,6 +1258,59 @@ function Install-FfmpegPackage {
         Write-Install "ffmpeg installed at $(Get-CommandPath 'ffmpeg')"
     } else {
         Write-Warn 'ffmpeg is still missing after package installation; downloads will use the single-file fallback'
+    }
+}
+
+function Test-DenoOnPath {
+    return ($null -ne (Get-Command deno -CommandType Application -ErrorAction SilentlyContinue))
+}
+
+function Get-DenoManager {
+    foreach ($name in 'winget','scoop') {
+        $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { return $cmd.Path }
+    }
+}
+
+function Install-DenoPackage {
+    if ($script:Update -or $script:NoYtdlp) { return }
+    $guide = 'https://docs.deno.com/runtime/getting_started/installation/'
+    try {
+        if (Test-DenoOnPath) {
+            Write-Check 'Deno found on PATH'
+            return
+        }
+        if (-not $script:InstallDeno) {
+            Write-Warn "Deno not found on PATH. For YouTube, use a configured JS runtime or install Deno from $guide"
+            return
+        }
+        # Keep the manager shown at confirmation, even if PATH changes during setup.
+        $manager = $script:DenoManager
+        if (-not $manager) { $manager = Get-DenoManager }
+        if (-not $manager) {
+            Write-Warn "Neither winget nor scoop is available. Install Deno manually from $guide"
+            return
+        }
+        $name = [IO.Path]::GetFileNameWithoutExtension($manager)
+        if ($script:DryRun) {
+            Write-Check "Deno not found on PATH. Setup would install Deno with $name."
+            return
+        }
+        Write-Install "Installing Deno with $name (explicit consent)"
+        if ($name -eq 'winget') {
+            & $manager install --id DenoLand.Deno --exact --silent --accept-package-agreements --accept-source-agreements
+        } else {
+            & $manager install deno
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "Deno installation failed. Install manually from $guide"
+        } elseif (Test-DenoOnPath) {
+            Write-Check 'Deno found on PATH'
+        } else {
+            Write-Warn "Deno still missing from PATH. Reopen the terminal or desktop session and restart mpv. See $guide"
+        }
+    } catch {
+        Write-Warn "Deno setup failed. $($_.Exception.Message) Install manually from $guide"
     }
 }
 
@@ -2422,6 +2484,7 @@ function Complete-Install {
     if (-not (Test-CommandAvailable 'ffmpeg')) {
         Write-Warn 'ffmpeg is not installed; downloads may be lower quality. Install ffmpeg to enable higher-quality downloads.'
     }
+    Install-DenoPackage
     Show-InstallSuccess
 }
 
@@ -2653,6 +2716,7 @@ function Invoke-DryRun {
     } else {
         Write-Warn 'ffmpeg: missing; downloads will use the single-file fallback (often 360p)'
     }
+    Install-DenoPackage
     Write-Install "Would stage beside $($script:InstallDir), verify checksums, smoke-test, and swap atomically"
     Write-Install 'Would update the user PATH only after the app swap and smoke checks pass'
     Write-Check 'Dry run complete; no files or PATH entries were changed'
@@ -2884,7 +2948,19 @@ function Invoke-Main {
                     }
                     if ($ffmpegChoice -eq 1) { $script:InstallFfmpeg = $true }
                 }
-                # Question 4: Start Menu shortcut — skipped when a managed shortcut
+                if (-not $script:NoYtdlp -and -not (Test-DenoOnPath)) {
+                    $script:DenoManager = Get-DenoManager
+                    if ($script:DenoManager) {
+                        $denoManagerName = [IO.Path]::GetFileNameWithoutExtension($script:DenoManager)
+                        $denoChoice = Show-Menu "Deno helps yt-dlp solve YouTube challenges. Install it with $denoManagerName?" @('Install (recommended)', 'Skip for now')
+                        if ($null -eq $denoChoice) {
+                            Write-Log 'Installation cancelled; nothing was changed.'
+                            return
+                        }
+                        if ($denoChoice -eq 1) { $script:InstallDeno = $true }
+                    }
+                }
+                # Start Menu shortcut — skipped when a managed shortcut
                 # already exists (reinstall of an existing install keeps it as-is).
                 $oldLauncherManaged = $script:OldManifestOk -and $null -ne $script:OldManifest -and
                     ($script:OldManifest.launcher_managed -eq $true)
@@ -2963,6 +3039,14 @@ function Invoke-Main {
                         Show-PromptLine 'System package changes are separate from app rollback.'
                     } else {
                         Write-SummaryRow 'ffmpeg' 'Skip'
+                    }
+                }
+                if ($script:DenoManager) {
+                    if ($script:InstallDeno) {
+                        Write-SummaryRow 'Deno' "Install with $denoManagerName (may request elevation)"
+                        Show-PromptLine 'Deno is managed separately and stays installed after TuiTube removal.'
+                    } else {
+                        Write-SummaryRow 'Deno' 'Skip'
                     }
                 }
                 if ($script:LauncherEnabled) {

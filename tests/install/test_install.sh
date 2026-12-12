@@ -156,6 +156,8 @@ setup_case() {
 exit 0'
     write_executable "$CASE/fakebin/ffmpeg" '#!/bin/sh
 exit 0'
+    write_executable "$CASE/fakebin/deno" '#!/bin/sh
+echo ran > "$TUITUBE_TEST_ROOT/deno-ran"'
     write_executable "$CASE/release-ytdlp/yt-dlp_linux" '#!/bin/sh
 [ "${1:-}" = "--version" ] && printf "2026.01.01\n"
 exit 0'
@@ -736,7 +738,9 @@ BIN
 ' > "$CASE/src-v0.2.0-test/tuitube-linux-x64/tuitube.json"
     ( cd "$CASE/src-v0.2.0-test" && tar -czf "$CASE/release/tuitube-linux-x64.tar.gz" tuitube-linux-x64 )
     ( cd "$CASE/release" && sha256sum tuitube-linux-x64.tar.gz > SHA256SUMS.txt )
-    check_fails "post-swap smoke failure exits 8" 8 run_installer --version v0.2.0-test
+    fake_deno_manager
+    check_fails "post-swap smoke failure exits 8" 8 run_installer --version v0.2.0-test --install-deno --yes
+    check "failed app leaves Deno alone" test ! -e "$CASE/pacman.log"
     check_eq "post-swap smoke failure restores app" "$sha_before" "$(sha256sum "$CASE/root/data/tuitube/tuitube" | awk '{print $1}')"
     check_eq "post-swap smoke failure preserves shim" "$shim_before" "$(readlink "$CASE/root/bin/tuitube")"
     check_eq "post-swap smoke failure restores manifest version" v0.1.0-test "$(jq -r .version "$CASE/root/data/tuitube/.tuitube-install.json")"
@@ -1279,6 +1283,116 @@ test_iconless_release_compatible() {
     fi
 }
 
+fake_deno_manager() {
+    rm -f "$CASE/fakebin/deno"
+    write_executable "$CASE/fakebin/id" '#!/bin/sh
+echo 1000'
+    write_executable "$CASE/fakebin/sudo" '#!/bin/sh
+exec "$@"'
+    write_executable "$CASE/fakebin/pacman" '#!/bin/sh
+base=$TUITUBE_TEST_ROOT/..
+echo "$*" >> "$base/pacman.log"
+test -f "$TUITUBE_TEST_ROOT/data/tuitube/.tuitube-install.json" || exit 1
+cp "$base/fakebin/mpv" "$base/fakebin/deno"'
+}
+
+test_deno_consent() {
+    setup_case deno-consent
+    cp "$CASE/fakebin/deno" "$CASE/fakebin/pacman"
+    check_ok "present Deno is left alone" run_installer --install-deno --yes
+    check "reports presence only" grep -Fq 'Deno found on PATH' "$CASE/out"
+    check "neither Deno nor manager executed" test ! -e "$CASE/root/deno-ran"
+
+    setup_case deno-recheck
+    fake_deno_manager
+    write_executable "$CASE/add-deno" '#!/bin/sh
+bin=$TUITUBE_TEST_ROOT/../fakebin
+cp "$bin/mpv" "$bin/deno"'
+    TUITUBE_TEST_SMOKE_COMMAND=$CASE/add-deno check_ok "Deno appears during setup" run_installer --install-deno --yes
+    check "recheck prevents unnecessary package call" test ! -e "$CASE/pacman.log"
+
+    setup_case deno-default
+    fake_deno_manager
+    check_fails "Deno requires confirmation" 2 run_installer --install-deno
+    for flag in --update --uninstall --no-ytdlp; do
+        check_fails "Deno rejects $flag even in dry runs" 2 run_installer --install-deno --yes --dry-run "$flag"
+    done
+    check_ok "Deno preview" run_installer --dry-run --install-deno --yes
+    check "preview names pacman" grep -Fq 'would install Deno with pacman' "$CASE/out"
+    check "preview leaves app absent" test ! -e "$CASE/root/data/tuitube"
+    check_ok "default dry run" run_installer --dry-run
+    check "preview offers manual setup" grep -Fq 'https://docs.deno.com/' "$CASE/err"
+    for answers in '1\n2\nq' '1\n2' '1\n2\n1\n1\n2'; do
+        printf '%b\n' "$answers" > "$CASE/prompt-input"
+        check_ok "cancel, EOF or final refusal exits cleanly" run_installer_prompt
+        check "cancelled before app install" test ! -e "$CASE/root/data/tuitube"
+        check "Deno prompt reached" grep -Fq 'Deno helps yt-dlp' "$CASE/out"
+    done
+    printf '1\n2\n2\n1\n1\n' > "$CASE/prompt-input"
+    check_ok "option 2 skips Deno" run_installer_prompt
+    check "summary skips Deno" grep -Eq 'Deno +Skip' "$CASE/out"
+    check "skipping gives manual setup" grep -Fq 'https://docs.deno.com/' "$CASE/err"
+    check_ok "yes alone skips Deno" run_installer --yes
+    check_ok "redirected input skips Deno" run_installer_no_seam </dev/null
+    check_ok "no yt-dlp suppresses Deno" run_installer --no-ytdlp
+    check_eq "no Deno advice" '' "$(grep -h 'Deno' "$CASE/out" "$CASE/err" || true)"
+    check_ok "update skips Deno" run_installer --update
+    write_prompt_input '2
+
+'
+    check_ok "menu update skips Deno" run_installer_prompt
+    check_eq "no Deno prompt on update" '' "$(grep 'Deno' "$CASE/out" || true)"
+    write_prompt_input '3'
+    check_ok "menu uninstall skips Deno" run_installer_prompt
+    check "no Deno package calls without consent" test ! -e "$CASE/pacman.log"
+}
+
+test_deno_install() {
+    setup_case deno-install
+    fake_deno_manager
+    cp "$CASE/release-ytdlp/yt-dlp_linux" "$CASE/fakebin/yt-dlp"
+    rm -f "$CASE/fakebin/ffmpeg"
+    # Install, skip plugin and FFmpeg, install Deno, accept launcher and proceed.
+    printf '1\n2\n2\n\n1\n1\n' > "$CASE/prompt-input"
+    check_ok "Enter installs Deno with external yt-dlp" run_installer_prompt
+    check "summary discloses Deno manager and elevation" grep -Eiq 'Deno.*pacman.*elevation' "$CASE/out"
+    check "summary explains Deno ownership" grep -Fq 'managed separately' "$CASE/out"
+    check "detect newly installed Deno" grep -Fq 'Deno found on PATH' "$CASE/out"
+    check_eq "one pacman invocation" '-S --needed --noconfirm deno' "$(cat "$CASE/pacman.log")"
+    rm -f "$CASE/fakebin/deno" "$CASE/pacman.log"
+    write_executable "$CASE/fakebin/id" '#!/bin/sh
+echo 0'
+    rm -f "$CASE/fakebin/sudo"
+    check_ok "same-version root Deno repair" run_installer --install-deno --yes
+    check "repair skips app replacement" grep -Fq 'app files were not changed' "$CASE/out"
+    check_eq "repair calls pacman once" '-S --needed --noconfirm deno' "$(cat "$CASE/pacman.log")"
+    check_ok "uninstall after Deno install" run_installer --uninstall
+    check "external Deno survives" test -x "$CASE/fakebin/deno"
+}
+
+test_deno_warnings() {
+    for reason in unsupported privileges failure stale; do
+        setup_case "deno-$reason"
+        fake_deno_manager
+        case $reason in
+            unsupported) mv "$CASE/fakebin/pacman" "$CASE/fakebin/apt-get" ;;
+            privileges) rm -f "$CASE/fakebin/sudo" ;;
+            failure) write_executable "$CASE/fakebin/pacman" '#!/bin/sh
+exit 1' ;;
+            stale) write_executable "$CASE/fakebin/pacman" '#!/bin/sh
+exit 0' ;;
+        esac
+        check_ok "Deno $reason preserves app result" run_installer --install-deno --yes
+        check_eq "one app success" 1 "$(grep -c '^\[success\]' "$CASE/out")"
+        check "no false Deno success" test "$(grep -Fc 'Deno found on PATH' "$CASE/out" || true)" -eq 0
+        check "Deno $reason manual recovery" grep -Fq 'https://docs.deno.com/' "$CASE/err"
+        check "no unsupported manager or elevation bypass" test ! -e "$CASE/pacman.log"
+        if [ "$reason" = stale ]; then
+            check "stale PATH advice" grep -Fq 'restart mpv' "$CASE/err"
+        fi
+    done
+}
+
 test_ffmpeg_prompt_default_yes() {
     setup_case ffmpeg-default
     rm -f "$CASE/fakebin/ffmpeg"
@@ -1409,6 +1523,9 @@ test_iconless_release_compatible
 test_ffmpeg_prompt_default_yes
 test_ffmpeg_prompt_no_and_yes_flag
 test_ffmpeg_failure_does_not_hide_app_success
+test_deno_consent
+test_deno_install
+test_deno_warnings
 say ""
 say "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

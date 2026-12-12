@@ -19,11 +19,30 @@ see [Contributing](../CONTRIBUTING.md#updating-youtube-parsers).
 | Shorts classification | Explicit Shorts URLs / supported `SHORTS` markers; duration alone is insufficient. Unknown shapes stay visible. |
 | Empty RSS Feed | `innertube_parse_rss_xml`, `innertube_fetch_feed`; `feed_use_rss: false` selects InnerTube. |
 | Blank thumbnails | `src/image.c`: `image_resolve_thumb_url`, `image_decode_bytes`; inspect JPEG/PNG response bytes. |
-| Playback/extraction | yt-dlp diagnostics, then `src/player.c`: `player_resolve_ytdlp_path`, `player_map_video_format`, `player_launch`. Updates cannot resolve every authentication restriction. |
+| Playback stalls | Check extraction first, then inspect `player_resolve_ytdlp_path`, `player_map_video_format` and `player_launch` in `src/player.c`. |
 | Wayland build/window/input | Makefile protocol XML paths and `src/wayland.c` bindings versus compositor protocol support. |
 
-For binary selection and recovery, see
-[Configuration](CONFIGURATION.md#exact-yt-dlp-lookup-order).
+### Diagnose playback stalls
+
+If mpv never receives a URL, check browsing first. Otherwise, run `mpv -v "URL"`
+and identify [the extractor mpv uses](CONFIGURATION.md#exact-yt-dlp-lookup-order).
+Use that executable for all three runs with the same video, profile and network.
+Replace the Deno path with the one on your system.
+
+```sh
+yt-dlp --verbose --simulate --no-playlist "URL"
+yt-dlp --verbose --simulate --no-playlist --no-js-runtimes "URL"
+yt-dlp --verbose --simulate --no-playlist --no-js-runtimes --js-runtimes "deno:/absolute/path/to/deno" "URL"
+```
+
+Stop a stalled probe after 60 seconds and record the last stage. Compare runtime
+and solver warnings, formats and HTTP errors. If EJS is missing, follow the
+[runtime setup guide](CONFIGURATION.md#youtube-runtime) and repeat the comparison.
+If extraction succeeds, check media requests, authentication and buffering.
+
+Confirm recovery in the affected app or plugin before attributing the stall to
+Deno. Record the OS, mode, mpv and yt-dlp versions, and elapsed time. Redact
+cookies, tokens, personal paths and signed URLs before sharing logs.
 
 <a id="1-youtube-innertube-api-srcinnertubec"></a>
 <a id="symptoms"></a>

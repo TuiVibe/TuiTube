@@ -23,6 +23,7 @@ WITH_YTDLP=0
 NO_YTDLP=0
 INSTALL_MPV=0
 INSTALL_FFMPEG=0
+INSTALL_DENO=0
 UPDATE_MODE=0
 INSTALL_PLUGIN=0
 UNINSTALL=0
@@ -141,6 +142,7 @@ Options:
   --no-ytdlp            Do not download yt-dlp; warn when it is absent
   --install-mpv         Install mpv with the system package manager when missing
   --install-ffmpeg      Install ffmpeg with the system package manager when missing
+  --install-deno        Install missing Deno with pacman (requires --yes)
   --update              Refresh TuiTube-managed dependencies and app files
   --install-plugin      Copy tuitube.so into the user's mpv/scripts directory
   --uninstall           Remove installer-managed files and the PATH shim
@@ -535,6 +537,7 @@ parse_args() {
             --no-ytdlp) NO_YTDLP=1; shift ;;
             --install-mpv) INSTALL_MPV=1; shift ;;
             --install-ffmpeg) INSTALL_FFMPEG=1; shift ;;
+            --install-deno) INSTALL_DENO=1; shift ;;
             --update) UPDATE_MODE=1; shift ;;
             --install-plugin) INSTALL_PLUGIN=1; shift ;;
             --uninstall) UNINSTALL=1; shift ;;
@@ -553,6 +556,11 @@ parse_args() {
         usage_error "--install-mpv requires --yes to consent to package-manager installation"
     [ "$INSTALL_FFMPEG" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ] &&
         usage_error "--install-ffmpeg requires --yes to consent to package-manager installation"
+    if [ "$INSTALL_DENO" -eq 1 ]; then
+        [ "$ASSUME_YES" -eq 1 ] || usage_error "--install-deno requires --yes"
+        [ "$UPDATE_MODE" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] && [ "$NO_YTDLP" -eq 0 ] ||
+            usage_error "--install-deno cannot be combined with --update, --uninstall or --no-ytdlp"
+    fi
     if [ "$UPDATE_MODE" -eq 1 ]; then
         [ "$INSTALL_MPV" -eq 0 ] ||
             usage_error "--update cannot be combined with --install-mpv"
@@ -1680,6 +1688,48 @@ install_ffmpeg_package() {
     fi
 }
 
+# Search PATH directly so a shell function cannot hide an installed executable.
+external_on_path() (
+    IFS=:
+    _eop_dirs=$PATH:
+    for _eop_dir in $_eop_dirs; do
+        _eop_path=${_eop_dir:-.}/$1
+        [ -f "$_eop_path" ] && [ -x "$_eop_path" ] && return 0
+    done
+    return 1
+)
+
+setup_deno() {
+    [ "$UPDATE_MODE" -eq 0 ] && [ "$NO_YTDLP" -eq 0 ] || return 0
+    _deno_guide=https://docs.deno.com/runtime/getting_started/installation/
+    if external_on_path deno; then
+        log_check 'Deno found on PATH'
+    elif [ "$INSTALL_DENO" -eq 0 ]; then
+        log_warn "Deno not found on PATH. For YouTube, use a configured JS runtime or install Deno from $_deno_guide"
+    elif ! external_on_path pacman; then
+        log_warn "pacman unavailable. Install Deno manually from $_deno_guide"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        log_check 'Deno not found on PATH. Setup would install Deno with pacman.'
+    else
+        set -- pacman -S --needed --noconfirm deno
+        if [ "$(id -u)" != 0 ]; then
+            if ! external_on_path sudo; then
+                log_warn "Root privileges required and sudo unavailable. Install Deno manually from $_deno_guide"
+                return 0
+            fi
+            set -- sudo "$@"
+        fi
+        log_install 'Installing Deno with pacman (explicit consent)'
+        if ! command "$@"; then
+            log_warn "Deno installation failed. Install manually from $_deno_guide"
+        elif external_on_path deno; then
+            log_check 'Deno found on PATH'
+        else
+            log_warn "Deno still missing from PATH. Reopen the terminal or desktop session and restart mpv. See $_deno_guide"
+        fi
+    fi
+}
+
 dependency_class_for_path() {
     _dcp_path=$1
     _dcp_managed=$2
@@ -2776,6 +2826,7 @@ finalize_success() {
     if ! command -v ffmpeg >/dev/null 2>&1; then
         log_warn 'ffmpeg is not installed; downloads may be limited to a single video file. Install ffmpeg with your package manager for higher-quality downloads.'
     fi
+    setup_deno
     if [ "$OLD_MANIFEST_OK" -eq 1 ] && [ -n "$OLD_VERSION" ]; then
         if [ "$OLD_VERSION" != "$RESOLVED_VERSION" ]; then
             print_success updated
@@ -2870,6 +2921,7 @@ already_installed() {
     if ! command -v ffmpeg >/dev/null 2>&1; then
         log_warn 'ffmpeg is not installed; downloads may be limited to a single video file. Install ffmpeg with your package manager for higher-quality downloads.'
     fi
+    setup_deno
     print_success current
     return 0
 }
@@ -2921,6 +2973,7 @@ print_dry_run() {
             log_warn "  Install with --install-ffmpeg --yes or your package manager"
         fi
     fi
+    setup_deno
     log_install "Would prepare files beside $INSTALL_DIR, verify them, check that TuiTube starts, then install them"
     log_install "Would create or update the tuitube command after the startup check passes"
     log_check "Dry run complete; no files or PATH entries were changed"
@@ -3267,7 +3320,15 @@ main() {
                     cancel) cancel_install ;;
                 esac
             fi
-            # Question 4: desktop entry — skipped when a managed launcher already
+            if [ "$NO_YTDLP" -eq 0 ] && ! external_on_path deno && external_on_path pacman; then
+                ask_menu 'Deno helps yt-dlp solve YouTube challenges. Install it with pacman?' \
+                    'Install (recommended)' 'Skip for now'
+                case $PROMPT_RESULT in
+                    1) INSTALL_DENO=1 ;;
+                    cancel) cancel_install ;;
+                esac
+            fi
+            # Desktop entry — skipped when a managed launcher already
             # exists (reinstall/update of an existing install keeps it as-is).
             if [ "$OLD_LAUNCHER_MANAGED" -ne 1 ]; then
                 ask_menu 'Create a desktop app entry for TuiTube?' \
@@ -3343,6 +3404,14 @@ main() {
                     prompt_print 'System package changes are separate from app rollback.'
                 else
                     print_summary_row 'ffmpeg' 'Skip'
+                fi
+            fi
+            if [ "$NO_YTDLP" -eq 0 ] && ! external_on_path deno; then
+                if [ "$INSTALL_DENO" -eq 1 ]; then
+                    print_summary_row 'Deno' 'Install with pacman (may request elevation)'
+                    prompt_print 'Deno is managed separately and stays installed after TuiTube removal.'
+                else
+                    print_summary_row 'Deno' 'Skip'
                 fi
             fi
             if [ "$LAUNCHER_ENABLED" -eq 1 ]; then

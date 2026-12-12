@@ -49,9 +49,10 @@ controls, see [Configuration](CONFIGURATION.md#default-shortcuts-and-upgrading).
 | `--install-dir <dir>` | `-InstallDir <dir>` | Absolute app directory override. |
 | `--bin-dir <dir>` | `-BinDir <dir>` | Absolute shim directory override. |
 | `--with-ytdlp` | `-WithYtdlp` | Compatibility no-op; yt-dlp is installed when absent. |
-| `--no-ytdlp` | `-NoYtdlp` | Skip yt-dlp. Windows selects the slim archive and requires mpv on PATH. |
+| `--no-ytdlp` | `-NoYtdlp` | Skip yt-dlp and the Deno offer. Windows selects the slim archive and requires mpv on PATH. |
 | `--install-mpv` | `-InstallMpv` | Opt into package-manager mpv installation; Linux also requires `--yes`. |
 | `--install-ffmpeg` | `-InstallFfmpeg` | Opt into package-manager ffmpeg installation; requires `--yes` / `-Yes`. |
+| `--install-deno --yes` | `-InstallDeno -Yes` | Install missing Deno. Both flags are required, even for a dry run. Incompatible with update, uninstall or skipping yt-dlp. |
 | `--update` | `-Update` | Refresh TuiTube-managed dependencies and app files; never installs or upgrades system packages. |
 | `--install-plugin` | `-InstallPlugin` | Copy the plugin into the user's mpv scripts directory. |
 | `--uninstall` | `-Uninstall` | Remove installer-managed app/shim/PATH state. |
@@ -69,13 +70,16 @@ require their explicit flags. Force backs up conflicts before replacement.
 | --- | --- |
 | mpv | Required first on Linux, or `--install-mpv --yes`. Windows normally bundles it. |
 | yt-dlp | Reuse an existing copy; otherwise install into Linux's TuiTube config directory or from the Windows bundle. |
+| Deno | Recommended for YouTube challenges. Setup checks PATH only. When prompted, press Enter to install Deno or choose **Skip for now**. |
 | FFmpeg | Optional for merging high-quality downloads. Without it, select one muxed stream. Failed optional installation only warns. |
 
-Updates refresh managed dependencies/plugins and leave external copies and system
-packages alone. Plain reinstall does not update dependencies.
-When selected during installation, optional FFmpeg uses the detected system
-package manager and may request elevation; this is disclosed before final
-confirmation. System package changes are separate from app rollback.
+Updates refresh managed dependencies and plugins. A plain reinstall leaves
+existing dependencies in place. Optional FFmpeg and Deno packages may require
+elevation and stay installed after TuiTube rollback or removal.
+
+Rerun setup at any time to add Deno. Linux uses pacman. Windows uses WinGet
+or, if absent, Scoop. If the manager is unavailable or fails, TuiTube stays
+installed. Follow the [manual Deno guide](https://docs.deno.com/runtime/getting_started/installation/).
 
 <a id="design-notes-and-scope"></a>
 
@@ -90,7 +94,9 @@ Get archives from [Releases](https://github.com/TuiVibe/TuiTube/releases).
 | `tuitube-windows-x64-bundled.zip` | Also includes mpv and yt-dlp. |
 
 Linux installer tools: sh/bash, curl or wget, tar, awk, and sha256sum or shasum.
-For extractor discovery, see [Configuration](CONFIGURATION.md#exact-yt-dlp-lookup-order).
+All archives omit Deno. Put it on PATH or place `deno.exe` beside the selected
+`yt-dlp.exe` on Windows. Check [runtime and solver setup](CONFIGURATION.md#youtube-runtime)
+and [yt-dlp lookup order](CONFIGURATION.md#exact-yt-dlp-lookup-order).
 
 ## Plugin Installation
 
@@ -154,6 +160,7 @@ update both app and plugin together.
 | Problem | Action |
 | --- | --- |
 | Missing mpv | Install it using the printed package command. |
+| Playback keeps loading | Follow [Quick Recovery](CONFIGURATION.md#quick-recovery-when-youtube-breaks-distro-yt-dlp) to check which yt-dlp copy mpv uses and resolve runtime errors. |
 | Missing `libsqlite3.so.0` | Install `sqlite` (Arch) or `libsqlite3-0` (Debian/Ubuntu). |
 | Checksum mismatch | Delete the partial download and retry; do not bypass verification. |
 | Install/plugin conflict | Inspect it before using Force or moving it aside. |

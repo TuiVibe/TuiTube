@@ -53,6 +53,18 @@ For installing mpv/yt-dlp and optional FFmpeg, see
 [Dependencies](INSTALLER.md#dependencies). FFmpeg merges separate download streams;
 without it, downloads use a single muxed stream, often at lower quality.
 
+<a id="youtube-runtime"></a>
+
+For YouTube challenges, yt-dlp enables **Deno 2.3.0+** by default. Check
+`deno --version` and the [EJS requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+Official `yt-dlp_linux` and `yt-dlp.exe` include solver scripts. Other builds
+may need matching `yt-dlp-ejs`.
+
+Put Deno on the PATH inherited by TuiTube and mpv, or place `deno.exe` beside
+the selected `yt-dlp.exe` on Windows. For a custom path, set
+`--js-runtimes "deno:/absolute/path/to/deno"` in yt-dlp's config. Keep any
+working alternative runtime, `ytdlp_path` and mpv settings.
+
 <a id="placement-matrix"></a>
 
 ### Exact `yt-dlp` Lookup Order
@@ -74,7 +86,12 @@ automatic PATH discovery preserves `mpv.conf` / `ytdl_hook.conf` settings.
 
 ### Quick Recovery When YouTube Breaks Distro `yt-dlp`
 
-Update yt-dlp first. To use a separate official binary, download
+If playback stalls, run `mpv -v "URL"` with the affected video. Check which
+yt-dlp executable `ytdl_hook` uses. If the log reports a missing JavaScript
+runtime or solver, check the [Deno and EJS setup](#youtube-runtime).
+After changing PATH, reopen your terminal or desktop session and restart mpv.
+
+For an outdated extractor, update yt-dlp or download an official binary for
 [Linux x64](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux)
 or [Windows x64](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe),
 verify upstream checksums, make it executable on Linux, and set `ytdlp_path` to it.

@@ -22,11 +22,36 @@ Use it as a **standalone app**, or as an **mpv plugin** that puts YouTube search
 
 ## Install
 
-**Linux / WSL:**
+**Linux x86-64 / WSL** (Wayland or WSLg for the standalone app)
+
+Install mpv first. The installer downloads yt-dlp if it’s missing.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | bash
 ```
+
+<details>
+<summary>Dependencies</summary>
+
+**Arch Linux**
+
+```bash
+sudo pacman -S --needed mpv yt-dlp curl wl-clipboard wayland libxkbcommon \
+  cairo pango fontconfig glib2 libjpeg-turbo libpng sqlite
+```
+
+**Ubuntu**
+
+```bash
+sudo apt update && sudo apt install mpv yt-dlp curl wl-clipboard \
+  libwayland-client0 libwayland-cursor0 libxkbcommon0 libpangocairo-1.0-0 \
+  libjpeg-turbo8 libsqlite3-0
+```
+
+FFmpeg is optional for merging higher-quality downloads. We recommend
+[Deno](docs/INSTALLER.md#dependencies) to help yt-dlp solve YouTube challenges.
+
+</details>
 
 **Windows 10/11 (PowerShell):**
 
@@ -34,12 +59,11 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+Windows defaults to an archive bundling mpv and yt-dlp.
+
 The installer downloads the latest stable release, verifies its archive checksum,
 and creates a `tuitube` command and app-menu entry by default. Open a new terminal
-and run `tuitube`. Linux needs mpv installed first; yt-dlp is fetched when absent.
-Windows defaults to an archive bundling mpv and yt-dlp. FFmpeg is optional for
-merging higher-quality downloads. Linux standalone needs a Wayland session;
-WSL also needs a working Wayland display such as WSLg.
+and run `tuitube`.
 
 See the [installer guide](docs/INSTALLER.md) for manual downloads, plugin setup,
 pinning and recovery.
@@ -56,18 +80,22 @@ Manual archives are available from [GitHub Releases](https://github.com/TuiVibe/
 
 ## Usage
 
-Launch `tuitube` (or find it in your app menu), type a search, and press `Enter` to submit it. Select a result with the arrow keys, then press `Enter` to play the video or open its channel/playlist.
-Use `Escape` or `Down` to leave search for results. Press `F1` or `?` for the
-effective shortcut list. The [configuration reference](docs/CONFIGURATION.md#default-shortcuts-and-upgrading)
-has the complete defaults, remapping rules, and optional legacy bindings.
+Open TuiTube from your app menu or run `tuitube` in a terminal. Type a search
+or paste a YouTube URL and press `Enter`. Use the arrow keys to select a result,
+then press `Enter` to play a video or open a channel or playlist.
+
+On a channel page, choose **Search this channel** to search its videos.
+Press `Ctrl+Enter` in that field to search all of YouTube with the same query.
+On the **Videos** tab, you can sort by **Newest**, **Popular**, or **Oldest**.
+
+Press `F1` or `?` to see your current shortcuts. The
+[configuration guide](docs/CONFIGURATION.md#default-shortcuts-and-upgrading)
+lists the defaults and explains how to change them.
 
 ### The mpv plugin
 
-With the plugin installed, press `F12` inside mpv to browse YouTube as an overlay
-and play in the host window. Your mpv configuration remains in effect, with
-TuiTube's explicit playback preferences applied when set.
-See [plugin installation](docs/INSTALLER.md#plugin-installation) for the installer
-option and the required Linux/Windows bundle layout.
+After [installing the plugin](docs/INSTALLER.md#plugin-installation), press
+`F12` in mpv to show or hide TuiTube. Videos play in the same mpv window.
 
 ---
 
