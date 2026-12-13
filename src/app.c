@@ -1613,7 +1613,9 @@ static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
 
 typedef struct {
     char id[sizeof(((MediaItem *)0)->id)];
-    bool hide_members_only, original_titles;
+    char visited[TT_PLAYER_QUEUE_CAP][sizeof(((MediaItem *)0)->id)];
+    size_t visited_count;
+    bool hide_members_only, hide_shorts, original_titles;
 } AutoplayRequest;
 
 static void free_autoplay_result(void *data) {
@@ -1627,7 +1629,10 @@ static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) 
     (void)pool;
     AutoplayRequest *req = data;
     MediaItem *item = calloc(1, sizeof(*item));
-    if (item && innertube_autoplay(curl, req->id, req->hide_members_only, item)) {
+    const char *visited[TT_PLAYER_QUEUE_CAP];
+    for (size_t i = 0; i < req->visited_count; ++i) visited[i] = req->visited[i];
+    if (item && innertube_autoplay(curl, req->id, visited, req->visited_count,
+                                   req->hide_members_only, req->hide_shorts, item)) {
         if (!item->title || !item->title[0]) {
             MediaItem detail = {0};
             if (innertube_next(curl, item->id, NULL, &detail, NULL, NULL, 0) &&
@@ -1652,10 +1657,14 @@ static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) 
 }
 
 static bool request_autoplay(AppState *app, AppPlayback *play) {
+    if (play->visited_count > TT_PLAYER_QUEUE_CAP) return false;
     AutoplayRequest *req = calloc(1, sizeof(*req));
     if (!req) return false;
     snprintf(req->id, sizeof(req->id), "%s", play->current.id);
+    req->visited_count = play->visited_count;
+    memcpy(req->visited, play->visited, req->visited_count * sizeof(req->visited[0]));
     req->hide_members_only = app->cfg.hide_members_only;
+    req->hide_shorts = app->cfg.hide_shorts;
     req->original_titles = app->cfg.original_titles;
     play->generation = ++app->play_gen;
     play->deadline = player_clock_ms() + 20000;

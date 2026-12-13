@@ -2458,10 +2458,20 @@ bool innertube_browse_channel_view(CURL *curl, const char *channel_id,
     return true;
 }
 
+static bool autoplay_id_visited(const char *id, const char *const *visited_ids,
+                                size_t visited_count) {
+    for (size_t i = 0; i < visited_count; ++i) {
+        if (visited_ids[i] && strcmp(visited_ids[i], id) == 0) return true;
+    }
+    return false;
+}
+
 bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
-                                    bool hide_members_only, MediaItem *out) {
-    if (!json || !video_id || !out) return false;
+                                  const char *const *visited_ids, size_t visited_count,
+                                  bool hide_members_only, bool hide_shorts, MediaItem *out) {
+    if (!out) return false;
     memset(out, 0, sizeof(*out));
+    if (!json || !video_id || (visited_count && !visited_ids)) return false;
     yyjson_doc *doc = yyjson_read(json, len, 0);
     if (!doc) return false;
     yyjson_val *contents = yyjson_obj_get(yyjson_doc_get_root(doc), "contents");
@@ -2480,22 +2490,41 @@ bool innertube_parse_autoplay_json(const char *json, size_t len, const char *vid
             break;
         }
     }
-    bool ok = is_valid_video_id(id) && strcmp(video_id, id) != 0;
-    if (ok) {
-        MediaList cards;
-        media_list_init(&cards);
-        innertube_parse_next_json(json, len, video_id, NULL, &cards, NULL, 0);
-        out->kind = ITEM_VIDEO;
-        snprintf(out->id, sizeof(out->id), "%s", id);
-        for (size_t i = 0; i < cards.count; i++) {
+    if (!is_valid_video_id(id)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+    bool repeat = autoplay_id_visited(id, visited_ids, visited_count);
+    bool ok = false;
+    MediaList cards;
+    media_list_init(&cards);
+    if ((repeat || strcmp(video_id, id) != 0) &&
+        innertube_parse_next_json(json, len, video_id, NULL, &cards, NULL, 0)) {
+        const MediaItem *selected = NULL;
+        for (size_t i = 0; i < cards.count; ++i) {
             const MediaItem *card = &cards.items[i];
-            if (card->kind == ITEM_VIDEO && strcmp(card->id, id) == 0) {
-                ok = !(hide_members_only && card->is_members_only) && media_item_copy(out, card);
-                break;
+            if (card->kind != ITEM_VIDEO) continue;
+            if (repeat) {
+                if (!is_valid_video_id(card->id) || !strcmp(card->id, video_id) ||
+                    autoplay_id_visited(card->id, visited_ids, visited_count) ||
+                    (hide_members_only && card->is_members_only) ||
+                    (hide_shorts && card->is_short)) continue;
+            } else if (strcmp(card->id, id) != 0) continue;
+            selected = card;
+            break;
+        }
+        if (selected) {
+            ok = !(hide_members_only && selected->is_members_only) && media_item_copy(out, selected);
+        } else if (!repeat) {
+            /* Without a card, members-only status cannot be checked. */
+            if (!hide_members_only) {
+                out->kind = ITEM_VIDEO;
+                snprintf(out->id, sizeof(out->id), "%s", id);
+                ok = true;
             }
         }
-        media_list_free(&cards);
     }
+    media_list_free(&cards);
     yyjson_doc_free(doc);
     return ok;
 }
@@ -2518,10 +2547,15 @@ static bool post_next(CURL *curl, const char *video_id, const char *continuation
     return posted;
 }
 
-bool innertube_autoplay(CURL *curl, const char *video_id, bool hide_members_only, MediaItem *out) {
+bool innertube_autoplay(CURL *curl, const char *video_id,
+                        const char *const *visited_ids, size_t visited_count,
+                        bool hide_members_only, bool hide_shorts, MediaItem *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
     HttpResponse resp;
     if (!post_next(curl, video_id, NULL, &resp, NULL, 0)) return false;
-    bool ok = innertube_parse_autoplay_json(resp.data, resp.len, video_id, hide_members_only, out);
+    bool ok = innertube_parse_autoplay_json(resp.data, resp.len, video_id, visited_ids,
+                                            visited_count, hide_members_only, hide_shorts, out);
     http_response_free(&resp);
     return ok;
 }

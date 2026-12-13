@@ -2619,15 +2619,72 @@ static void test_autoplay_target(void) {
         "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\","
         "\"title\":{\"simpleText\":\"First recommendation\"}}}]}}}}}";
     MediaItem item = {0};
-    assert(innertube_parse_autoplay_json(body, strlen(body), "current0001", true, &item));
-    assert(strcmp(item.id, "upnext00001") == 0);
+    assert(!innertube_parse_autoplay_json(body, strlen(body), "current0001", NULL, 0, true, false, &item));
+    assert(!item.id[0] && !item.title);
+    assert(innertube_parse_autoplay_json(body, strlen(body), "current0001", NULL, 0, false, false, &item));
+    assert(strcmp(item.id, "upnext00001") == 0 && !item.title);
     media_item_free_fields(&item);
-    assert(!innertube_parse_autoplay_json(body, strlen(body), "upnext00001", true, &item));
+    assert(!innertube_parse_autoplay_json(body, strlen(body), "upnext00001", NULL, 0, true, false, &item));
     const char *no_target =
         "{\"contents\":{\"twoColumnWatchNextResults\":{"
         "\"secondaryResults\":{\"secondaryResults\":{\"results\":["
         "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\"}}]}}}}}";
-    assert(!innertube_parse_autoplay_json(no_target, strlen(no_target), "current0001", true, &item));
+    assert(!innertube_parse_autoplay_json(no_target, strlen(no_target), "current0001", NULL, 0, true, false, &item));
+
+    const char *visited[] = {"earlier0001", "upnext00001", "current0001", "choice00001", "choice00002"};
+    const char *response =
+        "{\"contents\":{\"twoColumnWatchNextResults\":{"
+        "\"autoplay\":{\"autoplay\":{\"sets\":[{\"autoplayVideo\":{"
+        "\"watchEndpoint\":{\"videoId\":\"%s\"}}}]}},"
+        "\"secondaryResults\":{\"secondaryResults\":{\"results\":["
+        "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_PLAYLIST\",\"contentId\":\"playlist001\"}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"invalid/id\"}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"current0001\"}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"earlier0001\"}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"members0001\",\"title\":{\"simpleText\":\"Members\"},"
+        "\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_MEMBERS_ONLY\"}}]}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"short000001\",\"title\":{\"simpleText\":\"Short\"},"
+        "\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\"}}]}},"
+        "{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentId\":\"choice00001\","
+        "\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"First choice\"}}}}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"choice00002\",\"title\":{\"simpleText\":\"Second choice\"},"
+        "\"lengthText\":{\"simpleText\":\"0:15\"}}}]}}}}}";
+    const struct {
+        const char *designation;
+        size_t count;
+        bool hide_members, hide_shorts;
+        const char *id, *title;
+    } cases[] = {
+        {"choice00002", 3, true, true, "choice00002", "Second choice"},
+        {"upnext00001", 2, true, true, "choice00001", "First choice"},
+        {"current0001", 3, true, true, "choice00001", "First choice"},
+        {"upnext00001", 4, true, true, "choice00002", "Second choice"},
+        {"upnext00001", 3, false, true, "members0001", "Members"},
+        {"upnext00001", 3, true, false, "short000001", "Short"},
+        {"short000001", 3, true, true, "short000001", "Short"},
+        {"members0001", 3, true, true, NULL, NULL},
+        {"upnext00001", 5, true, true, NULL, NULL},
+        {"bad/id", 3, true, true, NULL, NULL},
+        {"upnext00001\\u0000extra", 3, true, true, NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        char json[2048];
+        int len = snprintf(json, sizeof(json), response, cases[i].designation);
+        assert(len > 0 && (size_t)len < sizeof(json));
+        bool ok = innertube_parse_autoplay_json(json, (size_t)len, "current0001", visited,
+            cases[i].count, cases[i].hide_members, cases[i].hide_shorts, &item);
+        assert(ok == (cases[i].id != NULL));
+        if (ok) {
+            assert(item.kind == ITEM_VIDEO && !strcmp(item.id, cases[i].id));
+            assert(item.title && !strcmp(item.title, cases[i].title));
+        } else {
+            assert(!item.id[0] && !item.title && !item.thumbnail_url);
+        }
+        media_item_free_fields(&item);
+    }
+    assert(!innertube_parse_autoplay_json("{", 1, "current0001", visited, 3, true, true, &item));
+    assert(!innertube_parse_autoplay_json(no_target, strlen(no_target), "current0001",
+                                          visited, 3, true, true, &item));
 }
 
 static void test_sponsorblock_config(void) {

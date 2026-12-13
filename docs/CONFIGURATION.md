@@ -160,7 +160,7 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `original_titles` (**Original Titles and Descriptions**) | `true` | Boolean | Best-effort original titles/selected descriptions; false uses localized metadata. App UI remains English. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `false` | Boolean | Show view counts/dates in rows. Available relative publish age always appears. |
 | `single_click_select` (**Single-Click to Open**) | `false` | Boolean | Activate (play video / open channel or playlist) on single click instead of double click. |
-| `autoplay` | `false` | Boolean | Follow Up next in mpv while the app/host runs. Compatible mpv keeps Previous/Next history; older mpv replaces at EOF. Off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
+| `autoplay` | `false` | Boolean | Follow YouTube’s Up next in mpv while the app or host runs. If it repeats a video from this session, TuiTube picks the first eligible unplayed video from the same recommendations. Autoplay stops if none qualify. Compatible mpv keeps Previous/Next history. Older mpv replaces the video at EOF. Turning autoplay off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
 
 Quality presets: Default, 480p, 720p, 1080p, 1080p60, 1440p60, 2160p60.
 Presets without `60` prefer up to 30 fps, others 60 fps. Codec preferences fall

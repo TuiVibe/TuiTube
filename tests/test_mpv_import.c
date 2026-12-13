@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-bool fake_autoplay(CURL *, const char *, bool, MediaItem *);
+#include <yyjson.h>
 bool fake_next(CURL *, const char *, const char *, MediaItem *, MediaList *, char *, size_t);
 bool fake_original(CURL *, const char *, char *, size_t, char **);
 bool fake_title(CURL *, const char *, char *, size_t);
@@ -29,7 +29,6 @@ static int scripted_poll(PlayerObserver *, PlayerPlayback *);
 #define player_observer_poll scripted_poll
 #define calloc alloc
 #define tt_strdup duplicate
-#define innertube_autoplay fake_autoplay
 #define innertube_next fake_next
 #define innertube_resolve_original_metadata fake_original
 #define innertube_resolve_original_title fake_title
@@ -40,7 +39,6 @@ static int scripted_poll(PlayerObserver *, PlayerPlayback *);
 #undef player_observer_poll
 #undef calloc
 #undef tt_strdup
-#undef innertube_autoplay
 #undef innertube_next
 #undef innertube_resolve_original_metadata
 #undef innertube_resolve_original_title
@@ -106,6 +104,9 @@ static uint64_t generation;
 static int submissions, reject, metadata_error, wrong_id, recommendations;
 static int originals;
 static bool original_success;
+static char autoplay_body[2048];
+static const char *autoplay_expected_id;
+static int autoplay_posts;
 bool http_pool_submit(HttpPool *p, HttpJobType t, uint64_t g, void *a,
                       HttpWorkFn fn, HttpFreeFn fa, HttpFreeFn fr) {
     (void)p;
@@ -122,9 +123,6 @@ bool fake_original(CURL *c, const char *id, char *o, size_t n, char **d) {
 }
 bool fake_title(CURL *c, const char *id, char *o, size_t n) {
     (void)c;(void)id;if(original_success)snprintf(o,n,"Original autoplay");return original_success;
-}
-bool fake_autoplay(CURL *c,const char *id,bool hide,MediaItem *item) {
-    (void)c;(void)id;(void)hide;item->kind=ITEM_VIDEO;strcpy(item->id,"second00001");return true;
 }
 bool fake_next(CURL *c, const char *id, const char *cont, MediaItem *d,
                MediaList *l, char *err, size_t cap) {
@@ -207,9 +205,29 @@ static bool command(void *ctx, const TuiTubeConfig *cfg, const MediaItem *it, ch
 bool http_get(CURL *c, const char *url, size_t max, HttpResponse *r) {
     (void)c;(void)url;(void)max;(void)r;assert(false);return false;
 }
+static void script_autoplay(const char *source, const char *target, const char *cards) {
+    assert(!autoplay_expected_id);
+    int n=snprintf(autoplay_body,sizeof(autoplay_body),
+        "{\"contents\":{\"twoColumnWatchNextResults\":{"
+        "\"autoplay\":{\"autoplay\":{\"sets\":[{\"autoplayVideo\":{\"watchEndpoint\":{\"videoId\":\"%s\"}}}]}},"
+        "\"secondaryResults\":{\"secondaryResults\":{\"results\":[%s]}}}}}",target,cards);
+    assert(n>0 && (size_t)n<sizeof(autoplay_body));
+    autoplay_expected_id=source;
+}
 bool http_post_json(CURL *c, const char *url, const char *body, const char *const *h,
                     size_t count, size_t max, HttpResponse *r) {
-    (void)c;(void)url;(void)body;(void)h;(void)count;(void)max;(void)r;assert(false);return false;
+    (void)c;(void)h;(void)count;(void)max;
+    assert(autoplay_expected_id && !strcmp(url,"https://www.youtube.com/youtubei/v1/next?prettyPrint=false"));
+    yyjson_doc *doc=yyjson_read(body,strlen(body),0);assert(doc);
+    yyjson_val *root=yyjson_doc_get_root(doc);
+    assert(yyjson_obj_size(root)==2 && yyjson_obj_get(root,"context"));
+    assert(yyjson_equals_str(yyjson_obj_get(root,"videoId"),autoplay_expected_id));
+    yyjson_doc_free(doc);
+    ++autoplay_posts;
+    *r=(HttpResponse){.status_code=200,.data=tt_strdup(autoplay_body),.len=strlen(autoplay_body)};
+    assert(r->data);
+    autoplay_expected_id=NULL;
+    return true;
 }
 void http_response_free(HttpResponse *r) {free(r->data);}
 void http_pool_post_progress(HttpPool *p, HttpJobType t, uint64_t g, const char *s) {
@@ -263,17 +281,19 @@ static void test_host_chapter_serialization(void) {
     chapter_source=(mpv_node){0};free(segments);
 }
 static void test_autoplay_metadata(void) {
+    int before=autoplay_posts;
     AutoplayRequest request={.id="first000001"};
     for(int mode=0;mode<4;++mode) {
         metadata_error=mode==1;wrong_id=mode==2;original_success=mode==3;
         request.original_titles=original_success;
+        script_autoplay(request.id,"second00001","");
         MediaItem *item=run_autoplay(NULL,&request,1,NULL);assert(item);
         assert(!strcmp(item->id,"second00001"));
         const char *expected=mode==3?"Original autoplay":mode==0?"Current video":"second00001";
         assert(!strcmp(player_video_title_for(item,request.original_titles),expected));
         free_autoplay_result(item);
     }
-    metadata_error=wrong_id=0;original_success=false;
+    metadata_error=wrong_id=0;original_success=false;assert(autoplay_posts==before+4);
 }
 static AppPlayback *queue_setup(AppState *a, UiState *ui) {
     *a=(AppState){.ui=ui};a->cfg.autoplay=true;
@@ -705,6 +725,142 @@ static bool keep_capture(void *ctx,const char *value,bool resume) {
     (void)ctx;++keep_calls;keep_resume=resume;snprintf(keep_value,8,"%s",value);
     snprintf(queue_sample.keep_open,8,"%s",value);return true;
 }
+static const char repeat_cards[]=
+    "{\"compactVideoRenderer\":{\"videoId\":\"first000001\"}},"
+    "{\"compactVideoRenderer\":{\"videoId\":\"video000004\",\"title\":{\"simpleText\":\"Fourth\"}}},"
+    "{\"compactVideoRenderer\":{\"videoId\":\"members0001\","
+    "\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_MEMBERS_ONLY\"}}]}},"
+    "{\"compactVideoRenderer\":{\"videoId\":\"short000001\","
+    "\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\"}}]}},"
+    "{\"compactVideoRenderer\":{\"videoId\":\"video000008\",\"title\":{\"simpleText\":\"Eighth\"}}},"
+    "{\"compactVideoRenderer\":{\"videoId\":\"video000009\",\"title\":{\"simpleText\":\"Ninth\"}}}";
+
+static void deliver_autoplay(AppState *a, const char *source, const char *target, const char *cards) {
+    assert(request && job_type==JOB_AUTOPLAY);
+    script_autoplay(source,target,cards);
+    HttpResult result=fetch();
+    handle_autoplay_result(a,&result);
+    http_result_free(&result);
+}
+
+static void test_repeat_recovery_queue(void) {
+    const double durations[]={360,420,1800};
+    for(size_t d=0;d<sizeof(durations)/sizeof(*durations);++d) {
+        UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+        char directory[4096];regression_temp_dir(directory,sizeof(directory));
+        snprintf(a.cfg.config_dir,sizeof(a.cfg.config_dir),"%s",directory);
+        a.cfg.save_history=d!=0;
+        a.cfg.hide_members_only=a.cfg.hide_shorts=true;
+        queue_sample.duration=durations[d];
+        a.host.keep_open=keep_capture;keep_calls=0;strcpy(queue_sample.keep_open,"no");
+        int sent=submissions,posts=autoplay_posts;
+        assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
+        for(unsigned tail=1;tail<=9;++tail) {
+            char next[12],cards[256];
+            snprintf(next,sizeof(next),"video%06u",tail+1);
+            assert(p->pending && submissions==sent+(int)tail);
+            int watches=ui.watched;
+            if(tail==7 || tail==8) {
+                /* Both lookups return the same ranking. The second must skip entry 8. */
+                deliver_autoplay(&a,p->current.id,"video000004",repeat_cards);
+            } else {
+                snprintf(cards,sizeof(cards),
+                    "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\"}},"
+                    "{\"compactVideoRenderer\":{\"videoId\":\"%s\",\"title\":{\"simpleText\":\"Up next\"}}}",next);
+                deliver_autoplay(&a,p->current.id,next,cards);
+            }
+            assert(!p->pending && !strcmp(p->successor.id,next));
+            /* Append, confirm the entry, confirm its title, then poll the same entry again. */
+            for(int poll=0;poll<4;++poll) assert(playback_tick(&a,p,&restore));
+            assert(!request && autoplay_posts==posts+(int)tail && submissions==sent+(int)tail);
+            assert(queue_commands[PLAYER_QUEUE_APPEND]==(int)tail && ui.watched==watches);
+            assert(queue_sample.queue_count==tail+1 && p->retained_count==tail+1);
+            assert(!p->retained_played[tail] && !strcmp(p->retained[tail].id,next));
+            const char *title=tail==7 ? "Eighth" : tail==8 ? "Ninth" : "Up next";
+            assert(!strcmp(queue_sample.queue[tail].title,title));
+            queue_select(tail);assert(playback_tick(&a,p,&restore));
+            assert(!strcmp(ui.playing,next) && ui.watched==watches+a.cfg.save_history);
+        }
+        assert(p->visited_count==10 && p->forward_count==9);
+        deliver_autoplay(&a,"video000010","video000004",repeat_cards);
+        queue_sample.eof=true;
+        assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
+        assert(p->extension_stopped && !request && submissions==sent+10 && autoplay_posts==posts+10);
+        assert(keep_calls==2 && keep_resume && !strcmp(queue_sample.keep_open,"no"));
+        assert(queue_commands[PLAYER_QUEUE_APPEND]==9);
+        playback_remove(&a,&a.playback,false);
+        history_free(&a.history);history_store_close(a.history_store);regression_remove_dir(directory);
+    }
+}
+
+static bool advance_recovered(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
+                              char *error, size_t cap) {
+    (void)cfg;(void)error;(void)cap;
+    assert(!strcmp(item->id,"video000008") && !strcmp(item->title,"Eighth"));
+    ++*(int *)ctx;
+    return true;
+}
+
+static void test_repeat_recovery_fallback(void) {
+    UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+    int advances=0;
+    a.play_ctx=&advances;a.host.advance=advance_recovered;a.host.keep_open=keep_capture;
+    a.cfg.hide_members_only=a.cfg.hide_shorts=true;
+    queue_sample.version_supported=false;
+    strcpy(p->visited[p->visited_count++],"video000004");
+    assert(playback_tick(&a,p,&restore) && p->mode==PLAYER_MODE_FALLBACK);
+    deliver_autoplay(&a,"first000001","video000004",repeat_cards);
+    assert(playback_tick(&a,p,&restore) && !advances);
+    queue_sample.eof=true;
+    assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
+    assert(advances==1 && !p->entry && !queue_commands[PLAYER_QUEUE_APPEND]);
+
+    queue_sample.eof=false;queue_sample.entry=2;
+    assert(player_build_playback_url(&p->current,queue_sample.path,sizeof(queue_sample.path)));
+    strcpy(queue_sample.keep_open,"always");keep_calls=0;
+    assert(playback_tick(&a,p,&restore) && !strcmp(ui.playing,"video000008"));
+    assert(!strcmp(queue_sample.keep_open,"yes"));
+    deliver_autoplay(&a,"video000008","video000004",
+        "{\"compactVideoRenderer\":{\"videoId\":\"first000001\"}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"video000008\"}}");
+    int sent=submissions;
+    queue_sample.eof=true;
+    assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
+    assert(p->dormant && !request && submissions==sent && advances==1);
+    assert(keep_calls==2 && keep_resume && !strcmp(queue_sample.keep_open,"always"));
+    playback_remove(&a,&a.playback,false);
+}
+
+static void test_repeat_recovery_sessions(void) {
+    UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+    a.cfg.hide_members_only=a.cfg.hide_shorts=true;
+    assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
+    deliver_autoplay(&a,"first000001","video000004",repeat_cards);
+    for(int i=0;i<3;++i) assert(playback_tick(&a,p,&restore));
+    queue_select(1);assert(playback_tick(&a,p,&restore));
+    assert(p->pending && !strcmp(p->current.id,"video000004"));
+
+    /* The queued worker owns a snapshot even after disabling autoplay and changing filters. */
+    a.cfg.autoplay=a.cfg.hide_members_only=a.cfg.hide_shorts=false;
+    assert(playback_tick(&a,p,&restore) && !p->pending);
+    script_autoplay("video000004","video000004",repeat_cards);
+    HttpResult late=fetch();
+    assert(late.data && !strcmp(((MediaItem *)late.data)->id,"video000008"));
+    handle_autoplay_result(&a,&late);http_result_free(&late);
+    assert(playback_tick(&a,p,&restore) && !p->successor.id[0]);
+    assert(queue_commands[PLAYER_QUEUE_APPEND]==1 && !request);
+
+    /* The first session still owns entry 4. A second session may select it. */
+    a.cfg.autoplay=true;
+    AppPlayback other={.session=2,.current={.id="first000001"},.visited={"first000001"},.visited_count=1};
+    p->next=&other;
+    other.pending=request_autoplay(&a,&other);assert(other.pending);
+    deliver_autoplay(&a,"first000001","first000001",repeat_cards);
+    assert(!strcmp(other.successor.id,"video000004") && !p->successor.id[0]);
+    p->next=NULL;media_item_free_fields(&other.successor);
+    playback_remove(&a,&a.playback,false);
+}
+
 static void test_queue_restore_and_cleanup(void) {
     const char *values[]={"no","always","yes"};
     for (size_t v=0;v<3;++v) for(int failure=0;failure<4;++failure) {
@@ -810,6 +966,9 @@ int main(int argc, char **argv) {
     test_follow_fallback();
     test_host_chapter_serialization();
     test_autoplay_metadata();
+    test_repeat_recovery_queue();
+    test_repeat_recovery_fallback();
+    test_repeat_recovery_sessions();
     test_queue_modes();
     test_queue_loading_transition();
     test_host_title_during_advance();
