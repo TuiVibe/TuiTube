@@ -2159,6 +2159,71 @@ static void test_playing_navigation(void) {
     ui_destroy(u);config_free(&cfg);
 }
 
+static void test_list_pointer_axis(void) {
+    TuiTubeConfig cfg;
+    UiState *u = review_ui(&cfg);
+    ui_set_nav_state(u, UI_VIEW_SEARCH, false);
+    Layout l;
+    compute_layout(u, &l);
+    u->ptr_x = l.list_area.x + l.list_area.w / 2;
+    u->ptr_y = l.list_area.y + l.list_area.h / 2;
+    ui_on_pointer_axis(u, 0.0, 15.0);
+    assert(u->list_scroll_y == 0.0); /* The initial single row fits. */
+
+    MediaItem item = {.kind = ITEM_VIDEO, .id = "scroll", .title = "Scroll result"};
+    for (size_t i = 0; i < 24; ++i) assert(media_list_append_copy(&u->list, &item));
+    ssize_t selected = u->selected_idx;
+    const struct { int thumb_size; double notch, small; } cases[] = {
+        {cfg.thumb_size, 110.0, 11.0}, {144, 200.0, 20.0}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        cfg.thumb_size = cases[i].thumb_size;
+        compute_layout(u, &l);
+        double notch = cases[i].notch;
+        ui_on_pointer_axis(u, 0.0, 15.0);
+        assert(fabs(u->list_scroll_y - notch) < 1e-9);
+        ui_on_pointer_axis(u, 0.0, 1.5);
+        assert(fabs(u->list_scroll_y - (notch + cases[i].small)) < 1e-9);
+        ui_on_pointer_axis(u, 0.0, -1.5);
+        assert(fabs(u->list_scroll_y - notch) < 1e-9);
+        ui_on_pointer_axis(u, 15.0, 0.0);
+        assert(fabs(u->list_scroll_y - notch) < 1e-9);
+
+        ui_on_pointer_axis(u, 0.0, 10000.0);
+        assert(u->list_scroll_y == u->list.count * row_height(u) - l.list_area.h);
+        ui_on_pointer_axis(u, 0.0, -10000.0);
+        assert(u->list_scroll_y == 0.0 && u->selected_idx == selected);
+    }
+
+    cfg.infinite_scroll = true;
+    u->list.continuation_token = tt_strdup("next");
+    assert(u->list.continuation_token);
+    u->cbs.on_next_page = pending_page;
+    int before = page_requests;
+    compute_layout(u, &l);
+    double threshold = (u->list.count - 2) * row_height(u) - l.list_area.h;
+    /* Stop just short of the two-row threshold, then cross it. */
+    u->list_scroll_y = threshold - 1.0 - cases[1].small;
+    ui_on_pointer_axis(u, 0.0, 1.5);
+    assert(page_requests == before && !u->loading_more);
+    ui_on_pointer_axis(u, 0.0, 1.5);
+    assert(page_requests == before + 1 && u->loading_more);
+    ui_on_pointer_axis(u, 0.0, 15.0);
+    assert(page_requests == before + 1);
+    page_requests = before;
+
+    u->desc_max_scroll = 500.0;
+    u->ptr_x = l.right_pane.x + l.right_pane.w / 2;
+    u->ptr_y = l.right_pane.y + l.right_pane.h / 2;
+    double list_scroll = u->list_scroll_y;
+    ui_on_pointer_axis(u, 0.0, 15.0);
+    assert(fabs(u->desc_scroll_y - 67.5) < 1e-9);
+    assert(u->list_scroll_y == list_scroll && u->selected_idx == selected);
+
+    ui_destroy(u);
+    config_free(&cfg);
+}
+
 static void test_row_preferences(void) {
     TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
     media_list_free(&u->list);
@@ -2554,6 +2619,7 @@ int main(int argc,char **argv) {
     assert(argc==1);
     test_text_cache();
     test_settings_geometry_and_activation();
+    test_list_pointer_axis();
     test_row_preferences();
     test_playing_navigation();
     test_playing_state();

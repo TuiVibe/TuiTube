@@ -6642,7 +6642,10 @@ void ui_on_pointer_axis(void *ctx, double dx, double dy) {
             set_focus_zone(ui, FOCUS_SEARCH);
         wayland_request_redraw(ui->wl);
     } else if (pt_in_rect(ui->ptr_x, ui->ptr_y, L.left_pane)) {
-        ui->list_scroll_y += step;
+        /* 15 units matches one Windows wheel notch and the scale-1 mpv event. */
+        const double wheel_axis_units = 15.0;
+        const double rows_per_wheel_notch = 1.25;
+        ui->list_scroll_y += (dy / wheel_axis_units) * rows_per_wheel_notch * row_height(ui);
         clamp_list_scroll(ui, &L);
         maybe_infinite_scroll(ui, &L);
         wayland_request_redraw(ui->wl);
