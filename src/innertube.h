@@ -117,10 +117,21 @@ bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
                     char *err_buf, size_t err_cap);
 bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
                            char *err_buf, size_t err_cap);
+
+/* Count each favorite once. A cancelled fetch counts only finished favorites. */
+typedef struct {
+    size_t total;
+    size_t complete;
+    size_t partial;
+    size_t failed;
+    bool cancelled;
+} FeedFetchSummary;
+
+/* A usable response can be empty. Cancellation returns false without an error. */
 bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                           int max_per_channel, int64_t max_age_sec, int64_t now_epoch,
                           bool hide_members_only, bool hide_shorts, MediaList *out_list,
-                          HttpPool *pool, uint64_t gen,
+                          FeedFetchSummary *summary, HttpPool *pool, uint64_t gen,
                           char *err_buf, size_t err_cap);
 
 #endif

@@ -3,6 +3,7 @@
 #include "regression_support.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <yyjson.h>
 static int browse_calls, rss_calls;
 static void candidates(MediaList *l) {
@@ -36,11 +37,23 @@ static bool fake_next(CURL *c,const char *id,const char *cont,MediaItem *d,
 }
 static bool fake_get(CURL *c,const char *url,size_t max,HttpResponse *r) {
     (void)c;(void)max;assert(strstr(url,"/feeds/videos.xml?"));rss_calls++;
+    if (strstr(url,"=UCoffline")) { *r=(HttpResponse){0}; return false; }
+    if (strstr(url,"=UCmissing")) { *r=(HttpResponse){.status_code=200}; return true; }
     const char *xml="<feed><entry><yt:videoId>rss-short</yt:videoId><title>Unknown</title></entry></feed>";
-    *r=(HttpResponse){.status_code=200,.data=tt_strdup(xml),.len=strlen(xml)};return true;
+    if (strstr(url,"=UCinvalid")) xml="upstream error";
+    if (strstr(url,"=UCempty")) xml="<feed xmlns='http://www.w3.org/2005/Atom'></feed>";
+    *r=(HttpResponse){.status_code=strstr(url,"=UCfail")?503:200,.data=tt_strdup(xml),.len=strlen(xml)};
+    return true;
 }
 void http_response_free(HttpResponse *r){free(r->data);}
-bool http_pool_should_cancel(HttpPool *p,uint64_t g){(void)p;(void)g;return false;}
+struct HttpPool { size_t remaining; };
+bool http_pool_should_cancel(HttpPool *p,uint64_t g){
+    (void)g;
+    if (!p) return false;
+    if (!p->remaining) return true;
+    p->remaining--;
+    return false;
+}
 bool http_pool_should_cancel_detail(HttpPool *p,uint64_t g){(void)p;(void)g;return false;}
 void http_pool_post_progress(HttpPool *p,HttpJobType t,uint64_t g,const char *m){(void)p;(void)t;(void)g;(void)m;}
 #define innertube_browse fake_browse
@@ -60,18 +73,21 @@ bool http_pool_submit(HttpPool *p,HttpJobType t,uint64_t g,void *a,HttpWorkFn f,
 }
 void http_pool_set_active_gen(HttpPool *p,uint64_t g){(void)p;(void)g;}
 void http_pool_set_active_detail_gen(HttpPool *p,uint64_t g){(void)p;(void)g;}
-struct UiState {MediaList list;};
+struct UiState {MediaList list; char error[256], status[256]; bool busy;};
 void ui_set_list(UiState *u,MediaList *l,bool append){assert(!append);media_list_free(&u->list);u->list=*l;media_list_init(l);}
 MediaList *ui_get_list(UiState *u){return &u->list;}
+const MediaItem *ui_get_selected_item(const UiState *u){(void)u;return NULL;}
 ssize_t ui_get_selected_index(const UiState *u){(void)u;return -1;}
 double ui_get_list_scroll(const UiState *u){(void)u;return 0;}
-void ui_set_busy(UiState *u,bool b){(void)u;(void)b;}
-void ui_set_error(UiState *u,const char *s){(void)u;(void)s;}
+void ui_set_busy(UiState *u,bool b){u->busy=b;}
+void ui_set_error(UiState *u,const char *s){snprintf(u->error,sizeof(u->error),"%s",s?s:"");}
 void ui_set_playback_notice(UiState *u, const char *s) {(void)u;(void)s;}
 void ui_set_now_playing(UiState *u, uint64_t session, const char *id, const char *title) {
     (void)u; (void)session; (void)id; (void)title;
 }
-void ui_set_status(UiState *u,const char *fmt,...){(void)u;(void)fmt;}
+void ui_set_status(UiState *u,const char *fmt,...){
+    va_list ap;va_start(ap,fmt);vsnprintf(u->status,sizeof(u->status),fmt,ap);va_end(ap);
+}
 void ui_set_nav_state(UiState *u,UiViewKind k,bool b){(void)u;(void)k;(void)b;}
 void ui_set_channel_tabs(UiState *u,bool a,ChannelTab t,ChannelSort s){(void)u;(void)a;(void)t;(void)s;}
 SearchFilter ui_get_filter(const UiState *u) {(void)u;return (SearchFilter){0};}
@@ -91,12 +107,15 @@ bool http_post_json(CURL *c,const char *url,const char *body,const char *const *
     yyjson_val *root=yyjson_doc_get_root(doc);
     const char *id=yyjson_get_str(yyjson_obj_get(root,"browseId"));
     const char *params=yyjson_get_str(yyjson_obj_get(root,"params"));
-    assert(id && (!strcmp(id,"UCtest") || !strcmp(id,"VLUCtest")));
+    assert(id && (!strncmp(id,"UC",2) || !strncmp(id,"VL",2)));
     bool streams=params && !strcmp(params,INNERTUBE_CHAN_STREAMS_PARAMS);
     if(!strncmp(id,"UC",2))assert(streams || (params && !strcmp(params,INNERTUBE_CHAN_VIDEOS_PARAMS)));
     const char *json=streams ? "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"live\",\"title\":{\"simpleText\":\"live\"},\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_LIVE_NOW\"}}]}}]}}]}}}}]}}}" : "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"short\",\"title\":{\"simpleText\":\"short\"},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\"}}]}},{\"videoRenderer\":{\"videoId\":\"member\",\"title\":{\"simpleText\":\"member\"},\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_MEMBERS_ONLY\"}}]}},{\"videoRenderer\":{\"videoId\":\"normal\",\"title\":{\"simpleText\":\"normal\"}}},{\"videoRenderer\":{\"videoId\":\"old\",\"title\":{\"simpleText\":\"old\"}}}]}}]}}}}]}}}";
     ++browse_calls;
-    *r=(HttpResponse){.status_code=200,.data=tt_strdup(json),.len=strlen(json)};
+    bool failed = !strcmp(id,"UCfail") || !strcmp(id,"VLfail") ||
+                  (streams && !strcmp(id,"UCvideosOnly")) || (!streams && !strcmp(id,"UCstreamsOnly"));
+    if (!strcmp(id,"VLempty")) json="{\"contents\":{}}";
+    *r=(HttpResponse){.status_code=failed?503:200,.data=tt_strdup(json),.len=strlen(json)};
     yyjson_doc_free(doc);assert(r->data);return true;
 }
 
@@ -161,12 +180,92 @@ int main(void){
         ListJobRes *res=run_feed_job(NULL,&fr,1,NULL);assert(res->ok);
         /* Verify parser-backed Feed order/caps; epoch age filtering is checked below. */
         free_list_res(res);MediaList l={0};char err[64]={0};
-        assert(innertube_fetch_feed(NULL,&a.favs,true,playlist?1:2,100,1050,true,true,&l,NULL,0,err,sizeof(err)));
+        FeedFetchSummary summary;
+        assert(innertube_fetch_feed(NULL,&a.favs,true,playlist?1:2,100,1050,true,true,&l,&summary,NULL,0,err,sizeof(err)));
+        assert(summary.total==1 && summary.complete==1 && !summary.partial && !summary.failed && !summary.cancelled);
         assert(l.count==(playlist?1:2));
         assert(!strcmp(l.items[0].id,playlist?"normal":"live"));
         if(!playlist)assert(!strcmp(l.items[1].id,"normal"));
         media_list_free(&l);
     }
+    /* A failed RSS favorite does not discard a successful source or its items. */
+    FavoriteList outcomes={0};FavoriteItem outcome={.kind=ITEM_CHANNEL};
+    snprintf(outcome.id,sizeof(outcome.id),"UCtest");assert(favlist_add(&outcomes,&outcome));
+    snprintf(outcome.id,sizeof(outcome.id),"UCoffline");assert(favlist_add(&outcomes,&outcome));
+    MediaList outcome_list={0};FeedFetchSummary summary;char outcome_err[256]={0};
+    assert(innertube_fetch_feed(NULL,&outcomes,true,10,0,1050,false,false,
+                                &outcome_list,&summary,NULL,0,outcome_err,sizeof(outcome_err)));
+    assert(summary.total==2 && summary.complete==1 && summary.partial==0 && summary.failed==1);
+    assert(outcome_list.count==1 && !strcmp(outcome_list.items[0].id,"rss-short"));
+    AppState result_app={.ui=&u,.list_gen=7,.view_mode=MODE_FEED,.has_view=true};
+    HttpResult result={.job_type=JOB_FEED,.request_gen=7,.data=NULL};
+    ListJobRes result_data={.ok=true,.list=outcome_list,.feed=summary};result.data=&result_data;
+    handle_list_job_result(&result_app,&result);
+    assert(u.list.count==1 && strstr(u.status,"1 complete, 0 partial, 1 failed"));
+    assert(strstr(u.error,"Some subscription feed sources"));
+    media_list_free(&u.list);media_list_init(&u.list);media_list_free(&result_data.list);
+    favlist_free(&outcomes);
+
+    /* One successful channel request is partial, retaining its successful items. */
+    for(int fail=0;fail<2;fail++) {
+        FavoriteList one={0};outcome=(FavoriteItem){.kind=ITEM_CHANNEL};
+        snprintf(outcome.id,sizeof(outcome.id),"%s",fail?"UCstreamsOnly":"UCvideosOnly");
+        assert(favlist_add(&one,&outcome));outcome_list=(MediaList){0};
+        assert(innertube_fetch_feed(NULL,&one,false,10,0,1050,false,false,&outcome_list,
+                                    &summary,NULL,0,outcome_err,sizeof(outcome_err)));
+        assert(summary.complete==0 && summary.partial==1 && summary.failed==0);
+        assert(outcome_list.count>0);
+        media_list_free(&outcome_list);favlist_free(&one);
+    }
+    /* Total failure is an error; a parseable empty result is a successful empty feed. */
+    for(int empty=0;empty<2;empty++) {
+        FavoriteList one={0};outcome=(FavoriteItem){.kind=empty?ITEM_PLAYLIST:ITEM_CHANNEL};
+        snprintf(outcome.id,sizeof(outcome.id),"%s",empty?"VLempty":"UCfail");
+        assert(favlist_add(&one,&outcome));outcome_list=(MediaList){0};
+        bool ok=innertube_fetch_feed(NULL,&one,false,10,0,1050,false,false,&outcome_list,
+                                     &summary,NULL,0,outcome_err,sizeof(outcome_err));
+        assert(ok==(bool)empty);
+        assert(summary.complete==(size_t)empty && summary.failed==(size_t)!empty);
+        if(empty)assert(outcome_list.count==0);
+        else assert(outcome_err[0]);
+        media_list_free(&outcome_list);favlist_free(&one);
+    }
+    /* RSS must distinguish an empty Atom document from an upstream error page. */
+    for(int empty=0;empty<2;empty++) {
+        FavoriteList one={0};outcome=(FavoriteItem){.kind=ITEM_CHANNEL};
+        snprintf(outcome.id,sizeof(outcome.id),"%s",empty?"UCempty":"UCinvalid");
+        assert(favlist_add(&one,&outcome));outcome_list=(MediaList){0};
+        bool ok=innertube_fetch_feed(NULL,&one,true,10,0,1050,false,false,&outcome_list,
+                                     &summary,NULL,0,outcome_err,sizeof(outcome_err));
+        assert(ok==(bool)empty && summary.complete==(size_t)empty && summary.failed==(size_t)!empty);
+        if(empty)assert(outcome_list.count==0);
+        media_list_free(&outcome_list);favlist_free(&one);
+    }
+    /* Total failures take the error state without claiming a successful load. */
+    FavoriteList failed_favs={0};outcome=(FavoriteItem){.kind=ITEM_CHANNEL};
+    snprintf(outcome.id,sizeof(outcome.id),"UCoffline");assert(favlist_add(&failed_favs,&outcome));
+    outcome_list=(MediaList){0};
+    bool fetch_ok=innertube_fetch_feed(NULL,&failed_favs,true,10,0,1050,false,false,
+                                       &outcome_list,&summary,NULL,0,outcome_err,sizeof(outcome_err));
+    assert(!fetch_ok && summary.failed==1 && outcome_err[0]);
+    result_app=(AppState){.ui=&u,.list_gen=8,.view_mode=MODE_FEED,.has_view=true,
+                         .last_heading="Subscription Feed"};
+    result_data=(ListJobRes){.ok=false,.feed=summary};snprintf(result_data.error,sizeof(result_data.error),"%s",outcome_err);
+    result=(HttpResult){.job_type=JOB_FEED,.request_gen=8,.data=&result_data};
+    handle_list_job_result(&result_app,&result);
+    assert(!strstr(u.status,"Loaded 0 items") && u.error[0] && !u.list.count);
+    media_list_free(&outcome_list);media_list_free(&u.list);favlist_free(&failed_favs);
+    u.error[0]=u.status[0]='\0';
+    /* Cancellation counts only completed favorites and is kept out of UI failures. */
+    FavoriteList cancelled={0};outcome=(FavoriteItem){.kind=ITEM_CHANNEL};
+    snprintf(outcome.id,sizeof(outcome.id),"UCtest");assert(favlist_add(&cancelled,&outcome));
+    snprintf(outcome.id,sizeof(outcome.id),"UCoffline");assert(favlist_add(&cancelled,&outcome));
+    outcome_list=(MediaList){0};struct HttpPool pool={.remaining=1};
+    assert(!innertube_fetch_feed(NULL,&cancelled,true,10,0,1050,false,false,&outcome_list,
+                                 &summary,&pool,1,outcome_err,sizeof(outcome_err)));
+    assert(summary.cancelled && summary.total==2 && summary.complete==1 && !summary.partial && !summary.failed);
+    media_list_free(&outcome_list);favlist_free(&cancelled);
+
     MediaList age={0};candidates(&age);
     innertube_filter_and_sort_feed(&age,1050,100);
     assert(age.count==3);

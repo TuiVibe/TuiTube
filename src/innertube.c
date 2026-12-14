@@ -1869,7 +1869,14 @@ static char *extract_xml_attr(const char *block, const char *block_end,
 
 bool innertube_parse_rss_xml(const char *xml, size_t xml_len, MediaList *out_list, int max_items) {
     if (!xml || xml_len == 0 || !out_list) return false;
-    const char *cursor = xml;
+    /* An error page or truncated response is not an empty Atom feed. */
+    const char *feed = strstr(xml, "<feed");
+    if (!feed || !strchr(" \t\r\n>/", feed[5])) return false;
+    const char *start = strchr(feed, '>');
+    if (!start) return false;
+    if (start[-1] == '/') return true;
+    const char *cursor = start + 1;
+    if (!strstr(cursor, "</feed>")) return false;
     int added = 0;
 
     while (max_items <= 0 || added < max_items) {
@@ -2607,14 +2614,18 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
 bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                           int max_per_channel, int64_t max_age_sec, int64_t now_epoch,
                           bool hide_members_only, bool hide_shorts, MediaList *out_list,
-                          HttpPool *pool, uint64_t gen,
+                          FeedFetchSummary *summary, HttpPool *pool, uint64_t gen,
                           char *err_buf, size_t err_cap) {
-    if (!favs || !out_list) return false;
+    if (!favs || !out_list || !summary) return false;
+    *summary = (FeedFetchSummary){.total = favs->count};
+    if (err_buf && err_cap) err_buf[0] = '\0';
     if (hide_shorts) use_rss = false;
     out_list->heading = tt_strdup("Feed");
 
     for (size_t i = 0; i < favs->count; i++) {
         if (pool && http_pool_should_cancel(pool, gen)) {
+            summary->cancelled = true;
+            if (err_buf && err_cap) err_buf[0] = '\0';
             return false;
         }
         if (pool) {
@@ -2624,6 +2635,7 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
         }
 
         const FavoriteItem *fav = &favs->items[i];
+        bool complete = false, partial = false;
         if (use_rss) {
             char url[256];
             if (fav->kind == ITEM_CHANNEL && strncmp(fav->id, "UC", 2) == 0) {
@@ -2637,11 +2649,13 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
             if (http_get(curl, url, INNERTUBE_MAX_JSON, &resp)) {
                 if (resp.status_code >= 200 && resp.status_code < 300 && resp.data) {
                     int limit = (max_per_channel > 0 && max_per_channel <= 15) ? max_per_channel : 15;
-                    innertube_parse_rss_xml(resp.data, resp.len, out_list, limit);
+                    complete = innertube_parse_rss_xml(resp.data, resp.len, out_list, limit);
                 }
                 http_response_free(&resp);
             }
         } else {
+            /* A previous error can trigger a playlist fallback on an empty result. */
+            if (err_buf && err_cap) err_buf[0] = '\0';
             MediaList ch_list;
             media_list_init(&ch_list);
             if (fav->kind == ITEM_CHANNEL) {
@@ -2652,6 +2666,8 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                                                NULL, &ch_list, err_buf, err_cap);
                 bool stm_ok = innertube_browse(curl, fav->id, INNERTUBE_CHAN_STREAMS_PARAMS,
                                                NULL, &stm_list, stm_err, sizeof(stm_err));
+                complete = vid_ok && stm_ok;
+                partial = vid_ok != stm_ok;
                 if (hide_members_only) {
                     media_list_filter_members_only(&ch_list);
                     media_list_filter_members_only(&stm_list);
@@ -2694,7 +2710,8 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
                 } else {
                     snprintf(browse_id, sizeof(browse_id), "VL%s", fav->id);
                 }
-                if (innertube_browse(curl, browse_id, NULL, NULL, &ch_list, err_buf, err_cap)) {
+                complete = innertube_browse(curl, browse_id, NULL, NULL, &ch_list, err_buf, err_cap);
+                if (complete) {
                     if (hide_members_only) media_list_filter_members_only(&ch_list);
                     if (hide_shorts) media_list_filter_shorts(&ch_list);
                     size_t limit = (max_per_channel > 0) ? (size_t)max_per_channel : ch_list.count;
@@ -2706,8 +2723,18 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
             }
             media_list_free(&ch_list);
         }
+        if (complete) summary->complete++;
+        else if (partial) summary->partial++;
+        else summary->failed++;
     }
 
+    if (summary->total && summary->failed == summary->total) {
+        if (err_buf && err_cap && !err_buf[0]) {
+            snprintf(err_buf, err_cap, "Could not load any subscription feed sources");
+        }
+        return false;
+    }
+    if (err_buf && err_cap) err_buf[0] = '\0';
     innertube_filter_and_sort_feed(out_list, now_epoch, max_age_sec);
     return true;
 }

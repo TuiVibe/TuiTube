@@ -92,6 +92,7 @@ typedef struct {
     bool ok;
     bool append;
     MediaList list;
+    FeedFetchSummary feed;
     char error[256];
 } ListJobRes;
 
@@ -395,8 +396,8 @@ static void *run_feed_job(CURL *curl, void *arg, uint64_t gen, HttpPool *pool) {
     res->ok = innertube_fetch_feed(curl, &req->favs_copy, req->use_rss,
                                    req->max_per_ch, req->max_age_sec,
                                    (int64_t)time(NULL), req->hide_members_only,
-                                   req->hide_shorts,
-                                   &res->list, pool, gen, res->error, sizeof(res->error));
+                                   req->hide_shorts, &res->list, &res->feed,
+                                   pool, gen, res->error, sizeof(res->error));
     return res;
 }
 
@@ -2715,6 +2716,7 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
     if (res->request_gen != app->list_gen) return;
     if (!res->data) { request_failed(app); return; }
     ListJobRes *lr = res->data;
+    if (res->job_type == JOB_FEED && lr->feed.cancelled) return;
     app->browse_pending = false;
     ui_set_busy(app->ui, false);
     if (lr->ok) {
@@ -2735,7 +2737,14 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
             sync_selected_item_details(app);
         }
         enqueue_original_title_jobs_from(app, title_start);
-        ui_set_status(app->ui, "Loaded %zu items", ui_get_list(app->ui)->count);
+        size_t count = ui_get_list(app->ui)->count;
+        if (res->job_type == JOB_FEED && (lr->feed.partial || lr->feed.failed)) {
+            ui_set_error(app->ui, "Some subscription feed sources could not be fully loaded");
+            ui_set_status(app->ui, "Loaded %zu items · Sources: %zu complete, %zu partial, %zu failed",
+                          count, lr->feed.complete, lr->feed.partial, lr->feed.failed);
+        } else {
+            ui_set_status(app->ui, "Loaded %zu items", count);
+        }
     } else {
         const char *emsg = lr->error[0] ? lr->error : "Request failed";
         ui_set_loading_more(app->ui, false);
