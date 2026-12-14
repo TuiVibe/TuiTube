@@ -43,47 +43,35 @@ Use the UCRT64 shell on Windows. The Windows plugin consists of the loader
 `tuitube.dll`, payload `tuitube-plugin.dll`, and dependencies listed in
 `PLUGIN-DEPS.txt`; the loader alone is not a usable plugin bundle.
 
-**Plugin diagnostics.** `make debug` builds the standalone app. For a plugin
-with debug symbols and stderr logging, run this from the repository root.
-Each run uses a fresh profile and cache and loads one explicit plugin. On
-Windows, stage the runtime DLLs as in the [release workflow](.github/workflows/release.yml)
-and use `mpv.com` to preserve redirected stderr. Check mpv's own output for
-loader errors.
+Debug builds log to stderr; release builds do not. Run these targets from
+the repository root:
+
+| Command | Linux output | Windows output (UCRT64) |
+| --- | --- | --- |
+| `make debug` | `tuitube-debug` (ASan/UBSan) | `tuitube-debug.exe` |
+| `make plugin-debug` | `build/plugin-debug/tuitube.so` | Loader and payload in `build/win-plugin-debug/` |
+| `make plugin-debug-sanitize` | `build/plugin-debug-sanitize/tuitube.so` (ASan/UBSan) | Not supported |
+
+For an isolated Linux plugin run, build with `make plugin-debug`, then:
 
 ```bash
-make plugin-debug
 profile=$(mktemp -d)
-host=mpv
-plugin="$PWD/build/plugin-debug/tuitube.so"
-if [ "${MSYSTEM:-}" = UCRT64 ]; then
-  dir="$PWD/build/win-plugin-debug"
-  ldd "$dir/tuitube.dll" "$dir/tuitube-plugin.dll" | \
-    awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r cp -t "$dir/"
-  host=mpv.com
-  plugin=$(cygpath -am "$dir/tuitube.dll")
-  profile=$(cygpath -am "$profile")
-fi
 XDG_CONFIG_HOME="$profile" XDG_CACHE_HOME="$profile/cache" \
-  "$host" --no-config --load-scripts=no --idle=yes --force-window=yes \
-  --script="$plugin" --script-opts="tuitube-config_dir=$profile" 2>"$profile/plugin.log"
-```
-
-For Linux ASan/UBSan, preload the runtime from the same GCC used to build
-the plugin. If preloading is unavailable, use a matching sanitizer-enabled mpv.
-
-```bash
-make plugin-debug-sanitize
-profile=$(mktemp -d)
-asan=$(gcc -print-file-name=libasan.so)
-test "${asan#/}" != "$asan" && test -f "$asan" && \
-  LD_PRELOAD="$asan${LD_PRELOAD:+:$LD_PRELOAD}" \
-  ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-  XDG_CONFIG_HOME="$profile" XDG_CACHE_HOME="$profile/cache" \
   mpv --no-config --load-scripts=no --idle=yes --force-window=yes \
-  --script="$PWD/build/plugin-debug-sanitize/tuitube.so" \
+  --script="$PWD/build/plugin-debug/tuitube.so" \
   --script-opts="tuitube-config_dir=$profile" 2>"$profile/plugin.log"
 ```
+
+On Windows, keep the debug loader, payload and runtime DLLs together; stage
+dependencies as in the [release workflow](.github/workflows/release.yml).
+Use `mpv.com` with stderr redirected, select the debug `tuitube.dll` with
+`--script`, and convert plugin and temporary profile paths with `cygpath -am`.
+Check captured stderr for loader errors before testing.
+
+For the sanitized plugin, select its output path and use a matching
+sanitizer-enabled mpv or preload the build compiler's ASan runtime for that
+command only. With GCC, resolve `gcc -print-file-name=libasan.so`, verify it
+is an existing absolute path, and place it first in `LD_PRELOAD`.
 
 ## Before Opening a Pull Request
 

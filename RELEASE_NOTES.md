@@ -10,11 +10,21 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.2.2
+
+- **More reliable subscriptions.** Partial feed results are retained and reported when some channel requests fail.
+- **Autoplay recovery.** When YouTube repeats a video already played in the session, TuiTube tries an eligible unplayed recommendation.
+- **Smoother result scrolling.** Scrolling follows result row height for more consistent movement.
+- **Debug diagnostics.** Optional debug builds record troubleshooting details for the standalone app and mpv plugin. Release builds remain quiet.
+
 ### What's New in v0.2.1
 
 - **Channel browsing.** Search a channel’s videos, sort by newest, oldest, or most popular, and browse its playlists.
+- **Updated shortcuts.** `Ctrl+F` now opens search. Use `Ctrl+1`, `Ctrl+2`, and `Ctrl+3` for Feed, Favorites, and History. Press `F1` for the full list.
+- **Clearer results.** Channel avatars are more reliable, and watched videos and the **PLAYING** badge are easier to read.
 - **Feed settings.** Choose RSS or YouTube as your subscription feed source in Settings.
-- **Easier setup.** The installer now offers Deno to help yt-dlp handle YouTube playback challenges.
+- **Performance and fixes.** TuiTube reuses text layouts and now applies custom font families and numeric settings correctly.
+- **Easier setup.** Clearer installer prompts and summaries include an option to install Deno to help yt-dlp solve YouTube challenges.
 
 ### What's New in v0.2.0
 
