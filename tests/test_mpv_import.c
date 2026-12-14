@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sanitizer/common_interface_defs.h>
 #include <yyjson.h>
 bool fake_next(CURL *, const char *, const char *, MediaItem *, MediaList *, char *, size_t);
 bool fake_original(CURL *, const char *, char *, size_t, char **);
@@ -936,20 +937,91 @@ static void test_queue_restore_and_cleanup(void) {
 }
 
 static bool capture_host_load, host_format_seen, host_slang_seen;
+static int host_load_result, host_replaces, host_appends;
+
+/* Keep fatal sanitizer reports on the original stderr during capture. */
+static int saved_stderr;
+static FILE *capture_mpv_records(void) {
+    FILE *file = tmpfile();
+    assert(file && fflush(stderr) == 0);
+    saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0);
+    __sanitizer_set_report_fd((void *)(intptr_t)saved_stderr);
+    assert(dup2(fileno(file), STDERR_FILENO) >= 0);
+    return file;
+}
+
+static void check_mpv_records(FILE *file, const char *const expected[], size_t count) {
+    int flush_result = fflush(stderr);
+    int restored = dup2(saved_stderr, STDERR_FILENO);
+    __sanitizer_set_report_fd((void *)(intptr_t)STDERR_FILENO);
+    assert(restored >= 0 && flush_result == 0);
+    assert(close(saved_stderr) == 0);
+#ifndef TT_DIAGNOSTICS
+    count = 0;
+#endif
+    rewind(file);
+    char line[1024];
+    size_t seen = 0;
+    while (fgets(line, sizeof(line), file)) {
+        assert(!strstr(line, "host0000001") && !strstr(line, "PrivateTitle"));
+        assert(!strstr(line, "ja,en") && !strstr(line, "PrivateError"));
+        if (!strstr(line, "] mpv.")) continue;
+        const char *record = strchr(line, '[');
+        assert(record && seen < count && !strcmp(record, expected[seen]));
+        ++seen;
+    }
+    assert(!ferror(file) && seen == count);
+    assert(fclose(file) == 0);
+}
+
 static void test_host_config_inheritance(void) {
     char directory[PATH_MAX];regression_temp_dir(directory,sizeof(directory));
     char *file=tt_path_join(directory,"tuitube.json");
     const char *inputs[]={"{}","{\"video_format\":\"\",\"sub_language\":\"\"}",
         "{\"video_format\":\"720p\",\"sub_language\":\"ja,en\"}"};
-    MediaItem item={.kind=ITEM_VIDEO,.id="host0000001",.title="Host"};
+    MediaItem item={.kind=ITEM_VIDEO,.id="host0000001",.title="PrivateTitle"};
     WaylandApp wl={.mpv=(mpv_handle *)1};char error[256];
     for(size_t i=0;i<3;i++) {
         assert(tt_write_file_atomic(file,inputs[i],strlen(inputs[i])));
         TuiTubeConfig cfg;assert(config_load(&cfg,directory));
         capture_host_load=true;host_format_seen=host_slang_seen=false;
-        assert(mpv_host_advance(&wl,&cfg,&item,error,sizeof(error)));
+        FILE *log = capture_mpv_records();
+        bool loaded = mpv_host_advance(&wl,&cfg,&item,error,sizeof(error));
+        const char *accepted[] = {"[INFO] mpv.load.accepted mode=replace\n"};
+        check_mpv_records(log, accepted, 1);
+        assert(loaded && host_replaces == 1 && !host_appends);
+        assert(host_format_seen==(i==2) && host_slang_seen==(i==2));
+        host_replaces = 0;
+        if (i == 2) {
+            PlayerQueueCommand cmd = {PLAYER_QUEUE_APPEND,entry,entry,&item,NULL};
+            MediaItem invalid = {.kind=ITEM_PLAYLIST,.id="VL"};
+            char missing[256], bad_item[256];
+            log = capture_mpv_records();
+            host_load_result = 1;
+            int appended = host_queue(&wl, &cfg, &cmd);
+            bool empty = mpv_host_advance(&wl, &cfg, NULL, missing, sizeof(missing));
+            bool bad = mpv_host_advance(&wl, &cfg, &invalid, bad_item, sizeof(bad_item));
+            host_load_result = -17;
+            bool replaced = mpv_host_advance(&wl, &cfg, &item, error, sizeof(error));
+            int rejected = host_queue(&wl, &cfg, &cmd);
+            host_load_result = 0;
+            const char *records[] = {
+                "[INFO] mpv.load.accepted mode=append\n",
+                "[WARN] mpv.load.failed mode=replace reason=invalid_input\n",
+                "[WARN] mpv.load.failed mode=replace reason=invalid_item\n",
+                "[WARN] mpv.load.failed mode=replace reason=command error=-17\n",
+                "[WARN] mpv.load.failed mode=append reason=command error=-17\n",
+            };
+            check_mpv_records(log, records, sizeof(records)/sizeof(records[0]));
+            assert(appended == 1 && rejected == -1 && !replaced);
+            assert(host_replaces == 1 && host_appends == 2);
+            assert(!empty && !strcmp(missing, "No video selected"));
+            assert(!bad && !strcmp(bad_item, "Invalid item"));
+            assert(!strcmp(error, "mpv loadfile failed: PrivateError"));
+        }
         capture_host_load=false;
-        assert(host_format_seen==(i==2) && host_slang_seen==(i==2));config_free(&cfg);
+        config_free(&cfg);
     }
     assert(unlink(file)==0);free(file);regression_remove_dir(directory);
 }
@@ -1057,7 +1129,11 @@ int main(int argc, char **argv) {
     entry++;event(&wl,MPV_EVENT_FILE_LOADED);assert(request);finish(&a);a.playback=NULL;
     /* Overflow retires in-flight work, then reconciles the loaded snapshot. */
     entry++;event(&wl,MPV_EVENT_FILE_LOADED);HttpResult overflow=fetch();
-    event(&wl,MPV_EVENT_QUEUE_OVERFLOW);assert(request);finish(&a);
+    FILE *log = capture_mpv_records();
+    event(&wl,MPV_EVENT_QUEUE_OVERFLOW);
+    const char *overflow_records[] = {"[WARN] mpv.queue.overflow source=host\n"};
+    check_mpv_records(log, overflow_records, 1);
+    assert(request);finish(&a);
     int overflow_watched=ui.watched;handle_next_job_result(&a,&overflow);
     http_result_free(&overflow);assert(ui.watched==overflow_watched);
     /* Out-of-order completion and a local transition before its events drain. */
@@ -1128,10 +1204,15 @@ int mpv_set_property(mpv_handle *m,const char *n,mpv_format f,void *v) {
 }
 int mpv_command(mpv_handle *m,const char **a) {(void)m;(void)a;assert(false);return -1;}
 unsigned long mpv_client_api_version(void) {assert(capture_host_load);return MPV_MAKE_VERSION(2,3);}
-const char *mpv_error_string(int error) {(void)error;assert(false);return "Unexpected load";}
+const char *mpv_error_string(int error) {assert(error == -17);return "PrivateError";}
 int mpv_command_node(mpv_handle *m,mpv_node *args,mpv_node *result) {
     (void)m;(void)result;assert(capture_host_load);
     assert(args->format==MPV_FORMAT_NODE_ARRAY && args->u.list->num==5);
+    assert(!strcmp(args->u.list->values[0].u.string, "loadfile"));
+    const char *mode = args->u.list->values[2].u.string;
+    if (!strcmp(mode, "append")) ++host_appends;
+    else if (!strcmp(mode, "replace")) ++host_replaces;
+    else assert(false);
     mpv_node_list *opts=args->u.list->values[4].u.list;
     for(int i=0;i<opts->num;i++) {
         if(!strcmp(opts->keys[i],"ytdl-format")) {
@@ -1141,7 +1222,7 @@ int mpv_command_node(mpv_handle *m,mpv_node *args,mpv_node *result) {
             host_slang_seen=true;assert(!strcmp(opts->values[i].u.string,"ja,en"));
         }
     }
-    return 0;
+    return host_load_result;
 }
 int mpv_observe_property(mpv_handle *m,uint64_t u,const char *n,mpv_format f) {
     (void)m;(void)u;(void)n;(void)f;return 0;

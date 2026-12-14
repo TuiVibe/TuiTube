@@ -1,4 +1,5 @@
 #include "app.h"
+#include "diagnostics.h"
 #include "http.h"
 #include "player.h"
 #include "ui.h"
@@ -413,18 +414,29 @@ int main(int argc, char **argv) {
     }
 
 #ifdef _WIN32
+#ifdef TT_DIAGNOSTICS
+    attach_parent_console();
+    const char *host = "win32";
+#endif
+    TT_DIAG("INFO", "app", "startup", "version=%s platform=windows build=debug", TT_VERSION);
     tt_win32_refresh_path();
 #else
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_stop_sig);
     signal(SIGTERM, handle_stop_sig);
+#ifdef TT_DIAGNOSTICS
+    const char *host = "wayland";
+#endif
+    TT_DIAG("INFO", "app", "startup", "version=%s platform=linux build=debug", TT_VERSION);
 #endif
     player_install_sigchld_handler();
 
     if (!http_global_init()) {
+        TT_DIAG("ERROR", "app", "startup.failed", "stage=libcurl_init");
         fprintf(stderr, "Failed to initialize libcurl\n");
         return 1;
     }
+    TT_DIAG("INFO", "app", "startup.complete", "stage=libcurl_init");
 
     AppState app = {0};
 
@@ -442,17 +454,21 @@ int main(int argc, char **argv) {
     char err[256] = {0};
     WaylandApp *wl = wayland_create(1024, 640, "TuiTube", &wl_cbs, &app, err, sizeof(err));
     if (!wl) {
+        TT_DIAG("ERROR", "app", "startup.failed", "stage=host_create host=%s", host);
         fprintf(stderr, "Error: %s\n", err[0] ? err : "Failed to initialize Wayland");
         http_global_cleanup();
         return 1;
     }
+    TT_DIAG("INFO", "app", "startup.complete", "stage=host_create host=%s", host);
 
     if (!app_init(&app, cli_config_dir, wl, standalone_play_video, NULL, NULL)) {
+        TT_DIAG("ERROR", "app", "startup.failed", "stage=application_config_init");
         fprintf(stderr, "Error: failed to initialize application\n");
         wayland_destroy(wl);
         http_global_cleanup();
         return 1;
     }
+    TT_DIAG("INFO", "app", "startup.complete", "stage=application_config_init");
 
 #ifdef _WIN32
     void *notify_handle = app_notify_handle(&app);
@@ -464,7 +480,10 @@ int main(int argc, char **argv) {
         wayland_render_if_needed(wl);
         bool extra_ready = false;
         int pr = win32_poll_once(wl, notify_handle, timeout, &extra_ready);
-        if (pr < 0) break;
+        if (pr < 0) {
+            TT_DIAG("WARN", "app", "poll.failed", "host=%s", host);
+            break;
+        }
         if (extra_ready) {
             app_process_async_results(&app);
         }
@@ -480,7 +499,10 @@ int main(int argc, char **argv) {
         wayland_render_if_needed(wl);
         bool extra_ready = false;
         int pr = wayland_poll_once(wl, notify_fd, timeout, &extra_ready);
-        if (pr < 0) break;
+        if (pr < 0) {
+            TT_DIAG("WARN", "app", "poll.failed", "host=%s", host);
+            break;
+        }
         if (extra_ready) {
             app_process_async_results(&app);
         }
@@ -489,7 +511,9 @@ int main(int argc, char **argv) {
 #endif
 
     app_destroy(&app);
+    TT_DIAG("INFO", "app", "shutdown", "stage=application_destroyed");
     wayland_destroy(wl);
     http_global_cleanup();
+    TT_DIAG("INFO", "app", "shutdown", "stage=complete");
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "app.h"
+#include "diagnostics.h"
 #include "player.h"
 #include "sponsorblock.h"
 #include "util.h"
@@ -503,6 +504,8 @@ static void enqueue_original_title_jobs_from(AppState *app, size_t start) {
 }
 
 static void request_failed(AppState *app) {
+    TT_DIAG("WARN", "app", "request.failed", "list_gen=%llu detail_gen=%llu",
+            (unsigned long long)app->list_gen, (unsigned long long)app->detail_gen);
     app->browse_pending = false;
     ui_set_busy(app->ui, false);
     ui_set_loading_more(app->ui, false);
@@ -1502,6 +1505,7 @@ static void handle_sponsorblock_result(AppState *app, HttpResult *result) {
         play->sponsor_done = !play->sponsor_segments || !play->sponsor_segments->count;
         return;
     }
+    TT_DIAG_JOB("INFO", "result.discarded", result->job_type, result->request_gen, "stale_sponsor_generation");
 }
 
 void app_skip_sponsor(AppState *app) {
@@ -1678,14 +1682,23 @@ static void handle_autoplay_result(AppState *app, const HttpResult *res) {
         if (play->generation != res->request_gen || !play->pending) continue;
         play->pending = false;
         const MediaItem *next = res->data;
-        if (!next) return;
-        for (size_t i = 0; i < play->visited_count; i++) {
-            if (strcmp(play->visited[i], next->id) == 0) return;
+        if (!next) {
+            TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "empty_autoplay_result");
+            return;
         }
-        if (!media_item_copy(&play->successor, next))
+        for (size_t i = 0; i < play->visited_count; i++) {
+            if (strcmp(play->visited[i], next->id) == 0) {
+                TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "duplicate_autoplay_item");
+                return;
+            }
+        }
+        if (!media_item_copy(&play->successor, next)) {
             media_item_free_fields(&play->successor);
+            TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "copy_failed");
+        }
         return;
     }
+    TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_playback_generation");
 }
 
 static bool queue_command(AppState *app, AppPlayback *play, PlayerQueueAction action,
@@ -2558,6 +2571,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
 
     nav_stack_init(&app->nav_stack);
     if (!config_load_from(&app->cfg, cli_config_dir, override_config_file)) {
+        TT_DIAG("WARN", "app", "config.fallback", "reason=parse_failed");
         fprintf(stderr, "Warning: failed to parse config file, using defaults\n");
     }
     innertube_set_locale(app->cfg.resolved_hl, app->cfg.resolved_gl);
@@ -2586,6 +2600,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
     app->thumbs = thumb_cache_create(app->cfg.cache_dir);
     app->pool = http_pool_create(4);
     if (!app->thumbs || !app->pool) {
+        TT_DIAG("ERROR", "app", "init.failed", "stage=%s", !app->thumbs ? "thumbnail_cache" : "worker_pool");
         app_destroy(app);
         return false;
     }
@@ -2623,6 +2638,7 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
 
     app->ui = ui_create(&app->cfg, app->wl, app->thumbs, &app->favs, &app->history, &ui_cbs, app);
     if (!app->ui) {
+        TT_DIAG("ERROR", "app", "init.failed", "stage=ui");
         app_destroy(app);
         return false;
     }
@@ -2713,10 +2729,18 @@ void *app_notify_handle(const AppState *app) {
 }
 
 static void handle_list_job_result(AppState *app, const HttpResult *res) {
-    if (res->request_gen != app->list_gen) return;
+    if (res->request_gen != app->list_gen) {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_generation");
+        return;
+    }
     if (!res->data) { request_failed(app); return; }
     ListJobRes *lr = res->data;
-    if (res->job_type == JOB_FEED && lr->feed.cancelled) return;
+    if (res->job_type == JOB_FEED && lr->feed.cancelled) {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "cancelled");
+        return;
+    }
+    TT_DIAG_JOB(lr->ok ? "INFO" : "WARN", lr->ok ? "request.completed" : "request.failed",
+                res->job_type, res->request_gen, NULL);
     app->browse_pending = false;
     ui_set_busy(app->ui, false);
     if (lr->ok) {
@@ -2739,6 +2763,8 @@ static void handle_list_job_result(AppState *app, const HttpResult *res) {
         enqueue_original_title_jobs_from(app, title_start);
         size_t count = ui_get_list(app->ui)->count;
         if (res->job_type == JOB_FEED && (lr->feed.partial || lr->feed.failed)) {
+            TT_DIAG("WARN", "app", "feed.partial", "gen=%llu complete=%zu partial=%zu failed=%zu",
+                    (unsigned long long)res->request_gen, lr->feed.complete, lr->feed.partial, lr->feed.failed);
             ui_set_error(app->ui, "Some subscription feed sources could not be fully loaded");
             ui_set_status(app->ui, "Loaded %zu items · Sources: %zu complete, %zu partial, %zu failed",
                           count, lr->feed.complete, lr->feed.partial, lr->feed.failed);
@@ -2764,6 +2790,8 @@ static void handle_original_title_result(AppState *app, const HttpResult *res) {
     OriginalTitleJobRes *ot = res->data;
     if (!ot || !ot->ok || res->request_gen != app->list_gen ||
         !ot->video_id[0] || !ot->title[0]) {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen,
+                    res->request_gen != app->list_gen ? "stale_generation" : "missing_title");
         return;
     }
     bool applied = false;
@@ -2795,19 +2823,29 @@ static void apply_next_job_result(AppState *app, const HttpResult *res) {
     NextJobRes *nr = res->data;
     bool followed = res->job_type == JOB_NEXT && app->follow_pending &&
         res->request_gen == app->follow_list_gen;
-    if (nr && nr->follow_session && !followed) return;
+    if (nr && nr->follow_session && !followed) {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_follow_session");
+        return;
+    }
     if (followed) {
         AppPlayback *play = follow_find(app, app->follow_session);
         if (res->request_gen != app->list_gen || app->detail_gen != app->follow_detail_gen ||
             !play || play->entry != app->follow_entry ||
             strcmp(play->current.id, app->follow_video_id) ||
-            !follow_route_matches(app, play->current.id)) return;
+            !follow_route_matches(app, play->current.id)) {
+            TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_follow_state");
+            return;
+        }
         if (nr && (nr->follow_session != app->follow_session ||
             nr->follow_epoch != app->follow_epoch || nr->follow_detail_gen != app->detail_gen ||
-            nr->host_entry != play->entry || strcmp(nr->host_video_id, play->current.id))) return;
+            nr->host_entry != play->entry || strcmp(nr->host_video_id, play->current.id))) {
+            TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_follow_result");
+            return;
+        }
         app->follow_pending = false;
         ui_set_busy(app->ui, false);
         if (!nr || !nr->ok) {
+            TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "follow");
             const char *message = nr && nr->error[0] ? nr->error :
                 "Could not load recommendations; retry";
             ui_set_error(app->ui, message);
@@ -2815,6 +2853,7 @@ static void apply_next_job_result(AppState *app, const HttpResult *res) {
             return;
         }
         ui_present_playing(app->ui, &nr->recommended, &nr->details);
+        TT_DIAG_JOB("INFO", "request.completed", res->job_type, res->request_gen, NULL);
         enqueue_original_title_jobs_from(app, 0);
         ui_set_error(app->ui, NULL);
         ui_set_status(app->ui, "Playing video selected");
@@ -2827,10 +2866,16 @@ static void apply_next_job_result(AppState *app, const HttpResult *res) {
         PlayerPlayback current = {0};
         if (!app->import_entry || res->request_gen != app->import_gen ||
             !app->host.sample(app->play_ctx, &current, false) || !current.loaded ||
-            current.entry != app->import_entry) return;
+            current.entry != app->import_entry) {
+            TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_host_import");
+            return;
+        }
         if (!nr) nr = &failed;
         if (nr != &failed && (nr->host_entry != app->import_entry ||
-            strcmp(nr->host_video_id, app->import_video_id) != 0)) return;
+            strcmp(nr->host_video_id, app->import_video_id) != 0)) {
+            TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_host_result");
+            return;
+        }
         app->import_finished = true;
         if (nr->ok && strcmp(nr->details.id, app->import_video_id) != 0) {
             nr->ok = false;
@@ -2849,6 +2894,8 @@ static void apply_next_job_result(AppState *app, const HttpResult *res) {
         return;
     }
     if (nr->load_list && res->request_gen == app->list_gen) {
+        TT_DIAG_JOB(nr->ok ? "INFO" : "WARN", nr->ok ? "request.completed" : "request.failed",
+                    res->job_type, res->request_gen, NULL);
         ui_set_busy(app->ui, false);
         if (nr->ok) {
             ui_set_error(app->ui, NULL);
@@ -2890,8 +2937,13 @@ static void apply_next_job_result(AppState *app, const HttpResult *res) {
         }
     } else if (!nr->load_list && res->request_gen == app->detail_gen) {
         if (nr->ok && nr->details.id[0]) {
+            TT_DIAG_JOB("INFO", "request.completed", res->job_type, res->request_gen, NULL);
             ui_set_detail_item(app->ui, &nr->details);
+        } else {
+            TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "missing_details");
         }
+    } else {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_generation");
     }
 }
 
@@ -2911,8 +2963,13 @@ static void handle_next_job_result(AppState *app, HttpResult *res) {
 
 static void handle_resolve_job_result(AppState *app, const HttpResult *res) {
     ResolveJobRes *rr = res->data;
-    if (res->request_gen != app->list_gen) return;
+    if (res->request_gen != app->list_gen) {
+        TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_generation");
+        return;
+    }
     if (!rr) { request_failed(app); return; }
+    TT_DIAG_JOB(rr->ok ? "INFO" : "WARN", rr->ok ? "request.completed" : "request.failed",
+                res->job_type, res->request_gen, NULL);
     if (rr->ok) {
         if (rr->parsed.kind == URL_VIDEO) {
             submit_next(app, rr->parsed.id, NULL, true, false, false, MODE_VIDEO, rr->parsed.is_short);
@@ -2967,6 +3024,8 @@ void app_process_async_results(AppState *app) {
             continue;
         }
 
+        TT_DIAG_JOB(res.data ? "INFO" : "WARN", "result.dispatched", res.job_type,
+                    res.request_gen, res.data ? NULL : "empty_result");
         switch (res.job_type) {
             case JOB_THUMBNAIL: {
                 ThumbJobRes *tr = res.data;

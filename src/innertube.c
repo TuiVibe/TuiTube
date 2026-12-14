@@ -1,4 +1,5 @@
 #include "innertube.h"
+#include "diagnostics.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -1969,10 +1970,22 @@ static void add_innertube_context(yyjson_mut_doc *doc, yyjson_mut_val *root) {
     add_innertube_context_locale(doc, root, g_innertube_hl);
 }
 
+#ifdef TT_DIAGNOSTICS
+static const char *innertube_diagnostic_operation(const char *endpoint) {
+    if (!strcmp(endpoint, "navigation/resolve_url")) return "resolve";
+    if (!strcmp(endpoint, "search")) return "search";
+    if (!strcmp(endpoint, "browse")) return "browse";
+    if (!strcmp(endpoint, "next")) return "next";
+    return "unknown";
+}
+#endif
+
 static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc,
                            HttpResponse *resp, char *err_buf, size_t err_cap) {
     char *body = yyjson_mut_write(doc, 0, NULL);
     if (!body) {
+        TT_DIAG("ERROR", "innertube", "operation.failed", "operation=%s reason=serialization",
+                innertube_diagnostic_operation(endpoint));
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory building request");
         return false;
     }
@@ -1993,17 +2006,23 @@ static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc
     bool ok = http_post_json(curl, url, body, headers, 4, INNERTUBE_MAX_JSON, resp);
     free(body);
     if (!ok) {
+        TT_DIAG("WARN", "innertube", "operation.failed", "operation=%s reason=http_transport",
+                innertube_diagnostic_operation(endpoint));
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Network error: %s", resp->error);
         http_response_free(resp);
         return false;
     }
     if (resp->status_code < 200 || resp->status_code >= 300) {
+        TT_DIAG("WARN", "innertube", "operation.failed", "operation=%s reason=http_status status=%ld",
+                innertube_diagnostic_operation(endpoint), resp->status_code);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "YouTube API HTTP %ld", resp->status_code);
         }
         http_response_free(resp);
         return false;
     }
+    TT_DIAG("INFO", "innertube", "operation.complete", "operation=%s status=%ld bytes=%zu",
+            innertube_diagnostic_operation(endpoint), resp->status_code, resp->len);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "player.h"
+#include "diagnostics.h"
 #include "util.h"
 
 #include <yyjson.h>
@@ -1512,8 +1513,10 @@ bool player_launch(const TuiTubeConfig *cfg, const MediaItem *video,
 bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
                           bool separate, bool monitor, PlayerTarget *target,
                           char *err_buf, size_t err_cap) {
+    TT_DIAG("INFO", "player", "launch.attempt", "type=player");
     if (target) memset(target, 0, sizeof(*target));
     if (!cfg || !video || !video->id[0]) {
+        TT_DIAG("WARN", "player", "launch.failed", "type=player reason=no_selection");
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
         return false;
     }
@@ -1546,6 +1549,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
             if (!reuse_state_save(cfg, &reuse_state)) reuse_state_remove(cfg);
             player_target_set(target, reuse_state.endpoint, reuse_state.marker,
                               0, true, reuse_state.load_count);
+            TT_DIAG("INFO", "player", "launch.complete", "type=player result=reused");
             return true;
         }
         if (have_state) reuse_state_remove(cfg);
@@ -1564,6 +1568,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     }
     char url[128];
     if (!player_build_playback_url(video, url, sizeof(url))) {
+        TT_DIAG("WARN", "player", "launch.failed", "type=player reason=invalid_item");
 #ifdef _WIN32
         free(resolved_player);
 #endif
@@ -1581,6 +1586,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     char *arg_title_vlc = NULL;
     if (!player_build_title_args_for(video, cfg->original_titles,
                                      &arg_title_mpv, &arg_title_vlc)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player reason=allocation");
         free(arg_fmt);
         if (reuse_requested) reuse_state_remove(cfg);
 #ifdef _WIN32
@@ -1650,6 +1656,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     free(arg_marker);
 
     if (!cmdline) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player reason=command_line");
         free(resolved_player);
         if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
@@ -1663,6 +1670,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     free(cmdline);
     free(resolved_player);
     if (!wcmd) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player reason=conversion");
         free(wapp);
         if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
@@ -1706,6 +1714,8 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     free(wapp);
     free(wcmd);
     if (!ok) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player platform_error=%lu",
+                (unsigned long)last_err);
         if (reuse_requested) reuse_state_remove(cfg);
         if (err_buf && err_cap) {
             if (last_err == ERROR_FILE_NOT_FOUND || last_err == ERROR_PATH_NOT_FOUND) {
@@ -1720,7 +1730,10 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
 
     if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
         DWORD ec = 0;
-        if (GetExitCodeProcess(pi.hProcess, &ec) && ec >= 0xC0000000u) {
+        BOOL have_exit = GetExitCodeProcess(pi.hProcess, &ec);
+        if (have_exit && ec >= 0xC0000000u) {
+            TT_DIAG("ERROR", "player", "launch.failed", "type=player platform_error=0x%08lX",
+                    (unsigned long)ec);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             if (reuse_requested) reuse_state_remove(cfg);
@@ -1730,6 +1743,9 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
             }
             return false;
         }
+        TT_DIAG(have_exit && !ec ? "INFO" : "WARN", "player", "process.exit",
+                have_exit ? "type=player exit_status=%lu" : "type=player platform_error=%lu",
+                (unsigned long)(have_exit ? ec : GetLastError()));
     }
 
     DWORD child_pid = pi.dwProcessId;
@@ -1746,10 +1762,12 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
         if (!reuse_state_save(cfg, &st)) reuse_state_remove(cfg);
     }
     player_target_set(target, reuse_endpoint, reuse_marker, (long long)child_pid, reuse_requested, 0);
+    TT_DIAG("INFO", "player", "launch.complete", "type=player result=started");
     return true;
 #else
     int err_pipe[2];
     if (!make_cloexec_pipe(err_pipe)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player reason=pipe platform_error=%d", errno);
         free(arg_fmt);
         free(arg_title_mpv);
         free(arg_title_vlc);
@@ -1764,6 +1782,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player platform_error=%d", saved);
         close(err_pipe[0]);
         close(err_pipe[1]);
         free(arg_fmt);
@@ -1841,6 +1860,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
 
     if (n > 0) {
         waitpid(pid, NULL, 0);
+        TT_DIAG("ERROR", "player", "launch.failed", "type=player platform_error=%d", child_errno);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "Failed to launch player: %s", player);
         }
@@ -1859,6 +1879,7 @@ bool player_launch_target(const TuiTubeConfig *cfg, const MediaItem *video,
     }
     player_target_set(target, reuse_endpoint, reuse_marker, (long long)pid, reuse_requested, 0);
 
+    TT_DIAG("INFO", "player", "launch.complete", "type=player result=started");
     return true;
 #endif
 }
@@ -2148,14 +2169,17 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
                            char *err_buf, size_t err_cap) {
     player_dl_slots_init_once();
     if (out_dir_buf && out_dir_cap > 0) out_dir_buf[0] = '\0';
+    TT_DIAG("INFO", "player", "launch.attempt", "type=download");
     if (out_ffmpeg_present) *out_ffmpeg_present = false;
     if (!cfg || !video || video->kind != ITEM_VIDEO || !video->id[0]) {
+        TT_DIAG("WARN", "player", "launch.failed", "type=download reason=no_selection");
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
         return false;
     }
 
     const char *title = player_video_title_for(video, cfg->original_titles);
     if (player_is_downloading(video->id)) {
+        TT_DIAG("WARN", "player", "launch.failed", "type=download reason=duplicate");
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Already downloading: %s", title);
         return false;
     }
@@ -2168,6 +2192,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
         }
     }
     if (slot < 0) {
+        TT_DIAG("WARN", "player", "launch.failed", "type=download reason=slot_limit");
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "Too many active downloads (max %d)", MAX_ACTIVE_DOWNLOADS);
         }
@@ -2177,6 +2202,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     char *explicit_spec = normalize_ytdlp_spec(cfg->ytdlp_path);
     char *resolved_ytdlp = player_resolve_ytdlp_path(cfg, NULL);
     if (!resolved_ytdlp && (!explicit_spec || explicit_spec[0] != '\0')) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=executable_unavailable");
         if (err_buf && err_cap) {
             const char *display_spec = (explicit_spec && explicit_spec[0])
                                            ? explicit_spec
@@ -2213,6 +2239,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
 
     char *dir = config_resolve_download_dir(cfg);
     if (!dir || !tt_mkdir_p(dir, 0755)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=directory");
         free(resolved_ytdlp);
         free(dir);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Failed to create download directory");
@@ -2271,6 +2298,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     argv[argc] = NULL;
     char *cmdline = tt_win32_build_cmdline(argv);
     if (!cmdline) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=command_line");
         free(resolved_ytdlp);
         free(resolved_ffmpeg);
         free(ffmpeg_dir);
@@ -2287,6 +2315,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     free(resolved_ffmpeg);
     free(ffmpeg_dir);
     if (!wcmd) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=conversion");
         free(wapp);
         free(dir);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Out of memory");
@@ -2296,6 +2325,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE out_read = NULL, out_write = NULL;
     if (!CreatePipe(&out_read, &out_write, &sa, 0)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=pipe platform_error=%lu",
+                (unsigned long)GetLastError());
         free(wapp);
         free(wcmd);
         free(dir);
@@ -2330,6 +2361,8 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     CloseHandle(out_write);
     if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
     if (!ok) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download platform_error=%lu",
+                (unsigned long)last_err);
         CloseHandle(out_read);
         free(dir);
         if (err_buf && err_cap) {
@@ -2358,10 +2391,12 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     g_dl_slots[slot].active = 1;
 
     free(dir);
+    TT_DIAG("INFO", "player", "launch.complete", "type=download result=started");
     return true;
 #else
     int err_pipe[2];
     if (!make_cloexec_pipe(err_pipe)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=pipe platform_error=%d", errno);
         free(resolved_ytdlp);
         free(resolved_ffmpeg);
         free(ffmpeg_dir);
@@ -2372,6 +2407,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
 
     int out_pipe[2];
     if (!make_cloexec_pipe(out_pipe)) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=output_pipe platform_error=%d", errno);
         close(err_pipe[0]);
         close(err_pipe[1]);
         free(resolved_ytdlp);
@@ -2383,6 +2419,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     }
 
     if (!tt_child_wait_begin()) {
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download reason=child_limit");
         close(err_pipe[0]);
         close(err_pipe[1]);
         close(out_pipe[0]);
@@ -2403,6 +2440,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     pid_t pid = fork();
     if (pid < 0) {
         int saved = errno;
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download platform_error=%d", saved);
         tt_child_wait_end();
         if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
         close(err_pipe[0]);
@@ -2481,6 +2519,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
 
     if (n > 0) {
         waitpid(pid, NULL, 0);
+        TT_DIAG("ERROR", "player", "launch.failed", "type=download platform_error=%d", child_errno);
         close(out_pipe[0]);
         memset(&g_dl_slots[slot], 0, sizeof(g_dl_slots[slot]));
         g_dl_slots[slot].out_fd = -1;
@@ -2513,6 +2552,7 @@ bool player_download_start(const TuiTubeConfig *cfg, const MediaItem *video,
     if (masked) sigprocmask(SIG_SETMASK, &oldmask, NULL);
 
     free(dir);
+    TT_DIAG("INFO", "player", "launch.complete", "type=download result=started");
     return true;
 #endif
 }
@@ -2558,6 +2598,8 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
 
             out_ev->ok = (ec == 0);
             out_ev->exit_code = (int)ec;
+            TT_DIAG(ec == 0 ? "INFO" : "WARN", "player", "process.exit",
+                    "type=download exit_status=%lu", (unsigned long)ec);
             return true;
         }
     }
@@ -2609,6 +2651,15 @@ bool player_poll_download_event(DownloadEvent *out_ev) {
 
             out_ev->ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
             out_ev->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#ifdef TT_DIAGNOSTICS
+            if (WIFEXITED(st)) {
+                TT_DIAG(out_ev->ok ? "INFO" : "WARN", "player", "process.exit",
+                        "type=download exit_status=%d", WEXITSTATUS(st));
+            } else {
+                TT_DIAG("WARN", "player", "process.exit", "type=download signal=%d",
+                        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            }
+#endif
             return true;
         }
     }
@@ -2880,6 +2931,17 @@ bool player_child_running(long long child_pid) {
     int status;
     if (child_pid <= 0) return false;
     pid_t result = waitpid((pid_t)child_pid, &status, WNOHANG);
+#ifdef TT_DIAGNOSTICS
+    if (result == (pid_t)child_pid) {
+        if (WIFEXITED(status)) {
+            TT_DIAG(WEXITSTATUS(status) == 0 ? "INFO" : "WARN", "player", "process.exit",
+                    "type=player exit_status=%d", WEXITSTATUS(status));
+        } else {
+            TT_DIAG("WARN", "player", "process.exit", "type=player signal=%d",
+                    WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        }
+    }
+#endif
     return result == 0 || (result < 0 && errno == EINTR);
 #endif
 }

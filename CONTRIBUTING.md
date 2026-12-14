@@ -43,6 +43,48 @@ Use the UCRT64 shell on Windows. The Windows plugin consists of the loader
 `tuitube.dll`, payload `tuitube-plugin.dll`, and dependencies listed in
 `PLUGIN-DEPS.txt`; the loader alone is not a usable plugin bundle.
 
+**Plugin diagnostics.** `make debug` builds the standalone app. For a plugin
+with debug symbols and stderr logging, run this from the repository root.
+Each run uses a fresh profile and cache and loads one explicit plugin. On
+Windows, stage the runtime DLLs as in the [release workflow](.github/workflows/release.yml)
+and use `mpv.com` to preserve redirected stderr. Check mpv's own output for
+loader errors.
+
+```bash
+make plugin-debug
+profile=$(mktemp -d)
+host=mpv
+plugin="$PWD/build/plugin-debug/tuitube.so"
+if [ "${MSYSTEM:-}" = UCRT64 ]; then
+  dir="$PWD/build/win-plugin-debug"
+  ldd "$dir/tuitube.dll" "$dir/tuitube-plugin.dll" | \
+    awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r cp -t "$dir/"
+  host=mpv.com
+  plugin=$(cygpath -am "$dir/tuitube.dll")
+  profile=$(cygpath -am "$profile")
+fi
+XDG_CONFIG_HOME="$profile" XDG_CACHE_HOME="$profile/cache" \
+  "$host" --no-config --load-scripts=no --idle=yes --force-window=yes \
+  --script="$plugin" --script-opts="tuitube-config_dir=$profile" 2>"$profile/plugin.log"
+```
+
+For Linux ASan/UBSan, preload the runtime from the same GCC used to build
+the plugin. If preloading is unavailable, use a matching sanitizer-enabled mpv.
+
+```bash
+make plugin-debug-sanitize
+profile=$(mktemp -d)
+asan=$(gcc -print-file-name=libasan.so)
+test "${asan#/}" != "$asan" && test -f "$asan" && \
+  LD_PRELOAD="$asan${LD_PRELOAD:+:$LD_PRELOAD}" \
+  ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+  UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  XDG_CONFIG_HOME="$profile" XDG_CACHE_HOME="$profile/cache" \
+  mpv --no-config --load-scripts=no --idle=yes --force-window=yes \
+  --script="$PWD/build/plugin-debug-sanitize/tuitube.so" \
+  --script-opts="tuitube-config_dir=$profile" 2>"$profile/plugin.log"
+```
+
 ## Before Opening a Pull Request
 
 For C changes on Linux, run:
@@ -54,6 +96,25 @@ make clean && make release && make debug && make lint && make test && make test-
 On Windows use the same sequence without the Linux-only `make test-safety`.
 See [AGENTS.md](AGENTS.md#how-to-verify) for checks by change type and runtime gaps.
 Documentation-only changes need factual/link review and `git diff --check`.
+
+For plugin changes, [launch mpv with diagnostics](#building-from-source) and
+check `plugin.log` alongside the visible overlay.
+
+- Use F12 and send `script-message tuitube-open`, `script-message tuitube-close`
+  and `script-message tuitube-toggle` via the console or IPC. Run 20 cycles
+  with duplicate opens and closes. Expect one show/hide pair per cycle and
+  no new idle records during 10 seconds hidden.
+- Quit hidden and visible in separate runs. Expect one `mpv.startup.complete`
+  and one `mpv.shutdown.complete` per run. Repeat with `make plugin` and
+  the release artifact. Verify F12 works and TuiTube emits no diagnostics.
+- When online, quit during a search and try playing a result in another run.
+  Match worker records by `op` and `gen`. Check that search terms, titles and
+  URLs stay out of TuiTube records. `mpv.load.accepted` confirms that mpv
+  accepted the command. Verify playback in the player.
+- For leak reports, compare mpv alone, release and sanitized plugins under
+  the same runtime and options after zero, one and 20 cycles. Record exit
+  codes, stacks and growth. Compare a normal standalone window close with
+  `./tuitube-debug --config-dir "$profile"`.
 
 For installer changes, run `sh -n install.sh` and
 `sh tests/install/test_install.sh` on Linux. On Windows, parse both scripts and

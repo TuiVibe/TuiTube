@@ -4,6 +4,7 @@
 
 #include "app.h"
 #include "config.h"
+#include "diagnostics.h"
 #include "http.h"
 #include "mpv_cplugin.h"
 #include "player.h"
@@ -11,6 +12,9 @@
 #include "ui.h"
 #include "util.h"
 #include "wayland.h"
+#ifdef TT_DIAGNOSTICS
+#include "version.h"
+#endif
 
 #include <cairo.h>
 #include <ctype.h>
@@ -272,6 +276,7 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
         }
 
         wl->visible = true;
+        TT_DIAG("INFO", "mpv", "overlay.show", "state=visible");
         wl->dirty = true;
 
         mpv_node mnode;
@@ -294,6 +299,7 @@ static void mpv_overlay_set_visible(WaylandApp *wl, bool show) {
     } else if (!show && wl->visible) {
         if (wl->app && wl->app->ui) ui_clear_text_selection(wl->app->ui);
         wl->visible = false;
+        TT_DIAG("INFO", "mpv", "overlay.hide", "state=hidden");
         wl->dirty = false;
 
         if (!wl->quit) {
@@ -489,13 +495,16 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
                                 const MediaItem *video,
                                 char *err_buf, size_t err_cap, bool append) {
     WaylandApp *wl = play_ctx;
+    const char *mode = append ? "append" : "replace";
     if (!wl || !wl->mpv || !cfg || !video || !video->id[0]) {
+        TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=invalid_input", mode);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
         return false;
     }
 
     char url[128];
     if (!player_build_playback_url(video, url, sizeof(url))) {
+        TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=invalid_item", mode);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Invalid item");
         return false;
     }
@@ -576,7 +585,7 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
     cmd_num++;
 
     cmd_vals[cmd_num].format = MPV_FORMAT_STRING;
-    cmd_vals[cmd_num].u.string = append ? "append" : "replace";
+    cmd_vals[cmd_num].u.string = (char *)mode;
     cmd_num++;
 
     if (mpv_client_api_version() >= MPV_MAKE_VERSION(2, 3)) {
@@ -601,12 +610,14 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
 
     int rc = mpv_command_node(wl->mpv, &cmd_node, NULL);
     if (rc < 0) {
+        TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=command error=%d", mode, rc);
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "mpv loadfile failed: %s", mpv_error_string(rc));
         }
         return false;
     }
 
+    TT_DIAG("INFO", "mpv", "load.accepted", "mode=%s", mode);
     int pause_flag = 0;
     if (!append) mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
     return true;
@@ -1301,6 +1312,7 @@ static void drain_mpv_events(WaylandApp *wl) {
         if (!ev || ev->event_id == MPV_EVENT_NONE) break;
 
         if (ev->event_id == MPV_EVENT_SHUTDOWN) {
+            TT_DIAG("INFO", "mpv", "shutdown.requested", "source=host");
             wl->quit = true;
             break;
         }
@@ -1308,6 +1320,7 @@ static void drain_mpv_events(WaylandApp *wl) {
         if (ev->event_id == MPV_EVENT_START_FILE || ev->event_id == MPV_EVENT_END_FILE) {
             app_host_file_invalidated(wl->app);
         } else if (ev->event_id == MPV_EVENT_QUEUE_OVERFLOW) {
+            TT_DIAG("WARN", "mpv", "queue.overflow", "source=host");
             app_host_file_invalidated(wl->app);
             reconcile_host_file(wl);
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
@@ -1342,19 +1355,31 @@ static void drain_mpv_events(WaylandApp *wl) {
 }
 
 TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
+#ifdef _WIN32
+    TT_DIAG("INFO", "mpv", "startup", "version=%s platform=windows build=debug", TT_VERSION);
+#else
+    TT_DIAG("INFO", "mpv", "startup", "version=%s platform=linux build=debug", TT_VERSION);
+#endif
 #ifdef MPV_CPLUGIN_DYNAMIC_SYM
     if (!mpv_wait_event || !mpv_command || !mpv_command_node) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=dynamic_symbols");
         return -1;
     }
 #endif
-    if (!mpv) return -1;
+    if (!mpv) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=null_handle");
+        return -1;
+    }
 
 #ifdef _WIN32
     InitOnceExecuteOnce(&g_curl_once, plugin_curl_init_once_cb, NULL, NULL);
 #else
     pthread_once(&g_curl_once, plugin_curl_init_once);
 #endif
-    if (!g_curl_ok) return -1;
+    if (!g_curl_ok) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=libcurl_init");
+        return -1;
+    }
 
     WaylandApp wl;
     memset(&wl, 0, sizeof(wl));
@@ -1363,6 +1388,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
 #ifdef _WIN32
     wl.wakeup_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!wl.wakeup_event) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=wakeup_create");
         return -1;
     }
 #else
@@ -1371,6 +1397,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
     wl.wakeup_pipe[1] = -1;
 
     if (pipe2(wl.wakeup_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=wakeup_create");
         return -1;
     }
 #endif
@@ -1385,6 +1412,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
     AppState app;
     if (!app_init_ex(&app, cfg_dir, override_cfg_file[0] ? override_cfg_file : NULL,
                      &wl, mpv_host_play_video, &wl, "mpv")) {
+        TT_DIAG("ERROR", "mpv", "startup.failed", "stage=app_init");
 #ifdef _WIN32
         CloseHandle(wl.wakeup_event);
 #else
@@ -1411,6 +1439,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
 
     setup_input_sections(&wl, &app.cfg);
     mpv_set_wakeup_callback(mpv, mpv_wakeup_cb, &wl);
+    TT_DIAG("INFO", "mpv", "startup.complete", "stage=ready");
     drain_mpv_events(&wl);
     reconcile_host_file(&wl);
 
@@ -1439,6 +1468,10 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
             ((player_get_active_download_summary(NULL, NULL, 0) > 0) ? 250u : INFINITE);
         DWORD wr = WaitForMultipleObjects(hcount, handles, FALSE, timeout_ms);
         if (wr == WAIT_FAILED) {
+#ifdef TT_DIAGNOSTICS
+            DWORD error = GetLastError();
+            TT_DIAG("ERROR", "mpv", "wait.failed", "error=%lu", (unsigned long)error);
+#endif
             break;
         }
         if (notify_h && ((hcount > 1 && wr == WAIT_OBJECT_0 + 1) ||
@@ -1470,6 +1503,7 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            TT_DIAG("ERROR", "mpv", "wait.failed", "error=%d", errno);
             break;
         }
 
@@ -1503,5 +1537,6 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
     close(wl.wakeup_pipe[0]);
     close(wl.wakeup_pipe[1]);
 #endif
+    TT_DIAG("INFO", "mpv", "shutdown.complete", "reason=%s", wl.quit ? "shutdown" : "wait_failed");
     return 0;
 }

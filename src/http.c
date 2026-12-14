@@ -1,4 +1,5 @@
 #include "http.h"
+#include "diagnostics.h"
 #include "util.h"
 
 #include <errno.h>
@@ -65,6 +66,34 @@ struct HttpPool {
     ResultNode *res_head;
     ResultNode *res_tail;
 };
+
+#ifdef TT_DIAGNOSTICS
+/* Even path segments can identify media. Only return fixed service labels. */
+static const char *http_diagnostic_endpoint(const char *url) {
+    static const char *const routes[] = {
+        "youtube.com/youtubei/v1/search", "youtube.com/youtubei/v1/browse",
+        "youtube.com/youtubei/v1/next", "youtube.com/youtubei/v1/player",
+        "youtube.com/youtubei/v1/navigation/resolve_url", "youtube.com/feeds/videos.xml",
+        "youtube.com/oembed", "youtube.com/watch", "youtube.com/playlist"
+    };
+    if (!url || !*url) return "invalid";
+    if (curl_strnequal(url, "https://", 8)) url += 8;
+    else if (curl_strnequal(url, "http://", 7)) url += 7;
+    if (curl_strnequal(url, "www.", 4)) url += 4;
+    size_t len = strcspn(url, "?#");
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        if (len == strlen(routes[i]) && curl_strnequal(url, routes[i], len)) return routes[i];
+    }
+    static const char *const prefixes[] = {
+        "i.ytimg.com/vi/", "i.ytimg.com/vi_webp/", "yt3.ggpht.com/",
+        "yt3.googleusercontent.com/", "sponsor.ajay.app/api/skipSegments/"
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        if (curl_strnequal(url, prefixes[i], strlen(prefixes[i]))) return prefixes[i];
+    }
+    return "external/<redacted>";
+}
+#endif
 
 static void pool_lock(HttpPool *pool) {
 #ifdef _WIN32
@@ -154,14 +183,24 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
                          const char *const *headers, size_t header_count,
                          size_t max_bytes, HttpResponse *out) {
     memset(out, 0, sizeof(*out));
+#ifdef TT_DIAGNOSTICS
+    const char *endpoint = http_diagnostic_endpoint(url);
+    const char *method = post_body ? "POST" : "GET";
+#endif
     if (!url || !url[0]) {
         snprintf(out->error, sizeof(out->error), "Empty URL");
+        TT_DIAG("WARN", "http", "request.failed",
+                "method=%s endpoint=%s reason=empty_url elapsed_ms=0 status=0 bytes=0 transport=0 size_limit=0",
+                method, endpoint);
         return false;
     }
 
     CURL *curl = reuse_handle ? reuse_handle : curl_easy_init();
     if (!curl) {
         snprintf(out->error, sizeof(out->error), "Failed to init CURL");
+        TT_DIAG("ERROR", "http", "request.failed",
+                "method=%s endpoint=%s reason=curl_init elapsed_ms=0 status=0 bytes=0 transport=unavailable size_limit=0",
+                method, endpoint);
         return false;
     }
     if (reuse_handle) {
@@ -175,6 +214,9 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
         snprintf(out->error, sizeof(out->error), "Invalid response size limit");
         if (reuse_handle) curl_easy_reset(curl);
         else curl_easy_cleanup(curl);
+        TT_DIAG("ERROR", "http", "request.failed",
+                "method=%s endpoint=%s reason=invalid_size_limit elapsed_ms=0 status=0 bytes=0 transport=0 size_limit=1",
+                method, endpoint);
         return false;
     }
     struct curl_slist *slist = NULL;
@@ -186,6 +228,9 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
                 if (reuse_handle) curl_easy_reset(curl);
                 else curl_easy_cleanup(curl);
                 snprintf(out->error, sizeof(out->error), "Failed to allocate CURL headers");
+                TT_DIAG("ERROR", "http", "request.failed",
+                        "method=%s endpoint=%s reason=header_allocation elapsed_ms=0 status=0 bytes=0 transport=0 size_limit=0",
+                        method, endpoint);
                 return false;
             }
             slist = next;
@@ -230,6 +275,10 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
 
     CURLcode rc = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status_code);
+#ifdef TT_DIAGNOSTICS
+    double elapsed_seconds = 0.0;
+    curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &elapsed_seconds);
+#endif
 
     if (slist) curl_slist_free_all(slist);
     if (reuse_handle) {
@@ -244,6 +293,10 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
         } else {
             snprintf(out->error, sizeof(out->error), "%s", curl_easy_strerror(rc));
         }
+        TT_DIAG("WARN", "http", "request.failed",
+                "method=%s endpoint=%s elapsed_ms=%.0f status=%ld bytes=%zu transport=%d size_limit=%d",
+                method, endpoint, elapsed_seconds * 1000.0, out->status_code,
+                ctx.len, (int)rc, ctx.overflow ? 1 : 0);
         free(ctx.buf);
         return false;
     }
@@ -254,6 +307,9 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
     }
     out->data = ctx.buf;
     out->len = ctx.len;
+    TT_DIAG("INFO", "http", "request.complete",
+            "method=%s endpoint=%s elapsed_ms=%.0f status=%ld bytes=%zu",
+            method, endpoint, elapsed_seconds * 1000.0, out->status_code, out->len);
     return true;
 }
 
@@ -362,15 +418,18 @@ static void worker_main_impl(HttpPool *pool) {
             stale = (job.request_gen < active_gen);
         }
         if (stale) {
+            TT_DIAG_JOB("INFO", "request.discarded", job.type, job.request_gen, "stale_before_run");
             if (job.free_arg) job.free_arg(job.arg);
             free(job.terminal);
             continue;
         }
 
+        TT_DIAG_CONTEXT(job.type, job.request_gen);
         void *out_data = NULL;
         if (job.work_fn) {
             out_data = job.work_fn(curl, job.arg, job.request_gen, pool);
         }
+        TT_DIAG_CONTEXT_CLEAR();
         if (job.free_arg) job.free_arg(job.arg);
 
         pool_lock(pool);
@@ -587,12 +646,14 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
                       void *arg, HttpWorkFn work_fn,
                       HttpFreeFn free_arg, HttpFreeFn free_res) {
     if (!pool || !work_fn) {
+        TT_DIAG_JOB("WARN", "request.rejected", type, request_gen, "invalid_pool_or_worker");
         if (free_arg && arg) free_arg(arg);
         return false;
     }
 
     ResultNode *terminal = malloc(sizeof(*terminal));
     if (!terminal) {
+        TT_DIAG_JOB("WARN", "request.rejected", type, request_gen, "allocation");
         if (free_arg && arg) free_arg(arg);
         return false;
     }
@@ -601,6 +662,7 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
         pool_unlock(pool);
         free(terminal);
         if (free_arg && arg) free_arg(arg);
+        TT_DIAG_JOB("WARN", "request.rejected", type, request_gen, "pool_stopping");
         return false;
     }
 
@@ -608,6 +670,7 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
         pool_unlock(pool);
         free(terminal);
         if (free_arg && arg) free_arg(arg);
+        TT_DIAG_JOB("WARN", "request.rejected", type, request_gen, "queue_full");
         return false;
     }
 
@@ -622,6 +685,7 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
     };
     pool_cond_signal(pool);
     pool_unlock(pool);
+    TT_DIAG_JOB("INFO", "request.submitted", type, request_gen, NULL);
     return true;
 }
 
