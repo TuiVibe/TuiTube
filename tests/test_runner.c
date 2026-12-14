@@ -507,6 +507,81 @@ static void test_innertube_search_browse_next_json(void) {
     media_list_free(&ml);
 }
 
+static void test_shared_video_renderer_fields(void) {
+    const char *search_json =
+        "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{"
+        "\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":["
+        "{\"videoRenderer\":{"
+        "\"videoId\":\"main-shared\","
+        "\"title\":{\"runs\":[{\"text\":\"Main title\"}]},"
+        "\"ownerText\":{\"runs\":[{\"text\":\"Preferred owner\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UC_PREFERRED\"}}}]},"
+        "\"longBylineText\":{\"runs\":[{\"text\":\"Fallback owner\"}]},"
+        "\"shortBylineText\":{\"runs\":[{\"text\":\"Short owner\"}]},"
+        "\"channelThumbnailSupportedRenderers\":{\"channelThumbnailWithLinkRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://yt3.googleusercontent.com/shared-author\"}]}}},"
+        "\"shortViewCountText\":{\"simpleText\":\"4.2K watching\"},"
+        "\"viewCountText\":{\"simpleText\":\"10K views\"},"
+        "\"publishedTimeText\":{\"simpleText\":\"yesterday\"},"
+        "\"detailedMetadataSnippets\":[{\"snippetText\":{\"runs\":[{\"text\":\"Description fallback\"}]}}],"
+        "\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_MEMBERS_ONLY\"}}],"
+        "\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\"}}]"
+        "}}]}}]}}}}}";
+    const char *browse_json =
+        "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{"
+        "\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":["
+        "{\"playlistVideoRenderer\":{"
+        "\"videoId\":\"playlist-shared\","
+        "\"title\":{\"simpleText\":\"Playlist title\"},"
+        "\"ownerText\":{\"runs\":[{\"text\":\"Wrong owner\"}]},"
+        "\"longBylineText\":{\"runs\":[{\"text\":\"Also wrong owner\"}]},"
+        "\"shortBylineText\":{\"runs\":[{\"text\":\"Playlist owner\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UC_SHORT\"}}}]},"
+        "\"channelThumbnailSupportedRenderers\":{\"channelThumbnailWithLinkRenderer\":{\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://yt3.googleusercontent.com/shared-author\"}]}}},"
+        "\"shortViewCountText\":{\"simpleText\":\"9K views\"},"
+        "\"publishedTimeText\":{\"simpleText\":\"last week\"},"
+        "\"descriptionSnippet\":{\"simpleText\":\"Must remain unset\"},"
+        "\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_LIVE_NOW\"}},{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_MEMBERS_ONLY\"}}],"
+        "\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRenderer\":{\"style\":\"SHORTS\",\"text\":{\"simpleText\":\"0:15\"}}}],"
+        "\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://img.youtube.com/playlist-thumb\"}]}"
+        "}},"
+        "{\"playlistVideoRenderer\":{\"videoId\":\"playlist-live\",\"title\":{\"simpleText\":\"Live fallback\"},\"shortBylineText\":{\"simpleText\":\"Live owner\"},\"badges\":[{\"metadataBadgeRenderer\":{\"style\":\"BADGE_STYLE_TYPE_LIVE_NOW\"}}]}}"
+        "]}}]}}]}}}}]}}}";
+
+    MediaList list;
+    char err[128] = {0};
+    media_list_init(&list);
+    assert(innertube_parse_search_json(search_json, strlen(search_json), &list, err, sizeof(err)));
+    assert(list.count == 1);
+    const MediaItem *main = &list.items[0];
+    assert(main->kind == ITEM_VIDEO && strcmp(main->id, "main-shared") == 0);
+    assert(strcmp(main->title, "Main title") == 0);
+    assert(strcmp(main->author, "Preferred owner") == 0);
+    assert(strcmp(main->author_id, "UC_PREFERRED") == 0);
+    assert(strcmp(main->author_thumbnail_url, "https://yt3.googleusercontent.com/shared-author") == 0);
+    assert(strcmp(main->view_count_text, "4.2K watching") == 0);
+    assert(strcmp(main->published_text, "yesterday") == 0);
+    assert(strcmp(main->description, "Description fallback") == 0);
+    assert(main->is_live && main->is_members_only && main->is_short);
+    assert(strcmp(main->duration_text, "LIVE") == 0);
+    assert(strcmp(main->thumbnail_url, "https://i.ytimg.com/vi/main-shared/mqdefault.jpg") == 0);
+    media_list_free(&list);
+
+    media_list_init(&list);
+    assert(innertube_parse_browse_json(browse_json, strlen(browse_json), &list, err, sizeof(err)));
+    assert(list.count == 2);
+    const MediaItem *playlist = &list.items[0];
+    assert(playlist->kind == ITEM_VIDEO && strcmp(playlist->id, "playlist-shared") == 0);
+    assert(strcmp(playlist->title, "Playlist title") == 0);
+    assert(strcmp(playlist->author, "Playlist owner") == 0);
+    assert(strcmp(playlist->author_id, "UC_SHORT") == 0);
+    assert(strcmp(playlist->author_thumbnail_url, "https://yt3.googleusercontent.com/shared-author") == 0);
+    assert(playlist->view_count_text == NULL && playlist->published_text == NULL && playlist->description == NULL);
+    assert(playlist->is_live && playlist->is_members_only && playlist->is_short);
+    assert(strcmp(playlist->duration_text, "0:15") == 0);
+    assert(strcmp(playlist->thumbnail_url, "https://img.youtube.com/playlist-thumb") == 0);
+    assert(strcmp(list.items[1].duration_text, "LIVE") == 0);
+    assert(strcmp(list.items[1].thumbnail_url, "https://i.ytimg.com/vi/playlist-live/mqdefault.jpg") == 0);
+    media_list_free(&list);
+}
+
 static void test_channel_browse_shapes(void) {
     /* Minimal public response shapes; all IDs and commands are synthetic. */
     const char *search =
@@ -5463,6 +5538,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_search_params_encoding);
     RUN_TEST(test_url_parsing);
     RUN_TEST(test_innertube_search_browse_next_json);
+    RUN_TEST(test_shared_video_renderer_fields);
     RUN_TEST(test_browse_alerts_and_ytdlp_title);
     RUN_TEST(test_channel_browse_shapes);
     RUN_TEST(test_rss_and_feed_filtering);

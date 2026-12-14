@@ -501,21 +501,16 @@ static void parse_thumbnail_overlays(yyjson_val *overlays, MediaItem *it) {
     }
 }
 
-static void parse_video_renderer(yyjson_val *vr, MediaList *out_list) {
-    if (!vr || !yyjson_is_obj(vr)) return;
-    yyjson_val *vid = yyjson_obj_get(vr, "videoId");
-    if (!vid || !yyjson_is_str(vid)) return;
+static bool parse_video_renderer_common(yyjson_val *renderer, yyjson_val *owner,
+                                        MediaItem *it) {
+    if (!renderer || !yyjson_is_obj(renderer) || !it) return false;
+    yyjson_val *vid = yyjson_obj_get(renderer, "videoId");
+    if (!vid || !yyjson_is_str(vid)) return false;
 
-    MediaItem it = {0};
-    it.kind = ITEM_VIDEO;
-    snprintf(it.id, sizeof(it.id), "%s", yyjson_get_str(vid));
-    it.title = extract_text(yyjson_obj_get(vr, "title"));
-
-    yyjson_val *owner = yyjson_obj_get(vr, "ownerText");
-    if (!owner) owner = yyjson_obj_get(vr, "longBylineText");
-    if (!owner) owner = yyjson_obj_get(vr, "shortBylineText");
-    it.author = extract_text(owner);
-
+    it->kind = ITEM_VIDEO;
+    snprintf(it->id, sizeof(it->id), "%s", yyjson_get_str(vid));
+    it->title = extract_text(yyjson_obj_get(renderer, "title"));
+    it->author = extract_text(owner);
     if (owner && yyjson_is_obj(owner)) {
         yyjson_val *runs = yyjson_obj_get(owner, "runs");
         yyjson_val *r0 = runs ? yyjson_arr_get(runs, 0) : NULL;
@@ -523,20 +518,39 @@ static void parse_video_renderer(yyjson_val *vr, MediaList *out_list) {
         yyjson_val *be = nav ? yyjson_obj_get(nav, "browseEndpoint") : NULL;
         yyjson_val *bid = be ? yyjson_obj_get(be, "browseId") : NULL;
         if (bid && yyjson_is_str(bid)) {
-            it.author_id = tt_strdup(yyjson_get_str(bid));
+            it->author_id = tt_strdup(yyjson_get_str(bid));
         }
     }
-    it.author_thumbnail_url = extract_video_author_thumb(vr);
+    it->author_thumbnail_url = extract_video_author_thumb(renderer);
+    it->duration_text = extract_text(yyjson_obj_get(renderer, "lengthText"));
+    yyjson_val *badges = yyjson_obj_get(renderer, "badges");
+    it->is_live = has_live_badge(badges);
+    it->is_members_only = has_members_only_badge(badges);
+    parse_thumbnail_overlays(yyjson_obj_get(renderer, "thumbnailOverlays"), it);
+    if (it->is_live && (!it->duration_text || !it->duration_text[0])) {
+        free(it->duration_text);
+        it->duration_text = tt_strdup("LIVE");
+    }
+    it->thumbnail_url = extract_thumb(yyjson_obj_get(renderer, "thumbnail"));
+    if (!it->thumbnail_url && it->id[0]) {
+        it->thumbnail_url = tt_asprintf("https://i.ytimg.com/vi/%s/mqdefault.jpg", it->id);
+    }
+    return true;
+}
 
-    it.duration_text = extract_text(yyjson_obj_get(vr, "lengthText"));
+static void parse_video_renderer(yyjson_val *vr, MediaList *out_list) {
+    if (!vr || !yyjson_is_obj(vr)) return;
+    yyjson_val *owner = yyjson_obj_get(vr, "ownerText");
+    if (!owner) owner = yyjson_obj_get(vr, "longBylineText");
+    if (!owner) owner = yyjson_obj_get(vr, "shortBylineText");
+
+    MediaItem it = {0};
+    if (!parse_video_renderer_common(vr, owner, &it)) return;
+
     yyjson_val *vc = yyjson_obj_get(vr, "shortViewCountText");
     if (!vc) vc = yyjson_obj_get(vr, "viewCountText");
     it.view_count_text = extract_text(vc);
     it.published_text = extract_text(yyjson_obj_get(vr, "publishedTimeText"));
-    yyjson_val *vbadges = yyjson_obj_get(vr, "badges");
-    it.is_live = has_live_badge(vbadges);
-    it.is_members_only = has_members_only_badge(vbadges);
-    parse_thumbnail_overlays(yyjson_obj_get(vr, "thumbnailOverlays"), &it);
     if (!it.duration_text && it.view_count_text &&
         tt_strcasestr(it.view_count_text, "watching") != NULL) {
         it.is_live = true;
@@ -552,10 +566,6 @@ static void parse_video_renderer(yyjson_val *vr, MediaList *out_list) {
     if (it.is_live && (!it.duration_text || !it.duration_text[0])) {
         free(it.duration_text);
         it.duration_text = tt_strdup("LIVE");
-    }
-    it.thumbnail_url = extract_thumb(yyjson_obj_get(vr, "thumbnail"));
-    if (!it.thumbnail_url && it.id[0]) {
-        it.thumbnail_url = tt_asprintf("https://i.ytimg.com/vi/%s/mqdefault.jpg", it.id);
     }
 
     if (!media_list_append_move(out_list, &it)) {
@@ -610,39 +620,9 @@ static void parse_playlist_renderer(yyjson_val *pr, MediaList *out_list) {
 
 static void parse_playlist_video_renderer(yyjson_val *pvr, MediaList *out_list) {
     if (!pvr || !yyjson_is_obj(pvr)) return;
-    yyjson_val *vid = yyjson_obj_get(pvr, "videoId");
-    if (!vid || !yyjson_is_str(vid)) return;
-
-    MediaItem it = {0};
-    it.kind = ITEM_VIDEO;
-    snprintf(it.id, sizeof(it.id), "%s", yyjson_get_str(vid));
-    it.title = extract_text(yyjson_obj_get(pvr, "title"));
-
     yyjson_val *owner = yyjson_obj_get(pvr, "shortBylineText");
-    it.author = extract_text(owner);
-    if (owner && yyjson_is_obj(owner)) {
-        yyjson_val *runs = yyjson_obj_get(owner, "runs");
-        yyjson_val *r0 = runs ? yyjson_arr_get(runs, 0) : NULL;
-        yyjson_val *nav = r0 ? yyjson_obj_get(r0, "navigationEndpoint") : NULL;
-        yyjson_val *be = nav ? yyjson_obj_get(nav, "browseEndpoint") : NULL;
-        yyjson_val *bid = be ? yyjson_obj_get(be, "browseId") : NULL;
-        if (bid && yyjson_is_str(bid)) it.author_id = tt_strdup(yyjson_get_str(bid));
-    }
-    it.author_thumbnail_url = extract_video_author_thumb(pvr);
-
-    it.duration_text = extract_text(yyjson_obj_get(pvr, "lengthText"));
-    yyjson_val *pbadges = yyjson_obj_get(pvr, "badges");
-    it.is_live = has_live_badge(pbadges);
-    it.is_members_only = has_members_only_badge(pbadges);
-    parse_thumbnail_overlays(yyjson_obj_get(pvr, "thumbnailOverlays"), &it);
-    if (it.is_live && (!it.duration_text || !it.duration_text[0])) {
-        free(it.duration_text);
-        it.duration_text = tt_strdup("LIVE");
-    }
-    it.thumbnail_url = extract_thumb(yyjson_obj_get(pvr, "thumbnail"));
-    if (!it.thumbnail_url && it.id[0]) {
-        it.thumbnail_url = tt_asprintf("https://i.ytimg.com/vi/%s/mqdefault.jpg", it.id);
-    }
+    MediaItem it = {0};
+    if (!parse_video_renderer_common(pvr, owner, &it)) return;
 
     if (!media_list_append_move(out_list, &it)) {
         media_item_free_fields(&it);
