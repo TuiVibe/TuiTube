@@ -97,24 +97,13 @@ On Windows use the same sequence without the Linux-only `make test-safety`.
 See [AGENTS.md](AGENTS.md#how-to-verify) for checks by change type and runtime gaps.
 Documentation-only changes need factual/link review and `git diff --check`.
 
-For plugin changes, [launch mpv with diagnostics](#building-from-source) and
-check `plugin.log` alongside the visible overlay.
-
-- Use F12 and send `script-message tuitube-open`, `script-message tuitube-close`
-  and `script-message tuitube-toggle` via the console or IPC. Run 20 cycles
-  with duplicate opens and closes. Expect one show/hide pair per cycle and
-  no new idle records during 10 seconds hidden.
-- Quit hidden and visible in separate runs. Expect one `mpv.startup.complete`
-  and one `mpv.shutdown.complete` per run. Repeat with `make plugin` and
-  the release artifact. Verify F12 works and TuiTube emits no diagnostics.
-- When online, quit during a search and try playing a result in another run.
-  Match worker records by `op` and `gen`. Check that search terms, titles and
-  URLs stay out of TuiTube records. `mpv.load.accepted` confirms that mpv
-  accepted the command. Verify playback in the player.
-- For leak reports, compare mpv alone, release and sanitized plugins under
-  the same runtime and options after zero, one and 20 cycles. Record exit
-  codes, stacks and growth. Compare a normal standalone window close with
-  `./tuitube-debug --config-dir "$profile"`.
+For plugin changes, [run the debug plugin](#building-from-source) in mpv
+and check [overlay controls and playback](README.md#the-mpv-plugin). Quit
+once with the overlay visible and once with it hidden. After each run, check
+`$profile/plugin.log` for one startup, one shutdown and a matching hide for
+each show. Verify that TuiTube logs omit search terms, titles and URLs.
+Build with `make plugin` and repeat with the release plugin. Confirm the
+same behavior with no TuiTube diagnostics.
 
 For installer changes, run `sh -n install.sh` and
 `sh tests/install/test_install.sh` on Linux. On Windows, parse both scripts and

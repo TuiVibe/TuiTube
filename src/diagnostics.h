@@ -3,13 +3,17 @@
 
 #ifdef TT_DIAGNOSTICS
 #include "http.h"
+#include <stdio.h>
 
 /* Worker context follows a synchronous job through InnerTube and libcurl. */
 void diagnostics_set_context(HttpJobType type, uint64_t generation);
 void diagnostics_clear_context(void);
 void diagnostics_job(const char *severity, const char *event, HttpJobType type,
                      uint64_t generation, const char *reason);
-#if defined(__GNUC__)
+#if defined(__MINGW_PRINTF_FORMAT)
+/* Match MinGW's vsnprintf dialect so UCRT size_t formats are checked correctly. */
+__attribute__((format(__MINGW_PRINTF_FORMAT, 4, 5)))
+#elif defined(__GNUC__)
 __attribute__((format(printf, 4, 5)))
 #endif
 void diagnostics_log(const char *severity, const char *module, const char *event,
