@@ -1,5 +1,6 @@
 #include "innertube.h"
 #include "diagnostics.h"
+#include "feed_date_patterns.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -684,9 +685,181 @@ static bool contains_any_ci(const char *haystack, const char *const *needles, si
     return false;
 }
 
+static size_t feed_date_space(const unsigned char *p) {
+    if (*p == ' ' || (*p >= '\t' && *p <= '\r')) return 1;
+    if (p[0] == 0xc2 && p[1] == 0xa0) return 2;
+    if (p[0] == 0xe2 && p[1] == 0x80 && p[2] == 0xaf) return 3;
+    return 0;
+}
+
+static size_t feed_date_digit(const unsigned char *p, unsigned *digit) {
+    if (*p >= '0' && *p <= '9') {
+        *digit = *p - '0';
+        return 1;
+    }
+    if (p[0] == 0xd9 && p[1] >= 0xa0 && p[1] <= 0xa9) {
+        *digit = p[1] - 0xa0;
+        return 2;
+    }
+    if (p[0] == 0xdb && p[1] >= 0xb0 && p[1] <= 0xb9) {
+        *digit = p[1] - 0xb0;
+        return 2;
+    }
+    return 0;
+}
+
+static bool normalize_feed_date(const char *text, char label[FEED_DATE_LABEL_CAP]) {
+    if (!text) return false;
+    size_t len = 0;
+    while (len < FEED_DATE_LABEL_CAP && text[len]) len++;
+    if (len == FEED_DATE_LABEL_CAP) return false;
+    const unsigned char *p = (const unsigned char *)text;
+    size_t used = 0;
+    bool pending_space = false;
+    while (*p) {
+        size_t space = feed_date_space(p);
+        if (space) {
+            pending_space = used != 0;
+            p += space;
+            continue;
+        }
+        if (*p == '{' || *p == '}') return false;
+        if (pending_space) label[used++] = ' ';
+        pending_space = false;
+        label[used++] = (char)(*p >= 'A' && *p <= 'Z' ? *p + ('a' - 'A') : *p);
+        p++;
+    }
+    label[used] = '\0';
+    return used != 0;
+}
+
+enum { FEED_AGE_UNKNOWN = -1, FEED_AGE_INVALID = -2 };
+enum { FEED_MINUTE = 60, FEED_HOUR = 60 * FEED_MINUTE, FEED_DAY = 24 * FEED_HOUR };
+static const int64_t feed_date_unit_seconds[] = {
+    1, FEED_MINUTE, FEED_HOUR, FEED_DAY, 7 * FEED_DAY, 30 * FEED_DAY, 365 * FEED_DAY
+};
+
+static const char *feed_date_string(uint16_t offset) {
+    return (const char *)&feed_date_strings[offset];
+}
+
+static int feed_date_group(const char *locale) {
+    size_t lo = 0, hi = sizeof(feed_date_locales) / sizeof(feed_date_locales[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int order = strcmp(locale, feed_date_string(feed_date_locales[mid].name));
+        if (order == 0) return feed_date_locales[mid].group;
+        if (order < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return -1;
+}
+
+static int64_t feed_date_lookup(int group, const char *key, int64_t count) {
+    if (group < 0) return FEED_AGE_UNKNOWN;
+    size_t lo = group ? feed_date_group_ends[group - 1] : 0;
+    size_t hi = feed_date_group_ends[group];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const FeedDatePattern *pattern = &feed_date_patterns[feed_date_group_patterns[mid]];
+        int order = strcmp(key, feed_date_string(pattern->key));
+        if (order < 0) hi = mid;
+        else if (order > 0) lo = mid + 1;
+        else {
+            int64_t units = pattern->count == FEED_DATE_VARIABLE ? count : pattern->count;
+            int64_t seconds = feed_date_unit_seconds[pattern->unit];
+            return units > INT64_MAX / seconds ? FEED_AGE_INVALID : units * seconds;
+        }
+    }
+    return FEED_AGE_UNKNOWN;
+}
+
+/* Build one key with a single count; grouping, fractions, and mixed digit
+ * sets are not publication counts. The caller may still try an exact label. */
+static int64_t feed_date_numeric_key(const char *label, char key[FEED_DATE_LABEL_CAP + 3]) {
+    const unsigned char *digits = (const unsigned char *)label;
+    unsigned digit;
+    while (*digits && !feed_date_digit(digits, &digit)) digits++;
+    if (!*digits) return FEED_AGE_UNKNOWN;
+    unsigned char digit_set = *digits < 0x80 ? 0 : *digits;
+    int64_t count = 0;
+    const unsigned char *suffix = digits;
+    size_t width;
+    while ((width = feed_date_digit(suffix, &digit))) {
+        if ((width == 1 ? 0 : *suffix) != digit_set || count > (INT64_MAX - digit) / 10) {
+            return FEED_AGE_INVALID;
+        }
+        count = count * 10 + digit;
+        suffix += width;
+    }
+    while (*suffix == ' ') suffix++;
+    for (const unsigned char *p = suffix; *p; p++) {
+        if (feed_date_digit(p, &digit)) return FEED_AGE_INVALID;
+    }
+    size_t prefix_len = (size_t)(digits - (const unsigned char *)label);
+    if (prefix_len && label[prefix_len - 1] == ' ') prefix_len--;
+    memcpy(key, label, prefix_len);
+    memcpy(key + prefix_len, "{0}", 3);
+    strcpy(key + prefix_len + 3, (const char *)suffix);
+    return count;
+}
+
+static int64_t feed_age_seconds(const char *text) {
+    char normalized[FEED_DATE_LABEL_CAP];
+    if (!normalize_feed_date(text, normalized)) return FEED_AGE_UNKNOWN;
+    const char *label = normalized;
+    static const char *const prefixes[] = {"streamed ", "premiered ", "Đã phát trực tiếp ", "Đã công chiếu "};
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t len = strlen(prefixes[i]);
+        if (!strncmp(label, prefixes[i], len)) {
+            label += len;
+            break;
+        }
+    }
+
+    char language[sizeof(g_innertube_hl)];
+    size_t len = strcspn(g_innertube_hl, "-");
+    memcpy(language, g_innertube_hl, len);
+    language[len] = '\0';
+    const char *preferred = g_innertube_hl;
+    const char *middle = language;
+    if (strcmp(preferred, "zh-CN") == 0) preferred = "zh-Hans";
+    else if (strcmp(preferred, "zh-TW") == 0) preferred = "zh-Hant";
+    else if (strcmp(preferred, "zh-HK") == 0) {
+        preferred = "zh-Hant-HK";
+        middle = "zh-Hant";
+    }
+    const char *const locales[] = {preferred, middle, language, "en"};
+    char key[FEED_DATE_LABEL_CAP + 3];
+    int64_t count = feed_date_numeric_key(label, key);
+    if (count == FEED_AGE_INVALID) return FEED_AGE_UNKNOWN;
+    int previous = -1;
+    for (size_t i = 0; i < sizeof(locales) / sizeof(locales[0]); i++) {
+        int group = feed_date_group(locales[i]);
+        if (group < 0 || group == previous) continue;
+        previous = group;
+        int64_t exact = feed_date_lookup(group, label, 0);
+        int64_t numeric = count >= 0 ? feed_date_lookup(group, key, count) : FEED_AGE_UNKNOWN;
+        if (numeric == FEED_AGE_INVALID || (exact >= 0 && numeric >= 0 && exact != numeric)) {
+            return FEED_AGE_UNKNOWN;
+        }
+        if (exact >= 0) return exact;
+        if (numeric >= 0) return numeric;
+    }
+    if (!strcmp(label, "just now") || (!strcmp(language, "vi") && !strcmp(label, "vừa xong"))) return 0;
+    static const char *const english_one[] = {
+        "a second ago", "a minute ago", "an hour ago", "a day ago",
+        "a week ago", "a month ago", "a year ago"
+    };
+    for (size_t i = 0; i < sizeof(english_one) / sizeof(english_one[0]); i++) {
+        if (!strcmp(label, english_one[i])) return feed_date_unit_seconds[i];
+    }
+    return FEED_AGE_UNKNOWN;
+}
+
 static void classify_lockup_metadata_part(MediaItem *it, char *txt, const char *part_bid,
                                           size_t ridx, size_t rmax,
-                                          size_t pidx, size_t pmax) {
+                                          size_t pidx, size_t pmax, bool views_before_age) {
     static const char *const view_markers[] = {
         "views", "watching", "waiting", "lượt xem", "đang xem"
     };
@@ -715,10 +888,11 @@ static void classify_lockup_metadata_part(MediaItem *it, char *txt, const char *
     bool has_author = it->author && it->author[0];
     bool looks_view_count = contains_any_ci(txt, view_markers,
                                             sizeof(view_markers) / sizeof(view_markers[0]));
-    bool looks_published = contains_any_ci(txt, published_markers,
-                                           sizeof(published_markers) / sizeof(published_markers[0]));
+    bool looks_published = feed_age_seconds(txt) >= 0 ||
+                           contains_any_ci(txt, published_markers,
+                                            sizeof(published_markers) / sizeof(published_markers[0]));
     bool treat_as_metric =
-        looks_view_count || looks_published ||
+        looks_view_count || looks_published || views_before_age ||
         (it->kind == ITEM_VIDEO &&
          (ridx > 0 || pmax > 1 || (rmax == 1 && !it->author_id)));
 
@@ -736,7 +910,7 @@ static void classify_lockup_metadata_part(MediaItem *it, char *txt, const char *
         } else {
             free(txt);
         }
-    } else if (!has_author && pidx == 0 && pmax > 1) {
+    } else if (!has_author && pidx == 0 && pmax > 1 && !views_before_age) {
         it->author = txt;
     } else if (!has_author && !treat_as_metric) {
         it->author = txt;
@@ -866,7 +1040,23 @@ static void parse_lockup_view_model(yyjson_val *lvm, MediaList *out_list) {
                     if (!txt) continue;
 
                     const char *part_bid = lockup_part_browse_id(ptxt_obj);
-                    classify_lockup_metadata_part(&it, txt, part_bid, ridx, rmax, pidx, pmax);
+                    bool views_before_age = false;
+                    if (!part_bid && it.kind == ITEM_VIDEO && pidx == 0 && pmax == 2) {
+                        const unsigned char *first = (const unsigned char *)txt;
+                        size_t space;
+                        while ((space = feed_date_space(first))) first += space;
+                        unsigned digit;
+                        if (feed_date_digit(first, &digit)) {
+                            yyjson_val *next = yyjson_obj_get(yyjson_arr_get(parts, 1), "text");
+                            if (!lockup_part_browse_id(next)) {
+                                char *next_text = extract_text(next);
+                                views_before_age = feed_age_seconds(next_text) >= 0;
+                                free(next_text);
+                            }
+                        }
+                    }
+                    classify_lockup_metadata_part(&it, txt, part_bid, ridx, rmax, pidx, pmax,
+                                                  views_before_age);
                 }
             }
         }
@@ -1911,12 +2101,47 @@ bool innertube_parse_rss_xml(const char *xml, size_t xml_len, MediaList *out_lis
     return true;
 }
 
-static int cmp_media_epoch_desc(const void *a, const void *b) {
-    const MediaItem *ia = a;
-    const MediaItem *ib = b;
-    if (ib->published_epoch > ia->published_epoch) return 1;
-    if (ib->published_epoch < ia->published_epoch) return -1;
-    return 0;
+static bool feed_item_before(const MediaItem *a, const MediaItem *b) {
+    if (a->is_live != b->is_live) return a->is_live;
+    if (a->is_live || a->published_epoch <= 0) return false;
+    return a->published_epoch > b->published_epoch;
+}
+
+static void merge_sort_feed(MediaItem *items, MediaItem *scratch, size_t count) {
+    if (count < 2) return;
+    size_t split = count / 2;
+    merge_sort_feed(items, scratch, split);
+    merge_sort_feed(items + split, scratch, count - split);
+    if (!feed_item_before(&items[split], &items[split - 1])) return;
+
+    size_t left = 0, right = split, dest = 0;
+    while (left < split && right < count) {
+        if (feed_item_before(&items[right], &items[left])) scratch[dest++] = items[right++];
+        else scratch[dest++] = items[left++];
+    }
+    while (left < split) scratch[dest++] = items[left++];
+    while (right < count) scratch[dest++] = items[right++];
+    memcpy(items, scratch, count * sizeof(*items));
+}
+
+static void sort_feed(MediaList *list) {
+    if (list->count < 2) return;
+    MediaItem *scratch = NULL;
+    if (list->count <= SIZE_MAX / sizeof(*scratch)) scratch = malloc(list->count * sizeof(*scratch));
+    if (scratch) {
+        merge_sort_feed(list->items, scratch, list->count);
+        free(scratch);
+        return;
+    }
+    for (size_t i = 1; i < list->count; i++) {
+        MediaItem item = list->items[i];
+        size_t at = i;
+        while (at > 0 && feed_item_before(&item, &list->items[at - 1])) {
+            list->items[at] = list->items[at - 1];
+            at--;
+        }
+        list->items[at] = item;
+    }
 }
 
 void innertube_filter_and_sort_feed(MediaList *list, int64_t now_epoch, int64_t max_age_sec) {
@@ -1926,7 +2151,7 @@ void innertube_filter_and_sort_feed(MediaList *list, int64_t now_epoch, int64_t 
     for (size_t i = 0; i < list->count; i++) {
         MediaItem *it = &list->items[i];
         bool drop = false;
-        if (max_age_sec > 0 && it->published_epoch > 0 &&
+        if (max_age_sec > 0 && it->published_epoch > 0 && now_epoch > it->published_epoch &&
             (now_epoch - it->published_epoch) > max_age_sec) {
             drop = true;
         }
@@ -1949,9 +2174,7 @@ void innertube_filter_and_sort_feed(MediaList *list, int64_t now_epoch, int64_t 
         }
     }
     list->count = write_idx;
-    if (list->count > 1) {
-        qsort(list->items, list->count, sizeof(MediaItem), cmp_media_epoch_desc);
-    }
+    sort_feed(list);
 }
 
 static void add_innertube_context_locale(yyjson_mut_doc *doc, yyjson_mut_val *root,
@@ -2734,6 +2957,14 @@ bool innertube_fetch_feed(CURL *curl, const FavoriteList *favs, bool use_rss,
         return false;
     }
     if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!use_rss) {
+        for (size_t i = 0; i < out_list->count; i++) {
+            MediaItem *item = &out_list->items[i];
+            if (item->published_epoch > 0) continue;
+            int64_t age = feed_age_seconds(item->published_text);
+            if (age >= 0 && age < now_epoch) item->published_epoch = now_epoch - age;
+        }
+    }
     innertube_filter_and_sort_feed(out_list, now_epoch, max_age_sec);
     return true;
 }

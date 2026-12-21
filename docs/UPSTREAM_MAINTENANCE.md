@@ -17,10 +17,34 @@ see [Contributing](../CONTRIBUTING.md#updating-youtube-parsers).
 | Wrong next page | Inspect append and reload commands in response actions, commands and endpoints. Ignore tokens from header replacements. |
 | Localized originals | `innertube_resolve_original_title` and player metadata; failed best-effort lookups retain localized text. |
 | Shorts classification | Explicit Shorts URLs / supported `SHORTS` markers; duration alone is insufficient. Unknown shapes stay visible. |
-| Empty RSS Feed | `innertube_parse_rss_xml`, `innertube_fetch_feed`; `feed_use_rss: false` selects InnerTube. |
+| Empty RSS Feed | `innertube_parse_rss_xml`, `innertube_fetch_feed`; `feed_use_rss: false` or Hide Shorts in Feed selects InnerTube. |
+| InnerTube Feed order or age cutoff | Check localized labels in `publishedTimeText` or lockup metadata and the configured metadata language. Recognized dates are approximate; unknown dates stay visible, after dated uploads. Surviving live items come first. See [date pattern regeneration](#regenerate-innertube-feed-date-patterns). |
 | Blank thumbnails | `src/image.c`: `image_resolve_thumb_url`, `image_decode_bytes`; inspect JPEG/PNG response bytes. |
 | Playback stalls | Check extraction first, then inspect `player_resolve_ytdlp_path`, `player_map_video_format` and `player_launch` in `src/player.c`. |
 | Wayland build/window/input | Makefile protocol XML paths and `src/wayland.c` bindings versus compositor protocol support. |
+
+### Regenerate InnerTube Feed date patterns
+
+On a Linux maintainer host, use C17, pkg-config, GLib, yyjson, GNU tar, and
+gzip. From the repository root, download the pinned archive outside the tree:
+
+```sh
+work=$(mktemp -d)
+CLDR_ARCHIVE="$work/cldr-dates-full-48.0.0.tgz"
+curl -fL https://registry.npmjs.org/cldr-dates-full/-/cldr-dates-full-48.0.0.tgz -o "$CLDR_ARCHIVE"
+printf '%s  %s\n' 72fece9f1c86dc2a5e5ae71fdece65f0dc9907ce4371453b3033cb6ed0c2438b "$CLDR_ARCHIVE" | sha256sum -c -
+cc -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Werror \
+  $(pkg-config --cflags glib-2.0 yyjson) tools/generate_feed_dates.c \
+  -o "$work/generate_feed_dates" $(pkg-config --libs glib-2.0 yyjson)
+"$work/generate_feed_dates" --archive "$CLDR_ARCHIVE"
+"$work/generate_feed_dates" --archive "$CLDR_ARCHIVE" --check
+```
+
+The generator verifies the archive again and reports skipped patterns. Review
+the table and rerun the offline parser and Feed tests. On a CLDR update, review
+the pinned version and digest, locale and skipped-pattern counts, and the
+Unicode notice in both the generated header and `LICENSE`. Remove the temporary
+executable and archive when finished. Normal builds use the checked-in header.
 
 ### Diagnose playback stalls
 

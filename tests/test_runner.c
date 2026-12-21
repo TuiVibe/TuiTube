@@ -748,6 +748,7 @@ static void test_rss_and_feed_filtering(void) {
         "    <title>New &amp; Shiny &lt;1&gt;</title>"
         "    <author><name>Ch&#39;s Name</name></author>"
         "    <yt:channelId>UC_A</yt:channelId>"
+        "    <updated>2026-07-10T12:00:00+00:00</updated>"
         "    <published>2026-07-08T10:00:00+00:00</published>"
         "    <media:group>"
         "      <media:description>Desc &quot;A&quot;</media:description>"
@@ -774,16 +775,30 @@ static void test_rss_and_feed_filtering(void) {
         "    <title>Duplicate</title>"
         "    <published>2026-07-08T10:00:00+00:00</published>"
         "  </entry>"
+        "  <entry>"
+        "    <yt:videoId>oldVid2</yt:videoId>"
+        "    <title>First surviving copy</title>"
+        "    <published>2026-07-08T10:00:00+00:00</published>"
+        "  </entry>"
+        "  <entry>"
+        "    <yt:videoId>undatedZ</yt:videoId>"
+        "    <title>Updated only</title>"
+        "    <updated>2026-07-10T12:00:00+00:00</updated>"
+        "  </entry>"
+        "  <entry><yt:videoId>undatedA</yt:videoId><title>No dates</title></entry>"
         "</feed>";
 
     MediaList ml;
     media_list_init(&ml);
     assert(innertube_parse_rss_xml(xml, strlen(xml), &ml, 15));
-    assert(ml.count == 4);
+    assert(ml.count == 7);
     assert(strcmp(ml.items[0].title, "New & Shiny <1>") == 0);
     assert(strcmp(ml.items[0].author, "Ch's Name") == 0);
     assert(strcmp(ml.items[0].description, "Desc \"A\"") == 0);
     assert(strcmp(ml.items[0].view_count_text, "4200 views") == 0);
+    int64_t published = 0;
+    assert(tt_parse_iso8601_utc("2026-07-08T10:00:00Z", &published));
+    assert(ml.items[0].published_epoch == published && ml.items[5].published_epoch == 0);
 
     int64_t now_ep = 0;
     assert(tt_parse_iso8601_utc("2026-07-10T00:00:00Z", &now_ep));
@@ -791,9 +806,21 @@ static void test_rss_and_feed_filtering(void) {
     assert(tt_parse_age_seconds("1 month", &max_age));
 
     innertube_filter_and_sort_feed(&ml, now_ep, max_age);
-    assert(ml.count == 2);
-    assert(strcmp(ml.items[0].id, "newerVid3") == 0);
-    assert(strcmp(ml.items[1].id, "newVid1") == 0);
+    const char *const expected[] = {"newerVid3", "newVid1", "oldVid2", "undatedZ", "undatedA"};
+    assert(ml.count == sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0; i < ml.count; i++) assert(strcmp(ml.items[i].id, expected[i]) == 0);
+    assert(strcmp(ml.items[1].title, "New & Shiny <1>") == 0);
+    assert(strcmp(ml.items[2].title, "First surviving copy") == 0);
+    MediaItem live_unknown = {.id = "liveZ", .is_live = true};
+    MediaItem live_dated = {.id = "liveA", .is_live = true, .published_epoch = published};
+    MediaItem live_expired = {.id = "liveExpired", .is_live = true, .published_epoch = 1};
+    assert(media_list_append_copy(&ml, &live_unknown));
+    assert(media_list_append_copy(&ml, &live_dated));
+    assert(media_list_append_copy(&ml, &live_expired));
+    innertube_filter_and_sort_feed(&ml, now_ep, max_age);
+    assert(ml.count == 2 + sizeof(expected) / sizeof(expected[0]));
+    assert(strcmp(ml.items[0].id, "liveZ") == 0 && strcmp(ml.items[1].id, "liveA") == 0);
+    for (size_t i = 2; i < ml.count; i++) assert(strcmp(ml.items[i].id, expected[i - 2]) == 0);
     media_list_free(&ml);
 }
 
@@ -1835,6 +1862,57 @@ static void test_lockup_relative_publish_classification(void) {
            strcmp(ml.items[2].published_text, "3 ng\xC3\xA0y tr\xC6\xB0\xE1\xBB\x9B" "c") == 0);
     assert(ml.items[2].view_count_text == NULL);
     media_list_free(&ml);
+
+    /* Channel browse samples use both old renderers and two-part lockups. */
+    static const struct {
+        const char *locale;
+        const char *views;
+        const char *age;
+    } samples[] = {
+        {"en", "51K views", "3 days ago"},
+        {"ja", "5.1万回視聴", "3 日前"},
+        {"fr", "51 k vues", "il y a 3 jours"},
+    };
+    char saved_hl[16], saved_gl[4];
+    innertube_get_locale(saved_hl, sizeof(saved_hl), saved_gl, sizeof(saved_gl));
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+        innertube_set_locale(samples[i].locale, "US");
+        char *browse_json = tt_asprintf(
+            "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":"
+            "{\"selected\":true,\"content\":{\"richGridRenderer\":{\"contents\":["
+            "{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"renderer\","
+            "\"title\":{\"simpleText\":\"Video\"},\"viewCountText\":{\"simpleText\":\"%s\"},"
+            "\"publishedTimeText\":{\"simpleText\":\"%s\"}}}}},"
+            "{\"richItemRenderer\":{\"content\":{\"lockupViewModel\":{\"contentId\":\"lockup\","
+            "\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"metadata\":{\"lockupMetadataViewModel\":"
+            "{\"title\":{\"content\":\"Localized Title\"},\"metadata\":{\"contentMetadataViewModel\":"
+            "{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"%s\"}},"
+            "{\"text\":{\"content\":\"%s\"}}]}]}}}}}}}},"
+            "{\"richItemRenderer\":{\"content\":{\"lockupViewModel\":{\"contentId\":\"linked\","
+            "\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"metadata\":{\"lockupMetadataViewModel\":"
+            "{\"title\":{\"content\":\"Linked Creator\"},\"metadata\":{\"contentMetadataViewModel\":"
+            "{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"%s\","
+            "\"commandRuns\":[{\"onTap\":{\"innertubeCommand\":{\"browseEndpoint\":"
+            "{\"browseId\":\"UCcreator\"}}}}]}}]},"
+            "{\"metadataParts\":[{\"text\":{\"content\":\"%s\"}},{\"text\":{\"content\":\"%s\"}}]}]"
+            "}}}}}}}}]}}}}]}}}",
+            samples[i].views, samples[i].age, samples[i].views, samples[i].age,
+            samples[i].age, samples[i].views, samples[i].age);
+        assert(browse_json);
+        assert(innertube_parse_browse_json(browse_json, strlen(browse_json), &ml, err, sizeof(err)));
+        free(browse_json);
+        assert(ml.count == 3);
+        for (size_t j = 0; j < ml.count; j++) {
+            assert(ml.items[j].view_count_text && strcmp(ml.items[j].view_count_text, samples[i].views) == 0);
+            assert(ml.items[j].published_text && strcmp(ml.items[j].published_text, samples[i].age) == 0);
+            assert(ml.items[j].published_epoch == 0);
+        }
+        assert(ml.items[1].author == NULL && strcmp(ml.items[1].title, "Localized Title") == 0);
+        assert(ml.items[2].author_id && strcmp(ml.items[2].author_id, "UCcreator") == 0);
+        assert(ml.items[2].author && strcmp(ml.items[2].author, samples[i].age) == 0);
+        media_list_free(&ml);
+    }
+    innertube_set_locale(saved_hl, saved_gl);
 }
 
 static void test_drop_completed_thumbnails(void) {

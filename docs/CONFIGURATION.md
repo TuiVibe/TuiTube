@@ -153,14 +153,18 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `dim_watched_videos` (**Dim Watched Videos**) | `true` | Boolean | Dim list rows for videos present in watch history. |
 | `hide_shorts` (**Hide Shorts**) | `false` | Boolean | Hide classified Shorts in discovery. Direct video URLs and History remain accessible. |
 | `feed_hide_shorts` (**Hide Shorts in Feed**) | `false` | Boolean | Hide Shorts in Feed; selects InnerTube even with RSS enabled. |
-| `feed_use_rss` (**Feed Source**) | `true` | Boolean: `true` = RSS (fast), `false` = YouTube (InnerTube) | RSS returns at most 15 items/channel on the first page. Hide Shorts in Feed selects InnerTube without changing the saved preference. Browsing remains anonymous; this does not grant members-only access. |
-| `max_feed_age` (**Feed Age Limit**) | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Feed age cutoff (30-day months, 365-day years). Invalid strings keep the effective one-month default. Settings offers 1 day, 1/2 weeks, 1/3/6 months and 1 year; preserves Custom values. |
-| `max_feed_videos_per_channel` (**Videos per Channel**) | `15` | Clamped `[1, 100]` | Feed cap per channel/playlist within available first-page data; RSS supplies at most 15/channel. |
+| `feed_use_rss` (**Feed Source**) | `true` | Boolean: `true` = RSS (fast), `false` = YouTube (InnerTube) | RSS uses the original publication date when present. Hide Shorts in Feed selects InnerTube without changing the saved preference. InnerTube estimates dates from recognized labels in the configured metadata language, with English as a fallback. Browsing remains anonymous. |
+| `max_feed_age` (**Feed Age Limit**) | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Drops known ages older than the limit (30-day months, 365-day years). Unknown dates remain visible. Invalid strings keep the one-month default. Settings offers 1 day, 1/2 weeks, 1/3/6 months and 1 year; preserves Custom values. |
+| `max_feed_videos_per_channel` (**Videos per Channel**) | `15` | Clamped `[1, 100]` | Feed cap per channel/playlist within available first-page data; RSS supplies at most 15/channel. The cap is applied before the combined Feed's age filter, without backfill. |
 | `hide_members_only` (**Hide Members-Only Videos**) | `true` | Boolean | Hide marked members-only entries. Alias: `hide_member_videos`; canonical key presence takes precedence. |
 | `original_titles` (**Original Titles and Descriptions**) | `true` | Boolean | Best-effort original titles/selected descriptions; false uses localized metadata. App UI remains English. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `false` | Boolean | Show view counts/dates in rows. Available relative publish age always appears. |
 | `single_click_select` (**Single-Click to Open**) | `false` | Boolean | Activate (play video / open channel or playlist) on single click instead of double click. |
 | `autoplay` | `false` | Boolean | Follow YouTube’s Up next in mpv while the app or host runs. If it repeats a video from this session, TuiTube picks the first eligible unplayed video from the same recommendations. Autoplay stops if none qualify. Compatible mpv keeps Previous/Next history. Older mpv replaces the video at EOF. Turning autoplay off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
+
+Feed shows surviving live items first, then dated uploads newest first, then
+items with unknown dates. Live items, date ties, and undated items keep their
+fetch order. InnerTube's relative labels are rounded, so its dates are approximate.
 
 Quality presets: Default, 480p, 720p, 1080p, 1080p60, 1440p60, 2160p60.
 Presets without `60` prefer up to 30 fps, others 60 fps. Codec preferences fall
