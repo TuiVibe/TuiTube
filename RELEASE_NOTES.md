@@ -10,6 +10,13 @@ curl -fsSL https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.sh | b
 irm -UseBasicParsing https://raw.githubusercontent.com/TuiVibe/TuiTube/main/install.ps1 | iex
 ```
 
+### What's New in v0.2.3
+
+- **Playback feedback in mpv.** If a video takes more than half a second to start, mpv shows “Loading video…”. When playback fails, TuiTube explains the cause when it can. Set `mpv_playback_osd` to `false` to hide these messages.
+- **One automatic retry.** TuiTube retries a failed start after 5 seconds for a YouTube verification challenge or 3 seconds for a connection timeout, reset or HTTP 5xx error. It never retries rate limits. Set `mpv_auto_retry` to `false` to disable retries.
+- **More reliable autoplay.** When Up next is missing, repeated or filtered out, TuiTube looks for another eligible recommendation. A missing playlist title no longer stops autoplay.
+- **Better feed ordering across languages.** When you use YouTube as your feed source, TuiTube now understands more localized publication times when sorting videos and applying the age filter.
+
 ### What's New in v0.2.2
 
 - **More reliable subscriptions.** Partial feed results are retained and reported when some channel requests fail.
