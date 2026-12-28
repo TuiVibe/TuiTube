@@ -1885,7 +1885,7 @@ static bool fetch_player_metadata_json(CURL *curl, const char *video_id,
     };
     bool ok = false;
     if (http_post_json(curl, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                       body, headers, 4, INNERTUBE_MAX_JSON, out_resp)) {
+                       body, headers, 4, INNERTUBE_MAX_JSON, 0, out_resp)) {
         ok = out_resp->status_code >= 200 && out_resp->status_code < 300 && out_resp->data;
     }
     free(body);
@@ -2204,7 +2204,9 @@ static const char *innertube_diagnostic_operation(const char *endpoint) {
 #endif
 
 static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc,
-                           HttpResponse *resp, char *err_buf, size_t err_cap) {
+                           long timeout_ms, bool *retryable, HttpResponse *resp,
+                           char *err_buf, size_t err_cap) {
+    if (retryable) *retryable = false;
     char *body = yyjson_mut_write(doc, 0, NULL);
     if (!body) {
         TT_DIAG("ERROR", "innertube", "operation.failed", "operation=%s reason=serialization",
@@ -2226,9 +2228,17 @@ static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc
         accept_hdr
     };
 
-    bool ok = http_post_json(curl, url, body, headers, 4, INNERTUBE_MAX_JSON, resp);
+    bool ok = http_post_json(curl, url, body, headers, 4, INNERTUBE_MAX_JSON,
+                             timeout_ms, resp);
     free(body);
     if (!ok) {
+        if (retryable && (resp->status_code < 400 || resp->status_code == 408) &&
+                         (resp->transfer_code == CURLE_OPERATION_TIMEDOUT ||
+                          resp->transfer_code == CURLE_COULDNT_RESOLVE_HOST ||
+                          resp->transfer_code == CURLE_COULDNT_CONNECT ||
+                          resp->transfer_code == CURLE_SEND_ERROR ||
+                          resp->transfer_code == CURLE_RECV_ERROR ||
+                          resp->transfer_code == CURLE_GOT_NOTHING)) *retryable = true;
         TT_DIAG("WARN", "innertube", "operation.failed", "operation=%s reason=http_transport",
                 innertube_diagnostic_operation(endpoint));
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Network error: %s", resp->error);
@@ -2236,6 +2246,9 @@ static bool innertube_post(CURL *curl, const char *endpoint, yyjson_mut_doc *doc
         return false;
     }
     if (resp->status_code < 200 || resp->status_code >= 300) {
+        if (retryable && (resp->status_code == 408 || resp->status_code == 500 ||
+                          resp->status_code == 502 || resp->status_code == 503 ||
+                          resp->status_code == 504)) *retryable = true;
         TT_DIAG("WARN", "innertube", "operation.failed", "operation=%s reason=http_status status=%ld",
                 innertube_diagnostic_operation(endpoint), resp->status_code);
         if (err_buf && err_cap) {
@@ -2350,7 +2363,7 @@ bool innertube_search(CURL *curl, const char *query, SearchFilter filter,
     }
 
     HttpResponse resp;
-    bool posted = innertube_post(curl, "search", doc, &resp, err_buf, err_cap);
+    bool posted = innertube_post(curl, "search", doc, 0, NULL, &resp, err_buf, err_cap);
     yyjson_mut_doc_free(doc);
 
     bool ok = false;
@@ -2389,7 +2402,7 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
     }
 
     HttpResponse resp;
-    bool posted = innertube_post(curl, "browse", doc, &resp, err_buf, err_cap);
+    bool posted = innertube_post(curl, "browse", doc, 0, NULL, &resp, err_buf, err_cap);
     yyjson_mut_doc_free(doc);
     if (!posted) return false;
 
@@ -2408,7 +2421,7 @@ bool innertube_browse(CURL *curl, const char *browse_id, const char *params,
         free(follow_tok);
 
         HttpResponse fresp;
-        if (innertube_post(curl, "browse", fdoc, &fresp, err_buf, err_cap)) {
+        if (innertube_post(curl, "browse", fdoc, 0, NULL, &fresp, err_buf, err_cap)) {
             ok = innertube_parse_browse_json(fresp.data, fresp.len, out_list, err_buf, err_cap);
             http_response_free(&fresp);
         }
@@ -2611,7 +2624,7 @@ static bool channel_view_post(CURL *curl, const char *id, const char *params,
         yyjson_mut_obj_add_str(doc, root, "params", params);
         if (query) yyjson_mut_obj_add_str(doc, root, "query", query);
     }
-    bool ok = innertube_post(curl, "browse", doc, resp, err, cap);
+    bool ok = innertube_post(curl, "browse", doc, 0, NULL, resp, err, cap);
     yyjson_mut_doc_free(doc);
     return ok;
 }
@@ -2695,6 +2708,14 @@ static bool autoplay_id_visited(const char *id, const char *const *visited_ids,
     return false;
 }
 
+static bool autoplay_id_members_only(const MediaList *cards, const char *id) {
+    for (size_t i = 0; i < cards->count; ++i) {
+        const MediaItem *card = &cards->items[i];
+        if (card->kind == ITEM_VIDEO && card->is_members_only && !strcmp(card->id, id)) return true;
+    }
+    return false;
+}
+
 bool innertube_parse_autoplay_json(const char *json, size_t len, const char *video_id,
                                   const char *const *visited_ids, size_t visited_count,
                                   bool hide_members_only, bool hide_shorts, MediaItem *out) {
@@ -2703,63 +2724,111 @@ bool innertube_parse_autoplay_json(const char *json, size_t len, const char *vid
     if (!json || !video_id || (visited_count && !visited_ids)) return false;
     yyjson_doc *doc = yyjson_read(json, len, 0);
     if (!doc) return false;
-    yyjson_val *contents = yyjson_obj_get(yyjson_doc_get_root(doc), "contents");
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *contents = yyjson_obj_get(root, "contents");
     yyjson_val *watch = yyjson_obj_get(contents, "twoColumnWatchNextResults");
-    yyjson_val *autoplay = yyjson_obj_get(yyjson_obj_get(watch, "autoplay"), "autoplay");
-    yyjson_val *sets = yyjson_obj_get(autoplay, "sets");
+    yyjson_val *secondary = yyjson_obj_get(watch, "secondaryResults");
+    yyjson_val *secondary_results = yyjson_obj_get(secondary, "secondaryResults");
+    yyjson_val *results = yyjson_obj_get(secondary_results, "results");
+    if (!yyjson_is_obj(watch) || yyjson_obj_get(root, "error") ||
+        (secondary && !yyjson_is_obj(secondary)) ||
+        (secondary_results && !yyjson_is_obj(secondary_results)) ||
+        (results && !yyjson_is_arr(results))) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+
+    yyjson_val *autoplay_wrapper = yyjson_obj_get(watch, "autoplay");
+    yyjson_val *autoplay = NULL;
+    yyjson_val *sets = NULL;
+    bool malformed = autoplay_wrapper && !yyjson_is_obj(autoplay_wrapper);
+    if (yyjson_is_obj(autoplay_wrapper)) {
+        autoplay = yyjson_obj_get(autoplay_wrapper, "autoplay");
+        if (autoplay && !yyjson_is_obj(autoplay)) malformed = true;
+    }
+    if (yyjson_is_obj(autoplay)) {
+        sets = yyjson_obj_get(autoplay, "sets");
+        if (sets && !yyjson_is_arr(sets)) malformed = true;
+    }
     const char *id = NULL;
     size_t idx, count;
     yyjson_val *set;
     yyjson_arr_foreach(sets, idx, count, set) {
+        if (!yyjson_is_obj(set)) { malformed = true; break; }
         yyjson_val *video = yyjson_obj_get(set, "autoplayVideo");
-        yyjson_val *value = yyjson_obj_get(yyjson_obj_get(video, "watchEndpoint"), "videoId");
-        id = yyjson_get_str(value);
-        if (id) {
-            if (yyjson_get_len(value) != strlen(id)) id = NULL;
+        if (!video) continue;
+        if (!yyjson_is_obj(video)) { malformed = true; break; }
+        yyjson_val *endpoint = yyjson_obj_get(video, "watchEndpoint");
+        yyjson_val *value = yyjson_obj_get(endpoint, "videoId");
+        if (!yyjson_is_obj(endpoint) || !yyjson_is_str(value)) {
+            malformed = true;
             break;
         }
+        id = yyjson_get_str(value);
+        if (!id || yyjson_get_len(value) != strlen(id) || !is_valid_video_id(id)) malformed = true;
+        break;
     }
-    if (!is_valid_video_id(id)) {
+    bool repeat = id && autoplay_id_visited(id, visited_ids, visited_count);
+    if (malformed || (!id && !results) || (id && !repeat && !strcmp(video_id, id))) {
         yyjson_doc_free(doc);
         return false;
     }
-    bool repeat = autoplay_id_visited(id, visited_ids, visited_count);
+    const char *reason = !id ? "missing" : repeat ? "repeat" : NULL;
     bool ok = false;
     MediaList cards;
     media_list_init(&cards);
-    if ((repeat || strcmp(video_id, id) != 0) &&
-        innertube_parse_next_json(json, len, video_id, NULL, &cards, NULL, 0)) {
-        const MediaItem *selected = NULL;
+    if (!id) parse_container_array(results, &cards);
+    else if (!innertube_parse_next_json(json, len, video_id, NULL, &cards, NULL, 0)) {
+        media_list_free(&cards);
+        yyjson_doc_free(doc);
+        return false;
+    }
+    const MediaItem *designated_card = NULL;
+    if (!reason) {
         for (size_t i = 0; i < cards.count; ++i) {
             const MediaItem *card = &cards.items[i];
-            if (card->kind != ITEM_VIDEO) continue;
-            if (repeat) {
-                if (!is_valid_video_id(card->id) || !strcmp(card->id, video_id) ||
-                    autoplay_id_visited(card->id, visited_ids, visited_count) ||
-                    (hide_members_only && card->is_members_only) ||
-                    (hide_shorts && card->is_short)) continue;
-            } else if (strcmp(card->id, id) != 0) continue;
-            selected = card;
-            break;
-        }
-        if (selected) {
-            ok = !(hide_members_only && selected->is_members_only) && media_item_copy(out, selected);
-        } else if (!repeat) {
-            /* Without a card, members-only status cannot be checked. */
-            if (!hide_members_only) {
-                out->kind = ITEM_VIDEO;
-                snprintf(out->id, sizeof(out->id), "%s", id);
-                ok = true;
+            if (card->kind == ITEM_VIDEO && !strcmp(card->id, id)) {
+                designated_card = card;
+                break;
             }
         }
+        if (designated_card && !(hide_members_only && autoplay_id_members_only(&cards, id))) {
+            ok = media_item_copy(out, designated_card);
+        } else if (!designated_card && !hide_members_only) {
+            out->kind = ITEM_VIDEO;
+            snprintf(out->id, sizeof(out->id), "%s", id);
+            ok = true;
+        } else {
+            reason = designated_card ? "members_only" : "unverified";
+        }
     }
+    if (reason) {
+        bool copy_failed = false;
+        for (size_t i = 0; i < cards.count; ++i) {
+            const MediaItem *card = &cards.items[i];
+            if (card->kind != ITEM_VIDEO || !is_valid_video_id(card->id) ||
+                !strcmp(card->id, video_id) || (id && !strcmp(card->id, id)) ||
+                autoplay_id_visited(card->id, visited_ids, visited_count) ||
+                (hide_members_only && autoplay_id_members_only(&cards, card->id)) ||
+                (hide_shorts && card->is_short)) continue;
+            if (media_item_copy(out, card)) { ok = true; break; }
+            copy_failed = true;
+            break;
+        }
+        TT_DIAG("INFO", "innertube", "autoplay.fallback",
+                "reason=%s outcome=%s", reason,
+                ok ? "selected" : copy_failed ? "copy_failed" : "exhausted");
+        (void)copy_failed;
+    }
+    if (!ok) memset(out, 0, sizeof(*out));
     media_list_free(&cards);
     yyjson_doc_free(doc);
     return ok;
 }
 
 static bool post_next(CURL *curl, const char *video_id, const char *continuation,
-                      HttpResponse *resp, char *err_buf, size_t err_cap) {
+                      long timeout_ms, bool *retryable, HttpResponse *resp,
+                      char *err_buf, size_t err_cap) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -2771,18 +2840,21 @@ static bool post_next(CURL *curl, const char *video_id, const char *continuation
         yyjson_mut_obj_add_str(doc, root, "videoId", video_id ? video_id : "");
     }
 
-    bool posted = innertube_post(curl, "next", doc, resp, err_buf, err_cap);
+    bool posted = innertube_post(curl, "next", doc, timeout_ms, retryable,
+                                 resp, err_buf, err_cap);
     yyjson_mut_doc_free(doc);
     return posted;
 }
 
 bool innertube_autoplay(CURL *curl, const char *video_id,
                         const char *const *visited_ids, size_t visited_count,
-                        bool hide_members_only, bool hide_shorts, MediaItem *out) {
+                        bool hide_members_only, bool hide_shorts, long timeout_ms,
+                        bool *retryable, MediaItem *out) {
+    if (retryable) *retryable = false;
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     HttpResponse resp;
-    if (!post_next(curl, video_id, NULL, &resp, NULL, 0)) return false;
+    if (!post_next(curl, video_id, NULL, timeout_ms, retryable, &resp, NULL, 0)) return false;
     bool ok = innertube_parse_autoplay_json(resp.data, resp.len, video_id, visited_ids,
                                             visited_count, hide_members_only, hide_shorts, out);
     http_response_free(&resp);
@@ -2793,7 +2865,7 @@ bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
                     MediaItem *out_details, MediaList *out_recommended,
                     char *err_buf, size_t err_cap) {
     HttpResponse resp;
-    if (!post_next(curl, video_id, continuation, &resp, err_buf, err_cap)) return false;
+    if (!post_next(curl, video_id, continuation, 0, NULL, &resp, err_buf, err_cap)) return false;
     bool ok = innertube_parse_next_json(resp.data, resp.len, video_id,
                                         out_details, out_recommended, err_buf, err_cap);
     http_response_free(&resp);
@@ -2815,7 +2887,8 @@ bool innertube_resolve_url(CURL *curl, const char *url, ParsedUrl *out,
     yyjson_mut_obj_add_str(doc, root, "url", url);
 
     HttpResponse resp;
-    bool posted = innertube_post(curl, "navigation/resolve_url", doc, &resp, err_buf, err_cap);
+    bool posted = innertube_post(curl, "navigation/resolve_url", doc, 0, NULL,
+                                 &resp, err_buf, err_cap);
     yyjson_mut_doc_free(doc);
     if (!posted) return false;
 

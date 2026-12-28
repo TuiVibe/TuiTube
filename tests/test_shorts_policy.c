@@ -153,8 +153,9 @@ static char *feed_browse_fixture(const FeedRow *rows, size_t count) {
     return json;
 }
 
-bool http_post_json(CURL *c,const char *url,const char *body,const char *const *h,size_t n,size_t max,HttpResponse *r){
+bool http_post_json(CURL *c,const char *url,const char *body,const char *const *h,size_t n,size_t max,long timeout_ms,HttpResponse *r){
     (void)c;(void)h;(void)n;(void)max;
+    assert(timeout_ms == 0);
     assert(strstr(url,"/browse"));
     yyjson_doc *doc=yyjson_read(body,strlen(body),0);assert(doc);
     yyjson_val *root=yyjson_doc_get_root(doc);

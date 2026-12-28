@@ -108,10 +108,23 @@ static bool original_success;
 static char autoplay_body[2048];
 static const char *autoplay_expected_id;
 static int autoplay_posts;
+static CURLcode transfer_failure;
+static long http_failure, last_timeout;
+static int failures_left;
+static bool pool_stopping;
+static void *title_request;
+static HttpWorkFn title_work;
+static HttpFreeFn title_free;
+static HttpResult title_result;
 bool http_pool_submit(HttpPool *p, HttpJobType t, uint64_t g, void *a,
                       HttpWorkFn fn, HttpFreeFn fa, HttpFreeFn fr) {
     (void)p;
     if (reject) { fa(a); return false; }
+    if(t==JOB_AUTOPLAY_TITLE) {
+        assert(!title_request);title_request=a;title_work=fn;title_free=fa;
+        title_result=(HttpResult){.job_type=t,.request_gen=g,.free_data=fr};
+        return true;
+    }
     assert(!request); request=a; work=fn; request_free=fa; result_free=fr;
     job_type=t; generation=g; ++submissions; return true;
 }
@@ -119,6 +132,7 @@ void http_pool_set_active_gen(HttpPool *p, uint64_t g) {(void)p;(void)g;}
 void http_pool_set_active_detail_gen(HttpPool *p, uint64_t g) {(void)p;(void)g;}
 bool http_pool_should_cancel(HttpPool *p, uint64_t g) {(void)p;(void)g;return true;}
 bool http_pool_should_cancel_detail(HttpPool *p, uint64_t g) {(void)p;(void)g;return true;}
+bool http_pool_should_stop(HttpPool *p) {(void)p;return pool_stopping;}
 bool fake_original(CURL *c, const char *id, char *o, size_t n, char **d) {
     (void)c;(void)id;snprintf(o,n,"Original");*d=NULL;++originals;return true;
 }
@@ -208,16 +222,25 @@ bool http_get(CURL *c, const char *url, size_t max, HttpResponse *r) {
 }
 static void script_autoplay(const char *source, const char *target, const char *cards) {
     assert(!autoplay_expected_id);
-    int n=snprintf(autoplay_body,sizeof(autoplay_body),
-        "{\"contents\":{\"twoColumnWatchNextResults\":{"
-        "\"autoplay\":{\"autoplay\":{\"sets\":[{\"autoplayVideo\":{\"watchEndpoint\":{\"videoId\":\"%s\"}}}]}},"
-        "\"secondaryResults\":{\"secondaryResults\":{\"results\":[%s]}}}}}",target,cards);
+    int n;
+    if (target) {
+        n=snprintf(autoplay_body,sizeof(autoplay_body),
+            "{\"contents\":{\"twoColumnWatchNextResults\":{"
+            "\"autoplay\":{\"autoplay\":{\"sets\":[{\"autoplayVideo\":{\"watchEndpoint\":{\"videoId\":\"%s\"}}}]}},"
+            "\"secondaryResults\":{\"secondaryResults\":{\"results\":[%s]}}}}}",target,cards);
+    } else {
+        n=snprintf(autoplay_body,sizeof(autoplay_body),
+            "{\"contents\":{\"twoColumnWatchNextResults\":{"
+            "\"secondaryResults\":{\"secondaryResults\":{\"results\":[%s]}}}}}",cards);
+    }
     assert(n>0 && (size_t)n<sizeof(autoplay_body));
     autoplay_expected_id=source;
 }
 bool http_post_json(CURL *c, const char *url, const char *body, const char *const *h,
-                    size_t count, size_t max, HttpResponse *r) {
+                    size_t count, size_t max, long timeout_ms, HttpResponse *r) {
     (void)c;(void)h;(void)count;(void)max;
+    assert(timeout_ms >= 1000 && timeout_ms <= 9000);
+    last_timeout=timeout_ms;
     assert(autoplay_expected_id && !strcmp(url,"https://www.youtube.com/youtubei/v1/next?prettyPrint=false"));
     yyjson_doc *doc=yyjson_read(body,strlen(body),0);assert(doc);
     yyjson_val *root=yyjson_doc_get_root(doc);
@@ -225,6 +248,11 @@ bool http_post_json(CURL *c, const char *url, const char *body, const char *cons
     assert(yyjson_equals_str(yyjson_obj_get(root,"videoId"),autoplay_expected_id));
     yyjson_doc_free(doc);
     ++autoplay_posts;
+    if (failures_left) {
+        --failures_left;
+        *r=(HttpResponse){.transfer_code=transfer_failure,.status_code=http_failure};
+        return transfer_failure==CURLE_OK;
+    }
     *r=(HttpResponse){.status_code=200,.data=tt_strdup(autoplay_body),.len=strlen(autoplay_body)};
     assert(r->data);
     autoplay_expected_id=NULL;
@@ -281,20 +309,45 @@ static void test_host_chapter_serialization(void) {
     published_chapters=0;host_sponsor_markers(&wl,segments,60,entry+1);assert(!published_chapters);
     chapter_source=(mpv_node){0};free(segments);
 }
-static void test_autoplay_metadata(void) {
-    int before=autoplay_posts;
-    AutoplayRequest request={.id="first000001"};
-    for(int mode=0;mode<4;++mode) {
-        metadata_error=mode==1;wrong_id=mode==2;original_success=mode==3;
-        request.original_titles=original_success;
-        script_autoplay(request.id,"second00001","");
-        MediaItem *item=run_autoplay(NULL,&request,1,NULL);assert(item);
-        assert(!strcmp(item->id,"second00001"));
-        const char *expected=mode==3?"Original autoplay":mode==0?"Current video":"second00001";
-        assert(!strcmp(player_video_title_for(item,request.original_titles),expected));
-        free_autoplay_result(item);
+static void test_autoplay_retry(void) {
+    AutoplayRequest req={.id="first000001",.deadline=player_clock_ms()+20000};
+    const struct {CURLcode code; long status; int failures, attempts; bool stop;} cases[]={
+        {CURLE_OPERATION_TIMEDOUT,0,1,2,false},{CURLE_COULDNT_RESOLVE_HOST,0,1,2,false},
+        {CURLE_COULDNT_CONNECT,0,1,2,false},{CURLE_SEND_ERROR,0,1,2,false},
+        {CURLE_RECV_ERROR,0,1,2,false},{CURLE_GOT_NOTHING,0,1,2,false},
+        {CURLE_OK,408,1,2,false},{CURLE_OK,500,1,2,false},{CURLE_OK,502,1,2,false},
+        {CURLE_OK,503,1,2,false},{CURLE_OK,504,2,2,false},{CURLE_OK,429,1,1,false},
+        {CURLE_OK,403,1,1,false},{CURLE_PEER_FAILED_VERIFICATION,0,1,1,false},
+        {CURLE_WRITE_ERROR,0,1,1,false},{CURLE_OUT_OF_MEMORY,0,1,1,false},
+        {CURLE_RECV_ERROR,429,1,1,false},{CURLE_OPERATION_TIMEDOUT,0,1,1,true}
+    };
+    for(size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        int before=autoplay_posts;
+        transfer_failure=cases[i].code;http_failure=cases[i].status;
+        failures_left=cases[i].failures;pool_stopping=cases[i].stop;
+        script_autoplay(req.id,"second00001","");
+        MediaItem *item=run_autoplay(NULL,&req,1,NULL);
+        assert(autoplay_posts==before+cases[i].attempts && last_timeout==9000);
+        assert((item!=NULL)==(cases[i].attempts>cases[i].failures));
+        if(item) assert(!strcmp(item->id,"second00001"));
+        free_autoplay_result(item);autoplay_expected_id=NULL;
     }
-    metadata_error=wrong_id=0;original_success=false;assert(autoplay_posts==before+4);
+    pool_stopping=false;
+    int before=autoplay_posts;
+    req.deadline=0;assert(!run_autoplay(NULL,&req,1,NULL));
+    req.deadline=player_clock_ms()+1400;assert(!run_autoplay(NULL,&req,1,NULL));
+    assert(autoplay_posts==before);
+    req.deadline=player_clock_ms()+4000;
+    script_autoplay(req.id,NULL,"");assert(!run_autoplay(NULL,&req,1,NULL));
+    assert(last_timeout<=3500 && autoplay_posts==before+1);
+    script_autoplay(req.id,NULL,"");strcpy(autoplay_body,"{");
+    assert(!run_autoplay(NULL,&req,1,NULL) && autoplay_posts==before+2);
+}
+static void finish_title(AppState *a) {
+    assert(title_request);
+    title_result.data=title_work(NULL,title_request,title_result.request_gen,NULL);
+    title_free(title_request);title_request=NULL;
+    handle_autoplay_title_result(a,&title_result);http_result_free(&title_result);
 }
 static AppPlayback *queue_setup(AppState *a, UiState *ui) {
     *a=(AppState){.ui=ui};a->cfg.autoplay=true;
@@ -465,9 +518,10 @@ static void test_queue_toggles_and_failures(void) {
     a.cfg.autoplay=true;assert(playback_tick(&a,p,&restore));
     queue_successor(&a,p,"second00001");assert(p->successor.id[0]);
     assert(playback_tick(&a,p,&restore));queue_failure=1;
-    assert(playback_tick(&a,p,&restore));assert(p->extension_stopped && p->retained_count==2);
+    assert(playback_tick(&a,p,&restore));assert(!p->extension_stopped && p->retained_count==2);
     queue_select(1);assert(playback_tick(&a,p,&restore));
-    assert(!strcmp(p->current.id,"second00001"));
+    assert(!strcmp(p->current.id,"second00001") && p->pending);
+    discard_autoplay();
     queue_select(0);assert(playback_tick(&a,p,&restore));
     playback_remove(&a,&a.playback,false);queue_failure=0;
     p=queue_setup(&a,&ui);assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
@@ -475,7 +529,76 @@ static void test_queue_toggles_and_failures(void) {
     assert(playback_tick(&a,p,&restore));assert(p->extension_stopped && !queue_commands[PLAYER_QUEUE_APPEND]);
     playback_remove(&a,&a.playback,false);
 }
+static void test_title_failures(void) {
+    for(int failure=0;failure<5;++failure) {
+        UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+        assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+        queue_successor(&a,p,"second00001");assert(playback_tick(&a,p,&restore));
+        int sent=submissions;
+        fail_action=PLAYER_QUEUE_TITLE;action_ack=failure==0 ? -1 : failure==3 ? 1 : 0;
+        assert(playback_tick(&a,p,&restore));fail_action=-1;
+        if(failure==2) p->mutation_deadline=0;
+        if(failure==1 || failure==4) queue_sample.queue_result=-1;
+        queue_sample.loaded=false;
+        assert(playback_tick(&a,p,&restore) && !request && !p->queue_stage);
+        assert(p->compatibility_noticed && !p->extension_stopped);
+        queue_select(1);queue_sample.loaded=true;
+        if(failure==4) {
+            queue_sample.queue[0].id=99;assert(!playback_tick(&a,p,&restore) && !restore && !request);
+        } else {
+            assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+            assert(p->pending && submissions==sent+1 && !strcmp(ui.playing,"second00001"));
+            discard_autoplay();
+        }
+        assert(queue_commands[PLAYER_QUEUE_TITLE]==2 && queue_commands[PLAYER_QUEUE_APPEND]==1);
+        playback_remove(&a,&a.playback,false);
+    }
+}
+static void test_late_next(void) {
+    enum { LOADED, LOADING, SOURCE, WRONG_ENTRY, WRONG_PATH, EDITED, OFF, UNRESOLVED };
+    for(int failure=0;failure<3;++failure) for(int mode=LOADED;mode<=UNRESOLVED;++mode) {
+        UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+        char directory[4096];regression_temp_dir(directory,sizeof(directory));
+        snprintf(a.cfg.config_dir,sizeof(a.cfg.config_dir),"%s",directory);a.cfg.save_history=true;
+        assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+        queue_successor(&a,p,"second00001");
+        for(int i=0;i<3;++i) assert(playback_tick(&a,p,&restore));
+        int sent=submissions;
+        queue_sample.eof=true;fail_action=PLAYER_QUEUE_NEXT;action_ack=failure==0 ? -1 : 0;
+        assert(playback_tick(&a,p,&restore) && p->queue_stage==5);fail_action=-1;
+        assert(p->late_advance_entry==1 && p->late_successor==queue_sample.queue[1].id);
+        if(failure==1) queue_sample.queue_result=-1;
+        if(mode==LOADING || mode==UNRESOLVED) {
+            queue_sample.loaded=false;queue_sample.entry=0;
+            assert(playback_tick(&a,p,&restore) && p->queue_stage==5 && !request && !ui.watched);
+            queue_sample.queue_result=0;
+        }
+        if(failure==2 || mode==UNRESOLVED) p->mutation_deadline=0;
+        if(mode!=SOURCE && mode!=UNRESOLVED) {
+            queue_select(1);queue_sample.loaded=true;queue_sample.eof=false;
+        }
+        if(mode==WRONG_ENTRY) queue_sample.entry=777;
+        if(mode==WRONG_PATH) strcpy(queue_sample.path,"foreign");
+        if(mode==EDITED) strcpy(queue_sample.queue[0].url,"foreign");
+        if(mode==OFF) a.cfg.autoplay=false;
+        if(mode==WRONG_ENTRY || mode==WRONG_PATH || mode==EDITED) {
+            assert(!playback_tick(&a,p,&restore) && !restore && !ui.watched && !request);
+        } else {
+            assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+            bool recovered=mode==LOADED || mode==LOADING;
+            assert(!p->late_successor && p->pending==recovered && submissions==sent+recovered);
+            assert(ui.watched==(recovered || mode==OFF));
+            if(recovered) assert(!strcmp(ui.playing,"second00001") && !p->extension_stopped);
+            else assert(!request && p->extension_stopped);
+        }
+        assert(queue_commands[PLAYER_QUEUE_NEXT]==1 && queue_commands[PLAYER_QUEUE_APPEND]==1);
+        assert(p->forward_count==1 && p->visited_count==2);
+        discard_autoplay();playback_remove(&a,&a.playback,false);
+        history_free(&a.history);history_store_close(a.history_store);regression_remove_dir(directory);
+    }
+}
 static void test_owned_queue(void) {
+    memset(queue_commands,0,sizeof(queue_commands));
     UiState ui={0};AppState a={.ui=&ui};
     a.cfg.autoplay=true;a.host.sample=sample_queue;a.host.queue=fake_queue;
     MediaItem item={.kind=ITEM_VIDEO,.title="Initial"};strcpy(item.id,"first000001");
@@ -744,7 +867,52 @@ static void deliver_autoplay(AppState *a, const char *source, const char *target
     http_result_free(&result);
 }
 
-static void test_repeat_recovery_queue(void) {
+static void test_autoplay_metadata(void) {
+    enum { DETAIL, FAILED, WRONG, ORIGINAL, STALE, DISABLED, REJECTED, EXPIRED, APPENDING, LATE, OTHER_ID, OFF };
+    for(int mode=DETAIL;mode<=OFF;++mode) {
+        UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+        metadata_error=mode==FAILED;wrong_id=mode==WRONG;
+        a.cfg.original_titles=original_success=mode==ORIGINAL;
+        assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+        assert(((AutoplayRequest *)request)->deadline==p->deadline);
+        if(mode==EXPIRED) p->deadline=0;
+        if(mode==OFF) a.cfg.autoplay=false;
+        reject=mode==REJECTED;
+        deliver_autoplay(&a,"first000001","second00001","");reject=0;
+        if(mode==EXPIRED || mode==OFF) {
+            assert(!p->successor.id[0] && !title_request && !p->pending);
+        } else {
+            assert(!strcmp(p->successor.id,"second00001") && !p->successor.title);
+            if(mode==STALE) ++title_result.request_gen;
+            if(mode==DISABLED) a.cfg.autoplay=false;
+            if(mode==OTHER_ID) strcpy(((AutoplayTitleRequest *)title_request)->id,"third000001");
+            if(mode==APPENDING || mode==LATE) assert(playback_tick(&a,p,&restore));
+            if(mode==LATE) {
+                queue_sample.eof=true;
+                assert(playback_tick(&a,p,&restore));
+                assert(!strcmp(queue_sample.queue[1].title,"second00001"));
+                AutoplayTitleResult late={.id="second00001",.title="Too late"};
+                HttpResult r={.request_gen=p->generation,.data=&late};
+                handle_autoplay_title_result(&a,&r);assert(!p->retained[1].title);
+                queue_select(1);queue_sample.eof=false;
+                assert(playback_tick(&a,p,&restore) && p->pending);
+                discard_autoplay();
+            }
+            if(mode!=REJECTED) finish_title(&a);
+            else assert(!title_request);
+            if(mode==LATE) {
+                assert(!p->retained[1].title && !p->current.title && queue_commands[PLAYER_QUEUE_TITLE]==2);
+            } else {
+                const char *expected=mode==ORIGINAL ? "Original autoplay" :
+                    mode==DETAIL || mode==APPENDING ? "Current video" : "second00001";
+                assert(!strcmp(player_video_title_for(&p->successor,a.cfg.original_titles),expected));
+            }
+        }
+        playback_remove(&a,&a.playback,false);
+    }
+    metadata_error=wrong_id=0;original_success=false;
+}
+static void test_repeat_recovery_queue(const char *target) {
     const double durations[]={360,420,1800};
     for(size_t d=0;d<sizeof(durations)/sizeof(*durations);++d) {
         UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
@@ -756,14 +924,14 @@ static void test_repeat_recovery_queue(void) {
         a.host.keep_open=keep_capture;keep_calls=0;strcpy(queue_sample.keep_open,"no");
         int sent=submissions,posts=autoplay_posts;
         assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
-        for(unsigned tail=1;tail<=9;++tail) {
+        unsigned last=target ? 9 : 8;
+        for(unsigned tail=1;tail<=last;++tail) {
             char next[12],cards[256];
             snprintf(next,sizeof(next),"video%06u",tail+1);
             assert(p->pending && submissions==sent+(int)tail);
             int watches=ui.watched;
             if(tail==7 || tail==8) {
-                /* Both lookups return the same ranking. The second must skip entry 8. */
-                deliver_autoplay(&a,p->current.id,"video000004",repeat_cards);
+                deliver_autoplay(&a,p->current.id,target,repeat_cards);
             } else {
                 snprintf(cards,sizeof(cards),
                     "{\"compactVideoRenderer\":{\"videoId\":\"unrelated01\"}},"
@@ -775,6 +943,7 @@ static void test_repeat_recovery_queue(void) {
             for(int poll=0;poll<4;++poll) assert(playback_tick(&a,p,&restore));
             assert(!request && autoplay_posts==posts+(int)tail && submissions==sent+(int)tail);
             assert(queue_commands[PLAYER_QUEUE_APPEND]==(int)tail && ui.watched==watches);
+            assert(!strcmp(ui.playing,p->current.id));
             assert(queue_sample.queue_count==tail+1 && p->retained_count==tail+1);
             assert(!p->retained_played[tail] && !strcmp(p->retained[tail].id,next));
             const char *title=tail==7 ? "Eighth" : tail==8 ? "Ninth" : "Up next";
@@ -782,13 +951,19 @@ static void test_repeat_recovery_queue(void) {
             queue_select(tail);assert(playback_tick(&a,p,&restore));
             assert(!strcmp(ui.playing,next) && ui.watched==watches+a.cfg.save_history);
         }
-        assert(p->visited_count==10 && p->forward_count==9);
-        deliver_autoplay(&a,"video000010","video000004",repeat_cards);
+        assert(p->visited_count==last+1 && p->forward_count==last);
+        int appends=queue_commands[PLAYER_QUEUE_APPEND];
+        assert(playback_tick(&a,p,&restore) && p->pending);
+        int watches=ui.watched;
+        deliver_autoplay(&a,p->current.id,target,repeat_cards);
+        assert(!p->pending && p->extension_stopped && !p->successor.id[0]);
         queue_sample.eof=true;
+        assert(playback_tick(&a,p,&restore) && !request);
+        assert(queue_commands[PLAYER_QUEUE_APPEND]==appends && ui.watched==watches);
         assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
-        assert(p->extension_stopped && !request && submissions==sent+10 && autoplay_posts==posts+10);
+        assert(p->extension_stopped && !request && submissions==sent+(int)last+1 && autoplay_posts==posts+(int)last+1);
         assert(keep_calls==2 && keep_resume && !strcmp(queue_sample.keep_open,"no"));
-        assert(queue_commands[PLAYER_QUEUE_APPEND]==9);
+        assert(queue_commands[PLAYER_QUEUE_APPEND]==(int)last);
         playback_remove(&a,&a.playback,false);
         history_free(&a.history);history_store_close(a.history_store);regression_remove_dir(directory);
     }
@@ -802,26 +977,51 @@ static bool advance_recovered(void *ctx, const TuiTubeConfig *cfg, const MediaIt
     return true;
 }
 
-static void test_repeat_recovery_fallback(void) {
+static void test_blocked_retry(void) {
+    for(int native=0;native<=1;++native) {
+        UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+        int advances=0,posts=autoplay_posts,sent=submissions;
+        a.play_ctx=&advances;a.host.advance=advance_recovered;
+        a.cfg.hide_members_only=a.cfg.hide_shorts=true;
+        queue_sample.version_supported=native;
+        strcpy(p->visited[p->visited_count++],"video000004");
+        assert(playback_tick(&a,p,&restore) && playback_tick(&a,p,&restore));
+        failures_left=1;transfer_failure=CURLE_OK;http_failure=503;
+        deliver_autoplay(&a,"first000001","members0001",repeat_cards);
+        assert(autoplay_posts==posts+2 && submissions==sent+1 && !strcmp(p->successor.id,"video000008"));
+        queue_sample.eof=true;
+        assert(playback_tick(&a,p,&restore));
+        if(native) {
+            assert(playback_tick(&a,p,&restore));queue_select(1);queue_sample.eof=false;
+            assert(playback_tick(&a,p,&restore) && p->pending && queue_commands[PLAYER_QUEUE_APPEND]==1);
+            discard_autoplay();
+        } else assert(advances==1);
+        assert(!strcmp(p->current.id,"video000008"));
+        playback_remove(&a,&a.playback,false);
+    }
+}
+static void test_repeat_recovery_fallback(const char *target) {
     UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
     int advances=0;
     a.play_ctx=&advances;a.host.advance=advance_recovered;a.host.keep_open=keep_capture;
     a.cfg.hide_members_only=a.cfg.hide_shorts=true;
     queue_sample.version_supported=false;
     strcpy(p->visited[p->visited_count++],"video000004");
+    a.cfg.original_titles=original_success=true;
     assert(playback_tick(&a,p,&restore) && p->mode==PLAYER_MODE_FALLBACK);
-    deliver_autoplay(&a,"first000001","video000004",repeat_cards);
+    deliver_autoplay(&a,"first000001",target,repeat_cards);
     assert(playback_tick(&a,p,&restore) && !advances);
     queue_sample.eof=true;
     assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
     assert(advances==1 && !p->entry && !queue_commands[PLAYER_QUEUE_APPEND]);
+    finish_title(&a);assert(!p->current.original_title);original_success=false;
 
     queue_sample.eof=false;queue_sample.entry=2;
     assert(player_build_playback_url(&p->current,queue_sample.path,sizeof(queue_sample.path)));
     strcpy(queue_sample.keep_open,"always");keep_calls=0;
     assert(playback_tick(&a,p,&restore) && !strcmp(ui.playing,"video000008"));
     assert(!strcmp(queue_sample.keep_open,"yes"));
-    deliver_autoplay(&a,"video000008","video000004",
+    deliver_autoplay(&a,"video000008",target,
         "{\"compactVideoRenderer\":{\"videoId\":\"first000001\"}},"
         "{\"compactVideoRenderer\":{\"videoId\":\"video000008\"}}");
     int sent=submissions;
@@ -1037,9 +1237,13 @@ int main(int argc, char **argv) {
     test_follow_presentation();
     test_follow_fallback();
     test_host_chapter_serialization();
+    test_autoplay_retry();
     test_autoplay_metadata();
-    test_repeat_recovery_queue();
-    test_repeat_recovery_fallback();
+    test_blocked_retry();
+    test_repeat_recovery_queue("video000004");
+    test_repeat_recovery_queue(NULL);
+    test_repeat_recovery_fallback("video000004");
+    test_repeat_recovery_fallback(NULL);
     test_repeat_recovery_sessions();
     test_queue_modes();
     test_queue_loading_transition();
@@ -1047,6 +1251,8 @@ int main(int argc, char **argv) {
     test_queue_bounds_and_navigation();
     test_fallback_confirmation();
     test_queue_toggles_and_failures();
+    test_title_failures();
+    test_late_next();
     test_owned_queue();
     submissions=0;
     char directory[4096];regression_temp_dir(directory,sizeof(directory));

@@ -31,6 +31,7 @@ static const char *job_operation(HttpJobType type) {
         case JOB_FEED: return "feed";
         case JOB_RESOLVE_URL: return "resolve";
         case JOB_AUTOPLAY: return "autoplay";
+        case JOB_AUTOPLAY_TITLE: return "autoplay_title";
         case JOB_SPONSORBLOCK: return "sponsorblock";
         case JOB_HOST_VIDEO: return "host_video";
         case JOB_ORIGINAL_TITLE: return "original_title";

@@ -8,6 +8,7 @@
 
 typedef struct {
     long status_code;
+    CURLcode transfer_code;
     char *data;
     size_t len;
     char error[256];
@@ -22,6 +23,7 @@ typedef enum {
     JOB_RESOLVE_URL,
     JOB_THUMBNAIL,
     JOB_AUTOPLAY,
+    JOB_AUTOPLAY_TITLE,
     JOB_ORIGINAL_TITLE,
     JOB_SPONSORBLOCK,
     JOB_HOST_VIDEO
@@ -53,7 +55,7 @@ void http_global_cleanup(void);
 bool http_get(CURL *reuse_handle, const char *url, size_t max_bytes, HttpResponse *out);
 bool http_post_json(CURL *reuse_handle, const char *url, const char *json_body,
                     const char *const *headers, size_t header_count,
-                    size_t max_bytes, HttpResponse *out);
+                    size_t max_bytes, long timeout_ms, HttpResponse *out);
 void http_response_free(HttpResponse *res);
 
 /* Destroy joins all started workers before releasing shared state.
@@ -69,6 +71,7 @@ bool http_pool_submit(HttpPool *pool, HttpJobType type, uint64_t request_gen,
                       HttpFreeFn free_arg, HttpFreeFn free_res);
 bool http_pool_should_cancel(HttpPool *pool, uint64_t request_gen);
 bool http_pool_should_cancel_detail(HttpPool *pool, uint64_t detail_gen);
+bool http_pool_should_stop(HttpPool *pool);
 void http_pool_drop_thumbnails(HttpPool *pool);
 void http_pool_set_active_gen(HttpPool *pool, uint64_t gen);
 void http_pool_set_active_detail_gen(HttpPool *pool, uint64_t gen);

@@ -195,6 +195,22 @@ static void test_queue_transition_guard(void) {
             assert(yyjson_equals_str(yyjson_arr_get(args,1),"playlist/1/title"));
             assert(yyjson_equals_str(yyjson_arr_get(args,2),"Second"));yyjson_doc_free(doc);
         } else assert(!o->queue_pending && o->queue_result==-1 && !o->output_len);
+        if(kind==PLAYER_QUEUE_NEXT) {
+            assert(observer_flush(o)>=0 && recv(sockets[1],line,sizeof(line),MSG_DONTWAIT)<0);
+            assert(errno==EAGAIN || errno==EWOULDBLOCK);
+            assert(fcntl(sockets[0],F_SETFL,O_NONBLOCK)==0);
+            PlayerPlayback state={0};assert(player_observer_poll(o,&state)==0);
+            const char *data[]={"\"second\"","\"yes\"",
+                "[{\"id\":7,\"filename\":\"first\"},{\"id\":8,\"filename\":\"second\",\"playing\":true}]",
+                "false","2","\"no\"","\"no\"","1"};
+            for(size_t i=0;i<8;++i) {
+                int n=snprintf(reply,sizeof(reply),"{\"request_id\":%zu,\"error\":\"success\",\"data\":%s}\n",
+                               i+OBS_PATH,data[i]);
+                assert(n>0 && (size_t)n<sizeof(reply) && write(sockets[1],reply,(size_t)n)==n);
+            }
+            assert(player_observer_poll(o,&state)==1 && state.loaded && state.queue_result==-1);
+            assert(state.queue_valid && state.queue_count==2 && state.entry==8 && !strcmp(state.path,"second"));
+        }
         close(sockets[1]);player_observer_destroy(o);
     }
     config_free(&cfg);

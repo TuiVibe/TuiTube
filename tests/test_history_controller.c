@@ -62,7 +62,8 @@ bool http_request(CURL *c,const char *url,const char *body,const char **h,size_t
 bool http_get(CURL *c,const char *url,size_t max,HttpResponse *r) {
     (void)c;(void)url;(void)max;(void)r;assert(false);return false;
 }
-bool http_post_json(CURL *c,const char *url,const char *body,const char *const *h,size_t n,size_t max,HttpResponse *r) {
+bool http_post_json(CURL *c,const char *url,const char *body,const char *const *h,size_t n,size_t max,long timeout_ms,HttpResponse *r) {
+    assert(timeout_ms == 0);
     (void)c;(void)url;(void)body;(void)h;(void)n;(void)max;(void)r;assert(false);return false;
 }
 void http_response_free(HttpResponse *r) {free(r->data);}

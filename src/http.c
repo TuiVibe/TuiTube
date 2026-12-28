@@ -181,7 +181,7 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
 static bool perform_curl(CURL *reuse_handle, const char *url,
                          const char *post_body,
                          const char *const *headers, size_t header_count,
-                         size_t max_bytes, HttpResponse *out) {
+                         size_t max_bytes, long timeout_ms, HttpResponse *out) {
     memset(out, 0, sizeof(*out));
 #ifdef TT_DIAGNOSTICS
     const char *endpoint = http_diagnostic_endpoint(url);
@@ -241,8 +241,22 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
+    CURLcode option_rc;
+    if (timeout_ms > 0) {
+        long connect_ms = timeout_ms < 10000L ? timeout_ms : 10000L;
+        option_rc = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
+        if (option_rc == CURLE_OK) option_rc = curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    } else {
+        option_rc = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        if (option_rc == CURLE_OK) option_rc = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
+    }
+    if (option_rc != CURLE_OK) {
+        snprintf(out->error, sizeof(out->error), "%s", curl_easy_strerror(option_rc));
+        if (slist) curl_slist_free_all(slist);
+        if (reuse_handle) curl_easy_reset(curl);
+        else curl_easy_cleanup(curl);
+        return false;
+    }
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 2L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, HTTP_USER_AGENT);
@@ -274,6 +288,7 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
     }
 
     CURLcode rc = curl_easy_perform(curl);
+    out->transfer_code = rc;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &out->status_code);
 #ifdef TT_DIAGNOSTICS
     double elapsed_seconds = 0.0;
@@ -314,14 +329,14 @@ static bool perform_curl(CURL *reuse_handle, const char *url,
 }
 
 bool http_get(CURL *reuse_handle, const char *url, size_t max_bytes, HttpResponse *out) {
-    return perform_curl(reuse_handle, url, NULL, NULL, 0, max_bytes, out);
+    return perform_curl(reuse_handle, url, NULL, NULL, 0, max_bytes, 0, out);
 }
 
 bool http_post_json(CURL *reuse_handle, const char *url, const char *json_body,
                     const char *const *headers, size_t header_count,
-                    size_t max_bytes, HttpResponse *out) {
+                    size_t max_bytes, long timeout_ms, HttpResponse *out) {
     return perform_curl(reuse_handle, url, json_body ? json_body : "{}",
-                        headers, header_count, max_bytes, out);
+                        headers, header_count, max_bytes, timeout_ms, out);
 }
 
 void http_response_free(HttpResponse *res) {
@@ -378,19 +393,19 @@ static void worker_main_impl(HttpPool *pool) {
             break;
         }
 
-        /* Priority: interactive > background original-title > thumbnail */
+        /* Priority: interactive > optional title enrichment > thumbnail */
         size_t pick = 0;
         size_t title_pick = 0;
         bool has_title = false;
         bool has_interactive = false;
         for (size_t i = 0; i < pool->job_count; i++) {
             HttpJobType t = pool->jobs[i].type;
-            if (t != JOB_ORIGINAL_TITLE && t != JOB_THUMBNAIL) {
+            if (t != JOB_ORIGINAL_TITLE && t != JOB_AUTOPLAY_TITLE && t != JOB_THUMBNAIL) {
                 pick = i;
                 has_interactive = true;
                 break;
             }
-            if (!has_title && t == JOB_ORIGINAL_TITLE) {
+            if (!has_title && (t == JOB_ORIGINAL_TITLE || t == JOB_AUTOPLAY_TITLE)) {
                 title_pick = i;
                 has_title = true;
             }
@@ -413,7 +428,8 @@ static void worker_main_impl(HttpPool *pool) {
         bool stale = false;
         if (job.type == JOB_DETAIL) {
             stale = (job.request_gen < active_detail_gen);
-        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY && job.type != JOB_SPONSORBLOCK &&
+        } else if (job.type != JOB_THUMBNAIL && job.type != JOB_AUTOPLAY &&
+                   job.type != JOB_AUTOPLAY_TITLE && job.type != JOB_SPONSORBLOCK &&
                    job.type != JOB_HOST_VIDEO) {
             stale = (job.request_gen < active_gen);
         }
@@ -626,6 +642,12 @@ static bool evict_one_job_locked(HttpPool *pool) {
         }
     }
     for (size_t i = 0; i < pool->job_count; i++) {
+        if (pool->jobs[i].type == JOB_AUTOPLAY_TITLE) {
+            remove_queued_job_locked(pool, i);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < pool->job_count; i++) {
         if (pool->jobs[i].type == JOB_DETAIL &&
             pool->jobs[i].request_gen < pool->active_detail_gen) {
             remove_queued_job_locked(pool, i);
@@ -746,6 +768,14 @@ bool http_pool_should_cancel_detail(HttpPool *pool, uint64_t detail_gen) {
     bool cancel = pool->stop || (detail_gen < pool->active_detail_gen);
     pool_unlock(pool);
     return cancel;
+}
+
+bool http_pool_should_stop(HttpPool *pool) {
+    if (!pool) return false;
+    pool_lock(pool);
+    bool stop = pool->stop;
+    pool_unlock(pool);
+    return stop;
 }
 
 void http_pool_post_progress(HttpPool *pool, HttpJobType type, uint64_t gen, const char *msg) {

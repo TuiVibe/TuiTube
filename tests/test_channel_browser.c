@@ -65,8 +65,9 @@ static void field(yyjson_val *root, const char *key, const char *expected) {
     else { const char *s = yyjson_get_str(v); assert(s && !strcmp(s, expected)); }
 }
 bool http_post_json(CURL *c, const char *url, const char *body, const char *const *h,
-                    size_t n, size_t max, HttpResponse *r) {
+                    size_t n, size_t max, long timeout_ms, HttpResponse *r) {
     (void)c; (void)h; (void)n; (void)max;
+    assert(timeout_ms == 0);
     assert(strstr(url, "/browse?") && post_at < post_count);
     ExpectedPost *p = &posts[post_at++];
     yyjson_doc *doc = yyjson_read(body, strlen(body), 0); assert(doc);

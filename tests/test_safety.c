@@ -74,6 +74,19 @@ static void assert_fds_closed(void) {
 #define pipe test_pipe
 static int perform_calls, freed_headers, pool_alloc_calls, fail_pool_alloc = -1;
 static int curl_cleanups, curl_resets;
+static long connect_timeout, total_timeout;
+static bool reject_timeout;
+static CURLcode test_setopt(CURL *curl, CURLoption option, ...) {
+    (void)curl;
+    va_list args;
+    va_start(args, option);
+    if (option == CURLOPT_CONNECTTIMEOUT || option == CURLOPT_CONNECTTIMEOUT_MS)
+        connect_timeout = va_arg(args, long) * (option == CURLOPT_CONNECTTIMEOUT ? 1000 : 1);
+    if (option == CURLOPT_TIMEOUT || option == CURLOPT_TIMEOUT_MS)
+        total_timeout = va_arg(args, long) * (option == CURLOPT_TIMEOUT ? 1000 : 1);
+    va_end(args);
+    return reject_timeout && option == CURLOPT_TIMEOUT_MS ? CURLE_UNKNOWN_OPTION : CURLE_OK;
+}
 static void test_cleanup(CURL *curl) { curl_cleanups++; curl_easy_cleanup(curl); }
 static void test_reset(CURL *curl) { curl_resets++; curl_easy_reset(curl); }
 static size_t requested_capacity;
@@ -99,6 +112,8 @@ static void *test_pool_calloc(size_t n, size_t size) {
 #define pthread_mutex_destroy test_mutex_destroy
 #define pthread_cond_destroy test_cond_destroy
 #define calloc test_pool_calloc
+#undef curl_easy_setopt
+#define curl_easy_setopt test_setopt
 #define curl_easy_perform test_perform
 #define curl_slist_free_all test_headers_free
 #define pthread_create test_create
@@ -116,6 +131,7 @@ static void *test_pool_calloc(size_t n, size_t size) {
 #undef pthread_cond_destroy
 #undef calloc
 #undef curl_easy_perform
+#undef curl_easy_setopt
 #undef curl_slist_free_all
 #undef pthread_create
 #undef pthread_join
@@ -296,16 +312,28 @@ int main(void) {
     CURL *curl = curl_easy_init();
     HttpResponse response;
     curl_cleanups = curl_resets = 0;
-    assert(!http_post_json(curl, "http://invalid.invalid", "{}", headers, 2, 10, &response));
+    assert(!http_post_json(curl, "http://invalid.invalid", "{}", headers, 2, 10, 0, &response));
     assert(header_calls == 2 && freed_headers == 1 && perform_calls == 0);
     assert(strstr(response.error, "allocate"));
     assert(curl_cleanups == 0 && curl_resets == 2);
     header_calls = curl_cleanups = curl_resets = 0;
-    assert(!http_post_json(NULL, "http://invalid.invalid", "{}", headers, 2, 10, &response));
+    assert(!http_post_json(NULL, "http://invalid.invalid", "{}", headers, 2, 10, 0, &response));
     assert(header_calls == 2 && freed_headers == 2 && perform_calls == 0);
     assert(curl_cleanups == 1 && curl_resets == 0);
     assert(!http_get(curl, "http://invalid.invalid", SIZE_MAX, &response));
     assert(perform_calls == 0 && strstr(response.error, "size limit"));
+    assert(!http_get(curl, "http://invalid.invalid", 10, &response));
+    assert(connect_timeout == 10000 && total_timeout == 25000 && response.transfer_code == CURLE_FAILED_INIT);
+    assert(!http_post_json(NULL, "http://invalid.invalid", "{}", NULL, 0, 10, 12000, &response));
+    assert(connect_timeout == 10000 && total_timeout == 12000 && perform_calls == 2);
+    reject_timeout = true;
+    curl_cleanups = curl_resets = 0;
+    for (int borrowed = 0; borrowed < 2; ++borrowed) {
+        assert(!http_post_json(borrowed ? curl : NULL, "http://invalid.invalid", "{}", headers, 1, 10, 1500, &response));
+        assert(connect_timeout == 1500 && total_timeout == 1500 && response.transfer_code == CURLE_OK);
+    }
+    assert(curl_cleanups == 1 && curl_resets == 2 && freed_headers == 4 && perform_calls == 2);
+    reject_timeout = false;
     curl_easy_reset(curl);
     curl_easy_cleanup(curl);
     MediaItem source = {.title="title", .original_title="original", .original_description="desc",

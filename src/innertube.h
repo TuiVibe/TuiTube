@@ -111,7 +111,8 @@ bool innertube_parse_autoplay_json(const char *json, size_t len, const char *vid
                                   bool hide_members_only, bool hide_shorts, MediaItem *out);
 bool innertube_autoplay(CURL *curl, const char *video_id,
                         const char *const *visited_ids, size_t visited_count,
-                        bool hide_members_only, bool hide_shorts, MediaItem *out);
+                        bool hide_members_only, bool hide_shorts, long timeout_ms,
+                        bool *retryable, MediaItem *out);
 bool innertube_next(CURL *curl, const char *video_id, const char *continuation,
                     MediaItem *out_details, MediaList *out_recommended,
                     char *err_buf, size_t err_cap);

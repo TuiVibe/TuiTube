@@ -160,7 +160,7 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `original_titles` (**Original Titles and Descriptions**) | `true` | Boolean | Best-effort original titles/selected descriptions; false uses localized metadata. App UI remains English. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `false` | Boolean | Show view counts/dates in rows. Available relative publish age always appears. |
 | `single_click_select` (**Single-Click to Open**) | `false` | Boolean | Activate (play video / open channel or playlist) on single click instead of double click. |
-| `autoplay` | `false` | Boolean | Follow YouTube’s Up next in mpv while the app or host runs. If it repeats a video from this session, TuiTube picks the first eligible unplayed video from the same recommendations. Autoplay stops if none qualify. Compatible mpv keeps Previous/Next history. Older mpv replaces the video at EOF. Turning autoplay off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
+| `autoplay` | `false` | Boolean | Follow YouTube’s Up next in mpv while the app or host runs. For repeated, omitted, or members-only-filtered choices, TuiTube tries the first eligible unplayed recommendation from the same response. Titles are best-effort; autoplay stops when the ranking is exhausted or no eligible choice remains. Compatible mpv keeps Previous/Next history. Older mpv replaces the video at EOF. Turning autoplay off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
 
 Feed shows surviving live items first, then dated uploads newest first, then
 items with unknown dates. Live items, date ties, and undated items keep their

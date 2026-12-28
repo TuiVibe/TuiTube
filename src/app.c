@@ -1068,7 +1068,7 @@ struct AppPlayback {
     long long cleanup_entry;
     bool cleanup_off;
     bool retained_played[TT_PLAYER_QUEUE_CAP];
-    long long late_advance_entry;
+    long long late_advance_entry, late_successor;
 
     char visited[TT_PLAYER_REPLACEMENT_LIMIT + 1][sizeof(((MediaItem *)0)->id)];
     size_t visited_count;
@@ -1620,7 +1620,8 @@ typedef struct {
     char id[sizeof(((MediaItem *)0)->id)];
     char visited[TT_PLAYER_QUEUE_CAP][sizeof(((MediaItem *)0)->id)];
     size_t visited_count;
-    bool hide_members_only, hide_shorts, original_titles;
+    bool hide_members_only, hide_shorts;
+    uint64_t deadline;
 } AutoplayRequest;
 
 static void free_autoplay_result(void *data) {
@@ -1629,35 +1630,112 @@ static void free_autoplay_result(void *data) {
     free(item);
 }
 
-static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) {
+typedef struct {
+    char id[sizeof(((MediaItem *)0)->id)];
+    bool need_title;
+    bool original_titles;
+} AutoplayTitleRequest;
+
+typedef struct {
+    char id[sizeof(((MediaItem *)0)->id)];
+    char *title;
+    char *original_title;
+} AutoplayTitleResult;
+
+static void free_autoplay_title_result(void *data) {
+    AutoplayTitleResult *result = data;
+    if (!result) return;
+    free(result->title);
+    free(result->original_title);
+    free(result);
+}
+
+static void *run_autoplay_title(CURL *curl, void *data, uint64_t gen, HttpPool *pool) {
     (void)gen;
     (void)pool;
+    AutoplayTitleRequest *req = data;
+    AutoplayTitleResult *result = calloc(1, sizeof(*result));
+    if (!result) return NULL;
+    snprintf(result->id, sizeof(result->id), "%s", req->id);
+    if (req->need_title) {
+        MediaItem detail = {0};
+        if (innertube_next(curl, req->id, NULL, &detail, NULL, NULL, 0) &&
+            !strcmp(detail.id, req->id) && detail.title && detail.title[0]) {
+            result->title = detail.title;
+            detail.title = NULL;
+        }
+        media_item_free_fields(&detail);
+    }
+    if (req->original_titles) {
+        char title[4096];
+        if (innertube_resolve_original_title(curl, req->id, title, sizeof(title)))
+            result->original_title = tt_strdup(title);
+    }
+    if (!result->title && !result->original_title) {
+        free_autoplay_title_result(result);
+        return NULL;
+    }
+    return result;
+}
+
+static void request_autoplay_title(AppState *app, AppPlayback *play) {
+    bool need_title = !play->successor.title || !play->successor.title[0];
+    if (!need_title && !app->cfg.original_titles) return;
+    AutoplayTitleRequest *req = calloc(1, sizeof(*req));
+    if (!req) return;
+    snprintf(req->id, sizeof(req->id), "%s", play->successor.id);
+    req->need_title = need_title;
+    req->original_titles = app->cfg.original_titles;
+    (void)http_pool_submit(app->pool, JOB_AUTOPLAY_TITLE, play->generation, req,
+                           run_autoplay_title, free, free_autoplay_title_result);
+}
+
+static void apply_autoplay_title(MediaItem *item, const AutoplayTitleResult *result) {
+    if (result->title) {
+        char *copy = tt_strdup(result->title);
+        if (copy) { free(item->title); item->title = copy; }
+    }
+    if (result->original_title) {
+        char *copy = tt_strdup(result->original_title);
+        if (copy) { free(item->original_title); item->original_title = copy; }
+    }
+}
+
+static void handle_autoplay_title_result(AppState *app, const HttpResult *res) {
+    const AutoplayTitleResult *result = res->data;
+    if (!result || !app->cfg.autoplay) return;
+    for (AppPlayback *play = app->playback; play; play = play->next) {
+        if (!play->generation || play->generation != res->request_gen) continue;
+        if (play->successor.id[0] && !strcmp(play->successor.id, result->id)) {
+            apply_autoplay_title(&play->successor, result);
+            return;
+        }
+    }
+}
+
+static void *run_autoplay(CURL *curl, void *data, uint64_t gen, HttpPool *pool) {
+    (void)gen;
     AutoplayRequest *req = data;
-    MediaItem *item = calloc(1, sizeof(*item));
     const char *visited[TT_PLAYER_QUEUE_CAP];
     for (size_t i = 0; i < req->visited_count; ++i) visited[i] = req->visited[i];
-    if (item && innertube_autoplay(curl, req->id, visited, req->visited_count,
-                                   req->hide_members_only, req->hide_shorts, item)) {
-        if (!item->title || !item->title[0]) {
-            MediaItem detail = {0};
-            if (innertube_next(curl, item->id, NULL, &detail, NULL, NULL, 0) &&
-                !strcmp(detail.id, item->id) && detail.title && detail.title[0]) {
-                free(item->title);
-                item->title = detail.title;
-                detail.title = NULL;
-            }
-            media_item_free_fields(&detail);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint64_t now = player_clock_ms();
+        if (now >= req->deadline || req->deadline - now < 1500) {
+            TT_DIAG_JOB("WARN", "request.failed", JOB_AUTOPLAY, gen, "selection_timeout");
+            break;
         }
-        if (req->original_titles) {
-            char title[4096];
-            if (innertube_resolve_original_title(curl, item->id, title, sizeof(title))) {
-                char *copy = tt_strdup(title);
-                if (copy) { free(item->original_title); item->original_title = copy; }
-            }
-        }
-        return item;
+        uint64_t usable = req->deadline - now - 500;
+        long timeout_ms = (long)(usable < 9000 ? usable : 9000);
+        MediaItem *item = calloc(1, sizeof(*item));
+        if (!item) break;
+        bool retryable = false;
+        if (attempt) TT_DIAG_JOB("INFO", "request.retry", JOB_AUTOPLAY, gen, "transient_failure");
+        if (innertube_autoplay(curl, req->id, visited, req->visited_count,
+                               req->hide_members_only, req->hide_shorts,
+                               timeout_ms, &retryable, item)) return item;
+        free_autoplay_result(item);
+        if (!retryable || attempt != 0 || http_pool_should_stop(pool)) break;
     }
-    free_autoplay_result(item);
     return NULL;
 }
 
@@ -1670,9 +1748,10 @@ static bool request_autoplay(AppState *app, AppPlayback *play) {
     memcpy(req->visited, play->visited, req->visited_count * sizeof(req->visited[0]));
     req->hide_members_only = app->cfg.hide_members_only;
     req->hide_shorts = app->cfg.hide_shorts;
-    req->original_titles = app->cfg.original_titles;
     play->generation = ++app->play_gen;
-    play->deadline = player_clock_ms() + 20000;
+    uint64_t now = player_clock_ms();
+    play->deadline = now + 20000;
+    req->deadline = play->deadline;
     return http_pool_submit(app->pool, JOB_AUTOPLAY, play->generation, req,
                             run_autoplay, free, free_autoplay_result);
 }
@@ -1681,20 +1760,35 @@ static void handle_autoplay_result(AppState *app, const HttpResult *res) {
     for (AppPlayback *play = app->playback; play; play = play->next) {
         if (play->generation != res->request_gen || !play->pending) continue;
         play->pending = false;
+        if (!app->cfg.autoplay) {
+            play->generation = 0;
+            return;
+        }
+        if (player_clock_ms() >= play->deadline) {
+            play->extension_stopped = true;
+            TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen,
+                        "expired_autoplay_selection");
+            return;
+        }
         const MediaItem *next = res->data;
         if (!next) {
+            play->extension_stopped = true;
             TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "empty_autoplay_result");
             return;
         }
         for (size_t i = 0; i < play->visited_count; i++) {
             if (strcmp(play->visited[i], next->id) == 0) {
+                play->extension_stopped = true;
                 TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "duplicate_autoplay_item");
                 return;
             }
         }
         if (!media_item_copy(&play->successor, next)) {
             media_item_free_fields(&play->successor);
+            play->extension_stopped = true;
             TT_DIAG_JOB("WARN", "request.failed", res->job_type, res->request_gen, "copy_failed");
+        } else {
+            request_autoplay_title(app, play);
         }
         return;
     }
@@ -1707,7 +1801,8 @@ static bool queue_command(AppState *app, AppPlayback *play, PlayerQueueAction ac
     int result = play->observer ?
         (player_observer_queue(play->observer, &app->cfg, &cmd) ? 0 : -1) :
         (app->host.queue ? app->host.queue(app->play_ctx, &app->cfg, &cmd) : -1);
-    if (result < 0) return false;
+    /* A rejected Next can race an automatic advance. Reconcile on a fresh sample. */
+    if (result < 0 && stage != 5) return false;
     play->queue_stage = stage;
     play->queue_ack = result;
     play->queue_entry = entry;
@@ -1747,6 +1842,7 @@ static bool queue_confirm_current(AppState *app, AppPlayback *play,
         play->entry = state->entry;
         play->generation = 0;
         play->pending = false;
+        if (play->queue_stage != 2) media_item_free_fields(&play->successor);
         play->retained_played[current] = true;
         record_play(app, &play->current);
         if (!play->observer) app->owned_entry = state->entry;
@@ -1804,6 +1900,27 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         /* It began playing before removal: retain it and stop mutations. */
         play->extension_stopped = true;
     }
+    if (stage == 5) {
+        int ack = play->queue_ack ? play->queue_ack : state->queue_result;
+        if (ack) play->queue_ack = ack;
+        if (!app->cfg.autoplay) play->late_successor = 0;
+        bool advanced = state->loaded && state->entry == play->late_successor &&
+                        play->late_successor && play->entry == play->late_advance_entry;
+        if (now < play->mutation_deadline &&
+            (!ack || !state->loaded || (ack > 0 && state->entry == play->late_advance_entry))) {
+            if (!state->loaded) ui_set_now_playing(app->ui, play->session, NULL, NULL);
+            return true;
+        }
+        play->queue_stage = 0;
+        play->late_successor = 0;
+        if (!advanced) {
+            play->extension_stopped = true;
+        } else {
+            /* queue_shape verified every retained ID and URL. Check the loaded path too. */
+            if (strcmp(state->path, state->queue[play->retained_count - 1].url)) return false;
+            TT_DIAG("INFO", "autoplay", "advance.confirmed", "ack=%d", ack);
+        }
+    }
     bool published = false;
     for (size_t i = 0; i < play->retained_count; ++i) {
         if (play->retained_ids[i] == state->entry && state->loaded) {
@@ -1818,7 +1935,14 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
     if (play->queue_stage) {
         int ack = play->queue_ack ? play->queue_ack : state->queue_result;
         if (!ack && now < play->mutation_deadline) return true;
-        if (ack < 1) {
+        if (stage == 3) {
+            size_t tail = play->retained_count - 1;
+            const char *title = player_video_title_for(&play->retained[tail], app->cfg.original_titles);
+            if (ack < 1 || strcmp(state->queue[tail].title, title)) {
+                TT_DIAG("WARN", "autoplay", "title.degraded", "reason=unconfirmed");
+                queue_notice(app, play, true);
+            }
+        } else if (ack < 1) {
             play->extension_stopped = true;
             queue_notice(app, play, true);
             play->queue_stage = 0;
@@ -1830,31 +1954,28 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         if (stage == 2) {
             size_t i = play->retained_count;
             char url[128];
-            if (!player_build_playback_url(&play->successor, url, sizeof(url)) ||
-                strcmp(state->queue[i].url, url) || !media_item_copy(&play->retained[i], &play->successor))
-                return false;
-            play->retained_ids[i] = state->queue[i].id;
+            long long appended = state->queue[i].id;
+            if (appended <= 0 || !player_build_playback_url(&play->successor, url, sizeof(url)) ||
+                strcmp(state->queue[i].url, url)) return false;
+            for (size_t j = 0; j < i; ++j)
+                if (play->retained_ids[j] == appended) return false;
+            if (state->loaded && !published &&
+                (state->entry != appended || strcmp(state->path, url))) return false;
+            if (!media_item_copy(&play->retained[i], &play->successor)) return false;
+            play->retained_ids[i] = appended;
             ++play->retained_count;
             ++play->forward_count;
             memcpy(play->visited[play->visited_count++], play->retained[i].id, sizeof(play->visited[0]));
             media_item_free_fields(&play->successor);
             const char *title = player_video_title_for(&play->retained[i], app->cfg.original_titles);
-            if (!title || !*title) title = play->retained[i].id;
-            if (!play->extension_stopped && !queue_command(app, play, PLAYER_QUEUE_TITLE, play->retained_ids[i], NULL, title, 3)) {
-                play->extension_stopped = true;
-                play->queue_stage = 0;
+            play->queue_stage = 0;
+            if (!play->extension_stopped && state->loaded && app->cfg.autoplay &&
+                !queue_command(app, play, PLAYER_QUEUE_TITLE, play->retained_ids[i], NULL, title, 3)) {
+                TT_DIAG("WARN", "autoplay", "title.degraded", "reason=rejected");
                 queue_notice(app, play, true);
             }
             if (play->extension_stopped) queue_restore(app, play, state);
             return true;
-        }
-        if (stage == 3) {
-            const char *title = player_video_title_for(&play->retained[play->retained_count - 1], app->cfg.original_titles);
-            if (!title || !*title) title = play->retained[play->retained_count - 1].id;
-            if (strcmp(state->queue[play->retained_count - 1].title, title)) {
-                play->extension_stopped = true;
-                queue_notice(app, play, true);
-            }
         }
         play->queue_stage = 0;
     }
@@ -1888,6 +2009,7 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
     if (current + 1 < play->retained_count) {
         if (state->eof && current + 2 == play->retained_count && play->late_advance_entry != play->entry) {
             play->late_advance_entry = play->entry;
+            play->late_successor = play->retained_ids[current + 1];
             queue_command(app, play, PLAYER_QUEUE_NEXT, play->entry, NULL, NULL, 5);
         }
         return true;
@@ -1899,6 +2021,7 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         return true;
     }
     if (play->pending && now >= play->deadline) {
+        TT_DIAG_JOB("WARN", "request.failed", JOB_AUTOPLAY, play->generation, "selection_timeout");
         play->pending = false; play->extension_stopped = true;
         queue_restore(app, play, state);
         return true;
@@ -2002,6 +2125,8 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
         release_idle_observer(play);
         return true;
     }
+    if (play->pending && now >= play->deadline)
+        TT_DIAG_JOB("WARN", "request.failed", JOB_AUTOPLAY, play->generation, "selection_timeout");
     if (!app->cfg.autoplay || !state.single || !state.keep_open[0] ||
         (play->pending && now >= play->deadline) ||
         (play->generation && !play->pending && !play->successor.id[0])) {
@@ -2126,6 +2251,7 @@ static void cb_toggle_autoplay(void *ctx) {
         if (play->mode == PLAYER_MODE_QUEUE) {
             play->generation = 0;
             play->pending = false;
+            play->late_successor = 0;
             if (play->queue_stage != 2) media_item_free_fields(&play->successor);
         } else if (!app->cfg.autoplay) {
             if (play->entry && !play->dormant) playback_suspend(app, play, true);
@@ -3051,6 +3177,9 @@ void app_process_async_results(AppState *app) {
                 break;
             case JOB_AUTOPLAY:
                 handle_autoplay_result(app, &res);
+                break;
+            case JOB_AUTOPLAY_TITLE:
+                handle_autoplay_title_result(app, &res);
                 break;
             case JOB_ORIGINAL_TITLE:
                 handle_original_title_result(app, &res);
