@@ -91,6 +91,42 @@ typedef struct {
 } PlayerQueueCommand;
 bool player_queue_version_supported(const char *version);
 typedef struct PlayerObserver PlayerObserver;
+typedef enum {
+    PLAYER_UNKNOWN, PLAYER_TRANSIENT, PLAYER_UNAVAILABLE, PLAYER_LOGIN,
+    PLAYER_VERIFY, PLAYER_PRIVATE, PLAYER_EXTRACTOR, PLAYER_LIMIT
+} PlayerFailure;
+
+typedef enum {
+    FEEDBACK_OFF, FEEDBACK_PENDING, FEEDBACK_ERROR, FEEDBACK_WAIT,
+    FEEDBACK_REPLAY, FEEDBACK_LOADED, FEEDBACK_CANCELLED, FEEDBACK_FINAL
+} PlayerPhase;
+
+/* Owned by one AppPlayback. Both transports report events here, outside
+   their disposable playback samples. */
+typedef struct {
+    PlayerPhase phase;
+    PlayerFailure cause;
+    long long entry, previous;
+    uint64_t began, failed, retry_at, refresh;
+    bool started, validated, spent, rejected;
+    /* Borrowed from the owning AppPlayback for retained-entry transitions. */
+    const long long *retained_ids;
+    const size_t *retained_count;
+} PlayerFeedback;
+
+PlayerFailure player_classify(PlayerFailure prior, const char *prefix, const char *level,
+                              const char *text);
+const char *player_feedback_text(const PlayerFeedback *f);
+void player_feedback_start(PlayerFeedback *f, long long entry, uint64_t now);
+void player_feedback_end(PlayerFeedback *f, long long entry, bool error, uint64_t now);
+void player_feedback_loaded(PlayerFeedback *f);
+void player_feedback_cancel(PlayerFeedback *f);
+void player_feedback_log(PlayerFeedback *f, const char *prefix, const char *level, const char *text);
+bool player_feedback_listening(const PlayerFeedback *f);
+void player_observer_feedback(PlayerObserver *obs, PlayerFeedback *feedback);
+bool player_observer_show(PlayerObserver *obs, const char *text, const char *duration);
+bool player_observer_replay(PlayerObserver *obs, size_t index, long long entry, const char *url);
+bool player_observer_flushed(PlayerObserver *obs);
 typedef struct {
     PlayerQueueEntry queue[TT_PLAYER_QUEUE_CAP];
     size_t queue_count;
@@ -100,6 +136,7 @@ typedef struct {
     char path[256];
     char keep_open[8];
     long long entry;
+    long long selected;
     bool eof;
     bool single;
     bool loaded;

@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <wchar.h>
 
+/* Use the small forwarding table even when the SDK headers are installed. */
+#define TT_MPV_FALLBACK
 #include "mpv_cplugin.h"
 
 typedef int (*PluginEntry)(mpv_handle *);
@@ -45,6 +47,9 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
     } while (0);
     TT_MPV_DYNAMIC_FUNCTIONS(TT_MPV_FORWARD)
 #undef TT_MPV_FORWARD
+    tt_pfn_mpv_request_log_messages *logs = (tt_pfn_mpv_request_log_messages *)(uintptr_t)
+        GetProcAddress(payload, "pfn_mpv_request_log_messages");
+    if (logs) *logs = pfn_mpv_request_log_messages;
 
     // Keep the payload loaded for the host's lifetime, like mpv does for scripts.
     return entry(mpv);

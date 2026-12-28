@@ -118,6 +118,63 @@ static void test_observer_pending_sample(void) {
     close(sockets[1]);player_observer_destroy(o);
 }
 
+static void test_feedback_ipc(void) {
+    PlayerFeedback f[2]={{0}};
+    PlayerObserver *obs[2]; int peer[2];
+    char line[4096]; PlayerPlayback sample;
+    for (int i=0;i<2;++i) {
+        int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+        assert(!fcntl(pair[0],F_SETFL,O_NONBLOCK) && !fcntl(pair[1],F_SETFL,O_NONBLOCK));
+        PlayerObserver *o=obs[i]=calloc(1,sizeof(*o));assert(o);
+        o->ipc.fd=pair[0];peer[i]=pair[1];o->connected=true;
+        f[i]=(PlayerFeedback){.phase=FEEDBACK_PENDING,.entry=7,.validated=true};
+        player_observer_feedback(o,&f[i]);
+        assert(!player_observer_show(o,"Loading video…","1250") && !o->output_len);
+        o->owned=true;player_observer_feedback(o,&f[i]);
+        ssize_t n=read(peer[i],line,sizeof(line)-1);assert(n>0);line[n]=0;
+        assert(strstr(line,"request_log_messages") && strstr(line,"error"));
+    }
+    PlayerObserver *o=obs[0];
+    memset(o->ipc.buf,'x',sizeof(o->ipc.buf));o->ipc.len=sizeof(o->ipc.buf);
+    const char *events="ignored tail\n{\"event\":\"start-file\",\"playlist_entry_id\":7}\n"
+        "{\"event\":\"log-message\",\"level\":\"error\",\"prefix\":\"ytdl_hook\",\"text\":\"HTTP 503\"}\n"
+        "{\"event\":\"end-file\",\"reason\":\"error\",\"playlist_entry_id\":7,\"file_error\":\"failed\"}\n";
+    assert(write(peer[0],events,strlen(events))==(ssize_t)strlen(events));
+    assert(!player_observer_poll(o,&sample) && !o->discard_line && o->invalid_sample);
+    assert(f[0].phase==FEEDBACK_ERROR && f[0].cause==PLAYER_TRANSIENT);
+    assert(f[1].phase==FEEDBACK_PENDING && !f[1].cause && !f[1].started);
+    f[0].phase=FEEDBACK_WAIT;
+    events="{\"event\":\"log-message\",\"level\":\"error\",\"prefix\":\"ytdl_hook\",\"text\":\"HTTP 429\"}\n";
+    assert(write(peer[0],events,strlen(events))==(ssize_t)strlen(events));
+    assert(!player_observer_poll(o,&sample) && f[0].cause==PLAYER_LIMIT);
+    f[0].phase=FEEDBACK_FINAL;
+    assert(player_observer_show(o,player_feedback_text(&f[0]),"5000"));
+    player_observer_feedback(o,&f[0]);
+    ssize_t n=read(peer[0],line,sizeof(line)-1);assert(n>0);line[n]=0;
+    assert(strstr(line,"Too many requests. Try again later.") && strstr(line,"5000") &&
+           strstr(line,"request_log_messages") && !strstr(line,"playlist-play-index"));
+    assert(read(peer[1],line,sizeof(line))<0 && errno==EAGAIN);
+    o=obs[1];o->sample.queue_valid=true;o->sample.queue_count=1;
+    o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"original");
+    assert(!player_observer_replay(o,0,7,"original"));
+    strcpy(o->target.marker,"owner");
+    snprintf(line,sizeof(line),"{\"request_id\":%d,\"data\":{\"tuitube_owned\":\"owner\"}}",OBS_RECHECK);
+    yyjson_doc *doc=yyjson_read(line,strlen(line),0);assert(doc);
+    assert(!observer_reply(o,yyjson_doc_get_root(doc),line) && o->replay_verified);
+    yyjson_doc_free(doc);
+    o->sample.selected=8;assert(!player_observer_replay(o,0,7,"original"));o->sample.selected=7;
+    assert(!player_observer_replay(o,0,8,"original") && !player_observer_replay(o,0,7,"changed"));
+    assert(player_observer_replay(o,0,7,"original"));
+    assert(!player_observer_replay(o,0,7,"original"));
+    n=read(peer[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
+    assert(strstr(line,"playlist-play-index") && !strstr(line,"loadfile"));
+    snprintf(line,sizeof(line),"{\"request_id\":%d,\"data\":{\"tuitube_owned\":\"other\"}}",OBS_RECHECK);
+    doc=yyjson_read(line,strlen(line),0);assert(doc);
+    assert(observer_reply(o,yyjson_doc_get_root(doc),line)<0 && !o->owned && f[1].phase==FEEDBACK_CANCELLED);
+    yyjson_doc_free(doc);
+    for(int i=0;i<2;i++) {close(peer[i]);player_observer_destroy(obs[i]);}
+}
+
 static void test_queue_ipc(void) {
     int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
     PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
@@ -275,6 +332,17 @@ static void test_queue_partial_writes(void) {
         assert(observer_flush(o)>=0);
     }
     assert(received==sizeof(o->output) && !o->output_len);
+    o->owned=true;
+    memset(o->output,'x',7000);o->output_len=7000;
+    assert(player_observer_show(o,"Retrying…","1250") && !player_observer_flushed(o));
+    received=0;
+    for(int i=0;i<20 && !player_observer_flushed(o);++i) {
+        ssize_t n=read(sockets[1],buffer+received,sizeof(buffer)-received-1);
+        if(n>0) received+=(size_t)n;
+        assert(observer_flush(o)>=0);
+    }
+    ssize_t last=read(sockets[1],buffer+received,sizeof(buffer)-received-1);assert(last>0);
+    buffer[received+(size_t)last]=0;assert(strstr(buffer+7000,"Retrying…") && strstr(buffer+7000,"1250"));
     close(sockets[1]);assert(observer_read(o)==-1);player_observer_destroy(o);
 }
 static void test_ipc_chapter_serialization(void) {
@@ -408,6 +476,7 @@ int main(int argc,char **argv) {
     char *download_env=tt_strdup(getenv("TT_DOWNLOAD_FAIL"));
     unsetenv("TT_COPY_FAIL");unsetenv("TT_DOWNLOAD_FAIL");
     test_observer_pending_sample();
+    test_feedback_ipc();
     test_queue_ipc();
     test_queue_transition_guard();
     test_queue_endpoint_isolation();

@@ -3037,6 +3037,34 @@ static void test_sponsorblock_bindings(void) {
     assert(strcmp(player_sponsor_binding(bindings, 6, "ipc_0", "F9"), "F3") == 0);
 }
 
+static void test_playback_feedback(void) {
+    const struct { const char *line; PlayerFailure reason; const char *message; } cases[] = {
+        {"HTTP Error 403", PLAYER_UNKNOWN, "Couldn’t load video. Try again."},
+        {"HTTP Error 503", PLAYER_TRANSIENT, "Couldn’t load video. Try again."},
+        {"HTTP 5000", PLAYER_UNKNOWN, "Couldn’t load video. Try again."},
+        {"Connection timed out", PLAYER_TRANSIENT, "Couldn’t load video. Try again."},
+        {"connection reset by peer", PLAYER_TRANSIENT, "Couldn’t load video. Try again."},
+        {"Sign in to confirm you’re not a bot", PLAYER_VERIFY, "YouTube requires verification."},
+        {"Confirm you're not a bot", PLAYER_VERIFY, "YouTube requires verification."},
+        {"Video unavailable: Private video", PLAYER_PRIVATE, "This video is private."},
+        {"This video has been removed", PLAYER_UNAVAILABLE, "Video unavailable."},
+        {"LOGIN REQUIRED", PLAYER_LOGIN, "Sign in required."},
+        {"youtube-dl failed: not found or not enough permissions", PLAYER_EXTRACTOR, "Check your yt-dlp installation."},
+        {"HTTP 429", PLAYER_LIMIT, "Too many requests. Try again later."},
+        {"Too Many Requests", PLAYER_LIMIT, "Too many requests. Try again later."}
+    };
+    for (size_t i=0; i<sizeof(cases)/sizeof(*cases); ++i) {
+        PlayerFailure reason = player_classify(PLAYER_UNKNOWN,"ytdl_hook","error",cases[i].line);
+        assert(reason == cases[i].reason);
+        assert(!strcmp(player_feedback_text(&(PlayerFeedback){.phase=FEEDBACK_FINAL,.cause=reason}),cases[i].message));
+        assert(player_classify(reason,"ytdl_hook","error","failed") == reason);
+        assert(player_classify(reason,"ytdl_hook","error","HTTP Error 429") == PLAYER_LIMIT);
+        assert(player_classify(PLAYER_LIMIT,"ytdl_hook","error",cases[i].line) == PLAYER_LIMIT);
+        assert(!player_classify(PLAYER_UNKNOWN,"ytdl_hook","warn",cases[i].line));
+        assert(!player_classify(PLAYER_UNKNOWN,"ffmpeg","error",cases[i].line));
+    }
+}
+
 static void test_mpv_auto_import_config(void) {
     char dir[PATH_MAX], path[PATH_MAX + 32], override[PATH_MAX + 32];
     test_make_temp_dir("tuitube_test_import", dir, sizeof(dir));
@@ -3044,13 +3072,16 @@ static void test_mpv_auto_import_config(void) {
     snprintf(override, sizeof(override), "%s/plugin.json", dir);
     TuiTubeConfig cfg;
     assert(config_load(&cfg, dir) && !cfg.mpv_auto_import);
+    assert(cfg.mpv_playback_osd && cfg.mpv_auto_retry);
     config_free(&cfg);
     const char *values[] = {"false", "true", "null", "1", "\"true\"", "{}"};
     for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
         char json[128];
-        snprintf(json, sizeof(json), "{\"mpv_auto_import\":%s}", values[i]);
+        snprintf(json, sizeof(json), "{\"mpv_auto_import\":%s,\"mpv_auto_retry\":%s,\"mpv_playback_osd\":%s}",
+                 values[i], values[i], values[i]);
         assert(tt_write_file_atomic(path, json, strlen(json)));
         assert(config_load(&cfg, dir) && cfg.mpv_auto_import == (i == 1));
+        assert(cfg.mpv_auto_retry == (i != 0) && cfg.mpv_playback_osd == (i != 0));
         config_free(&cfg);
     }
     const char *enabled = "{\"mpv_auto_import\":true}";
@@ -5133,10 +5164,12 @@ static void test_settings_documents(void) {
     char *path = tt_path_join(dir, "tuitube.json");
     const char *original =
         "{\r\n// \"scale\": 42\r\n \"sc\\u0061le\": /*before*/ 1.37,\r\n"
+        " \"mpv_playback_osd\":false, \"mpv_auto_retry\":true,\r\n"
         " \"key_bindings\": [{\"key\": \"F8\", \"action\": \"copy_url\"}],\r\n"
         " \"nested\": {\"font_size\": [\"}\\\"\", /* ] */ 90,],},\r\n}\r\n";
     const char *expected =
         "{\r\n// \"scale\": 42\r\n \"sc\\u0061le\": /*before*/ 1.5,\r\n"
+        " \"mpv_playback_osd\":false, \"mpv_auto_retry\":true,\r\n"
         " \"key_bindings\": [{\"key\": \"F8\", \"action\": \"copy_url\"}],\r\n"
         " \"nested\": {\"font_size\": [\"}\\\"\", /* ] */ 90,],}, \"font_size\": 20,\r\n}\r\n";
     assert(path && tt_write_file_atomic(path, original, strlen(original)));
@@ -5154,6 +5187,7 @@ static void test_settings_documents(void) {
     assert_settings_file(path, expected);
     config_free(&cfg);
     assert(config_load(&cfg, dir) && cfg.scale == 1.5 && cfg.font_size == 20);
+    assert(!cfg.mpv_playback_osd && cfg.mpv_auto_retry);
     cfg.scale = 2;
     assert(config_settings_plan(&cfg, &plan, error, sizeof(error)));
     const char *duplicate = "{\"scale\":1.5,\"sc\\u0061le\":1.5,\"font_size\":20}";
@@ -5715,6 +5749,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_queue_versions);
     RUN_TEST(test_autoplay_target);
     RUN_TEST(test_mpv_auto_import_config);
+    RUN_TEST(test_playback_feedback);
     RUN_TEST(test_autoplay_preference);
     RUN_TEST(test_player_playlist_playback_url);
     RUN_TEST(test_player_reuse_state_roundtrip);

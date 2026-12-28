@@ -18,7 +18,7 @@
 #define TT_MPV_SELECTANY
 #endif
 
-#if defined(__has_include) && __has_include(<mpv/client.h>)
+#if !defined(TT_MPV_FALLBACK) && defined(__has_include) && __has_include(<mpv/client.h>)
 #include <mpv/client.h>
 #else
 
@@ -85,6 +85,22 @@ typedef enum mpv_event_id {
     MPV_EVENT_HOOK               = 25
 } mpv_event_id;
 
+typedef struct mpv_event_start_file { int64_t playlist_entry_id; } mpv_event_start_file;
+typedef enum mpv_end_file_reason {
+    MPV_END_FILE_REASON_EOF = 0, MPV_END_FILE_REASON_STOP = 2, MPV_END_FILE_REASON_QUIT = 3,
+    MPV_END_FILE_REASON_ERROR = 4, MPV_END_FILE_REASON_REDIRECT = 5
+} mpv_end_file_reason;
+typedef struct mpv_event_end_file {
+    mpv_end_file_reason reason;
+    int error;
+    int64_t playlist_entry_id, playlist_insert_id;
+    int playlist_insert_num_entries;
+} mpv_event_end_file;
+typedef struct mpv_event_log_message {
+    const char *prefix, *level, *text;
+    int log_level;
+} mpv_event_log_message;
+
 typedef struct mpv_event_property {
     const char *name;
     mpv_format format;
@@ -106,6 +122,7 @@ typedef struct mpv_event {
 #ifdef MPV_CPLUGIN_DYNAMIC_SYM
 
 typedef unsigned long (*tt_pfn_mpv_client_api_version)(void);
+typedef int (*tt_pfn_mpv_request_log_messages)(mpv_handle *, const char *);
 typedef const char *(*tt_pfn_mpv_error_string)(int error);
 typedef void (*tt_pfn_mpv_free)(void *data);
 typedef const char *(*tt_pfn_mpv_client_name)(mpv_handle *ctx);
@@ -143,9 +160,11 @@ typedef void (*tt_pfn_mpv_set_wakeup_callback)(mpv_handle *ctx, void (*cb)(void 
 
 #define TT_MPV_DECLARE(name) TT_MPV_SELECTANY TT_MPV_EXPORT tt_pfn_##name pfn_##name = NULL;
 TT_MPV_DYNAMIC_FUNCTIONS(TT_MPV_DECLARE)
+TT_MPV_DECLARE(mpv_request_log_messages)
 #undef TT_MPV_DECLARE
 
 #define mpv_client_api_version  pfn_mpv_client_api_version
+#define mpv_request_log_messages pfn_mpv_request_log_messages
 #define mpv_error_string        pfn_mpv_error_string
 #define mpv_free                pfn_mpv_free
 #define mpv_client_name         pfn_mpv_client_name
@@ -165,6 +184,7 @@ TT_MPV_DYNAMIC_FUNCTIONS(TT_MPV_DECLARE)
 #else
 
 extern unsigned long mpv_client_api_version(void);
+extern int mpv_request_log_messages(mpv_handle *, const char *);
 extern const char *mpv_error_string(int error);
 extern void mpv_free(void *data);
 extern const char *mpv_client_name(mpv_handle *ctx);
@@ -184,6 +204,10 @@ extern void mpv_set_wakeup_callback(mpv_handle *ctx, void (*cb)(void *d), void *
 
 #endif
 
+#endif
+
+#if !defined(MPV_CPLUGIN_DYNAMIC_SYM) && (defined(__GNUC__) || defined(__clang__))
+#pragma weak mpv_request_log_messages
 #endif
 
 TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *handle);

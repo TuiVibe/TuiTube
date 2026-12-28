@@ -54,6 +54,8 @@
   "download_dir": "",
   // Plugin only: import external YouTube playback; restart mpv after changing.
   "mpv_auto_import": false,
+  "mpv_playback_osd": true,
+  "mpv_auto_retry": true,
 
   // Keyboard: custom entries append over built-ins and override matching chords.
   // Optional app remap: {"action":"show_feed","mod":"Ctrl+Shift","key":"F"}

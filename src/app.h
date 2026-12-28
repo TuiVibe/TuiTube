@@ -36,6 +36,10 @@ typedef struct {
     bool (*sample)(void *ctx, PlayerPlayback *out, bool sponsor_fields);
     bool (*keep_open)(void *ctx, const char *value, bool resume);
     AppPlayVideoFn advance;
+    long long (*load_entry)(void *ctx);
+    void (*feedback)(void *ctx, PlayerFeedback *attempt);
+    void (*show)(void *ctx, const char *text, const char *duration);
+    bool (*replay)(void *ctx, size_t index, long long entry, const char *url);
     int (*queue)(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueCommand *command);
     bool (*sponsor_prompt)(void *ctx, const char *key);
     void (*sponsor_clear)(void *ctx);

@@ -522,6 +522,8 @@ void config_init_defaults(TuiTubeConfig *cfg) {
     cfg->reuse_player = CONFIG_DEFAULT_REUSE_PLAYER;
     cfg->autoplay = false;
     cfg->mpv_auto_import = false;
+    cfg->mpv_playback_osd = true;
+    cfg->mpv_auto_retry = true;
     cfg->sponsorblock = CONFIG_DEFAULT_SPONSORBLOCK;
     snprintf(cfg->sponsorblock_key, sizeof(cfg->sponsorblock_key), "F9");
     cfg->ytdlp_path = tt_strdup("");
@@ -898,6 +900,8 @@ bool config_load_from(TuiTubeConfig *cfg, const char *cli_config_dir,
     read_bool_field(root, "reuse_player", &cfg->reuse_player);
     if (!saved_autoplay) read_bool_field(root, "autoplay", &cfg->autoplay);
     read_bool_field(root, "mpv_auto_import", &cfg->mpv_auto_import);
+    read_bool_field(root, "mpv_playback_osd", &cfg->mpv_playback_osd);
+    read_bool_field(root, "mpv_auto_retry", &cfg->mpv_auto_retry);
     yyjson_val *sponsorblock = yyjson_obj_get(root, "sponsorblock");
     if (sponsorblock) {
         const char *mode = yyjson_get_str(sponsorblock);

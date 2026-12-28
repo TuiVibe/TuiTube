@@ -1048,6 +1048,8 @@ static void cb_select_item(void *ctx, size_t index) {
 }
 
 struct AppPlayback {
+    PlayerFeedback feedback;
+    bool failure_status;
     AppPlayback *next;
     PlayerObserver *observer;
     PlayerTarget target;
@@ -1599,6 +1601,8 @@ static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
 
 static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
     AppPlayback *play = *link;
+    if (!play->target.endpoint[0] && !play->observer && app->host.feedback)
+        app->host.feedback(app->play_ctx, NULL);
     if (app->follow_intent_session == play->session) {
         app->follow_intent_session = 0;
         ui_set_status(app->ui, "Playing session is no longer available");
@@ -2046,12 +2050,149 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
     return true;
 }
 
+static void feedback_bind(AppState *app, AppPlayback *play) {
+    if (play->observer) player_observer_feedback(play->observer, &play->feedback);
+    else if (app->host.feedback) app->host.feedback(app->play_ctx, &play->feedback);
+}
+
+static void feedback_begin(AppState *app, AppPlayback *play, uint64_t now) {
+    if (!app->cfg.mpv_playback_osd && !app->cfg.mpv_auto_retry) return;
+    long long id = play->target.entry_id;
+    if (!play->observer && app->host.load_entry) {
+        id = app->host.load_entry(app->play_ctx);
+        play->target.entry_id = id;
+    }
+    play->feedback = (PlayerFeedback){.phase=FEEDBACK_PENDING, .entry=id, .previous=play->previous_entry,
+                                     .validated=id > 0, .began=now};
+    feedback_bind(app, play);
+}
+
+static void feedback_show(AppState *app, AppPlayback *play, bool final, uint64_t now) {
+    PlayerFeedback *f = &play->feedback;
+    if (!app->cfg.mpv_playback_osd) return;
+    const char *text = player_feedback_text(f), *duration = final ? "5000" : "1250";
+    if (play->observer) {
+        if (!player_observer_show(play->observer, text, duration) && final) {
+            ui_set_status(app->ui, "%s", text);
+            play->failure_status = true;
+        }
+    } else if (app->host.show) app->host.show(app->play_ctx, text, duration);
+    if (!final) f->refresh = now + 1000;
+}
+
+/* Return true while startup must hold the ordinary playback state machine.
+   Only a coherent playlist can authorize replay, even for a known load ID. */
+static bool feedback_tick(AppState *app, AppPlayback *play, const PlayerPlayback *state,
+                          int ready, uint64_t now) {
+    PlayerFeedback *f = &play->feedback;
+    if (f->phase == FEEDBACK_OFF) return false;
+    bool queue = play->mode == PLAYER_MODE_QUEUE;
+    if (!player_feedback_listening(f) && (!queue || ready <= 0 || state->loaded ||
+        state->entry <= 0 || state->entry == play->entry || state->entry == f->entry)) return false;
+    bool shape = ready > 0 && (queue ? queue_shape(play, state, false) :
+                               state->queue_valid && state->queue_count == 1);
+    if (queue && shape && !player_feedback_listening(f))
+        player_feedback_start(f, state->entry, now);
+    if (!player_feedback_listening(f)) return false;
+
+    size_t index = 0;
+    if (queue) {
+        while (index < play->retained_count && play->retained_ids[index] != f->entry) ++index;
+        if (index == play->retained_count) {
+            if (play->queue_stage != 2) player_feedback_cancel(f);
+            return false;
+        }
+    }
+    char url[128];
+    if (!player_build_playback_url(queue ? &play->retained[index] : &play->current, url, sizeof(url))) {
+        player_feedback_cancel(f);
+        return false;
+    }
+    if (ready < 0) {
+        if (app->cfg.mpv_playback_osd && f->validated && f->phase == FEEDBACK_ERROR) {
+            f->phase = FEEDBACK_FINAL;
+            ui_set_status(app->ui, "%s", player_feedback_text(f));
+            play->failure_status = true;
+        } else player_feedback_cancel(f);
+        return false;
+    }
+    if (f->rejected) {
+        f->phase = FEEDBACK_FINAL;
+        feedback_show(app, play, true, now);
+        return false;
+    }
+    if (ready > 0 && state->entry == play->previous_entry && state->entry > 0 && !queue)
+        return false;
+    bool matches = shape && state->queue[index].id > 0 &&
+        (!f->entry || f->entry == state->queue[index].id) && !strcmp(state->queue[index].url, url) &&
+        (!state->entry || state->entry == state->queue[index].id) &&
+        (!state->selected || state->selected == state->queue[index].id);
+    if (ready > 0 && !matches && (state->entry > 0 || state->queue_count || f->phase == FEEDBACK_WAIT)) {
+        player_feedback_cancel(f);
+        return false;
+    }
+    /* mpv can clear the playing flag between start-file and the first
+       post-error sample. Validate the started ID against its original row. */
+    if (matches && f->started && f->phase == FEEDBACK_ERROR) f->validated = true;
+    if (matches && state->entry && f->phase != FEEDBACK_REPLAY &&
+        (!state->path[0] || !strcmp(state->path, url))) {
+        f->entry = state->entry;
+        f->validated = f->started = true;
+        if (state->loaded && !strcmp(state->path, url)) player_feedback_loaded(f);
+    }
+    if (!player_feedback_listening(f)) return false;
+    if ((f->phase == FEEDBACK_WAIT && (!matches || state->loaded) && now >= f->retry_at + 2500) ||
+        (f->phase != FEEDBACK_WAIT && (f->phase != FEEDBACK_ERROR || !f->validated) && now >= f->began + 15000)) {
+        player_feedback_cancel(f);
+        return false;
+    }
+    if (!f->validated) return false;
+    if (f->phase == FEEDBACK_ERROR) {
+        unsigned delay = f->cause == PLAYER_VERIFY ? 5000 : f->cause == PLAYER_TRANSIENT ? 3000 : 0;
+        if (delay && app->cfg.mpv_auto_retry && !f->spent) {
+            f->phase = FEEDBACK_WAIT;
+            f->retry_at = f->failed + delay;
+            f->refresh = 0;
+        } else f->phase = FEEDBACK_FINAL;
+    }
+    if (f->phase == FEEDBACK_WAIT && f->cause == PLAYER_LIMIT) f->phase = FEEDBACK_FINAL;
+    if (f->phase == FEEDBACK_WAIT && now >= f->retry_at && matches && !state->loaded) {
+        f->spent = true;
+        f->retry_at = 0;
+        f->cause = PLAYER_UNKNOWN;
+        f->started = false;
+        f->phase = FEEDBACK_REPLAY;
+        f->began = now;
+        f->refresh = 0;
+        if (!queue) play->deadline = now + 15000;
+        bool sent = play->observer ? player_observer_replay(play->observer, index, f->entry, url) :
+                    app->host.replay && app->host.replay(app->play_ctx, index, f->entry, url);
+        if (!sent) f->phase = FEEDBACK_FINAL;
+    }
+    if (f->phase == FEEDBACK_FINAL) {
+        f->retry_at = 0;
+        feedback_show(app, play, true, now);
+        return false;
+    }
+    if (app->cfg.mpv_playback_osd && now >= f->refresh &&
+        (f->phase != FEEDBACK_PENDING || f->spent || now >= f->began + 500))
+        feedback_show(app, play, false, now);
+    return f->phase == FEEDBACK_WAIT || f->phase == FEEDBACK_REPLAY;
+}
+
 static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     PlayerPlayback state = {0};
     int ready = play->observer ? player_observer_poll(play->observer, &state) :
                 (int)app->host.sample(app->play_ctx, &state, sponsor_tracking(play));
     uint64_t now = player_clock_ms();
     *restore = play->entry != 0 && ready >= 0;
+    if (play->feedback.phase != FEEDBACK_OFF) {
+        bool hold = feedback_tick(app, play, &state, ready, now);
+        feedback_bind(app, play);
+        if (hold) return true;
+        if (play->feedback.phase == FEEDBACK_FINAL && !play->entry)
+            return ready >= 0 && play->observer && !player_observer_flushed(play->observer);
+    }
     if (ready < 0) return false;
     if (ready == 0) return play->entry != 0 || now < play->deadline;
 
@@ -2096,6 +2237,8 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
                 play->retained_count = 1;
                 play->retained_played[0] = true;
                 play->mode = PLAYER_MODE_QUEUE;
+                play->feedback.retained_ids = play->retained_ids;
+                play->feedback.retained_count = &play->retained_count;
                 snprintf(play->visited[play->visited_count++], sizeof(play->visited[0]), "%s", play->current.id);
                 return queue_tick(app, play, &state, now);
             }
@@ -2175,6 +2318,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     play->keep_open[0] = 0;
     play->deadline = now + 15000;
     play->automatic = true;
+    feedback_begin(app, play, now);
     play->eof = false;
     return true;
 }
@@ -2189,7 +2333,7 @@ bool app_poll_playback(AppState *app) {
             tracking = true;
             link = &play->next;
         } else {
-            if (app->cfg.autoplay && !play->entry && !play->automatic)
+            if (app->cfg.autoplay && !play->entry && !play->automatic && !play->failure_status)
                 ui_set_status(app->ui, "Autoplay is unavailable for this video");
             playback_remove(app, link, restore);
         }
@@ -2207,7 +2351,7 @@ bool app_poll_playback(AppState *app) {
 }
 
 static void track_playback(AppState *app, const MediaItem *item, const PlayerTarget *target,
-                           bool host, long long previous_entry) {
+                           bool host, long long previous_entry, uint64_t accepted) {
     AppPlayback *play = calloc(1, sizeof(*play));
     if (!play) return;
     if (target) {
@@ -2224,8 +2368,9 @@ static void track_playback(AppState *app, const MediaItem *item, const PlayerTar
     play->session = ++app->play_gen;
     play->sponsor_mode = app->cfg.sponsorblock;
     if (target && sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
-    play->deadline = player_clock_ms() + 15000;
+    play->deadline = accepted + 15000;
     play->previous_entry = previous_entry;
+    feedback_begin(app, play, accepted);
     play->next = app->playback;
     app->playback = play;
     if (follow_route_matches(app, item->id)) {
@@ -2302,10 +2447,19 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
     }
 
     if (played) {
+        uint64_t accepted = player_clock_ms();
         if (host) {
             remember_owned_host(app, it, previous.entry);
             cancel_target(app, NULL);
-        } else if (target.reusable) cancel_target(app, target.endpoint);
+        } else if (target.reusable) {
+            for (AppPlayback *old = app->playback; old; old = old->next) {
+                if (!strcmp(old->target.endpoint, target.endpoint) && !strcmp(old->target.marker, target.marker)) {
+                    previous.entry = old->entry ? old->entry : old->feedback.entry;
+                    break;
+                }
+            }
+            cancel_target(app, target.endpoint);
+        }
         const char *pname = app->player_label[0]
                                 ? app->player_label
                                 : (app->cfg.player_path ? app->cfg.player_path : "mpv");
@@ -2330,7 +2484,7 @@ static void play_video(AppState *app, const MediaItem *it, bool separate) {
         }
         if (!host && player_is_vlc(app->cfg.player_path) && !separate) record_play(app, it);
         if ((host && app->host.sample) || (!host && !player_is_vlc(app->cfg.player_path)) || separate)
-            track_playback(app, it, host ? NULL : &target, host, previous.entry);
+            track_playback(app, it, host ? NULL : &target, host, previous.entry, accepted);
     } else {
         if (host) app->owned_video_id[0] = 0;
         ui_set_status(app->ui, "%s", err[0] ? err : "Playback unavailable");

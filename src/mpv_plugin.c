@@ -79,6 +79,9 @@ struct WaylandApp {
     AppState *app;
     char client_name[64];
     bool queue_version_known, queue_version_supported;
+    long long load_entry;
+    PlayerFeedback *feedback;
+    bool listening;
 };
 
 #ifdef _WIN32
@@ -490,6 +493,27 @@ void wayland_ime_set_cursor_rect(WaylandApp *wl, int32_t x, int32_t y,
     (void)wl; (void)x; (void)y; (void)w; (void)h;
 }
 
+static long long host_load_entry(void *ctx) {
+    return ((WaylandApp *)ctx)->load_entry;
+}
+
+static void host_show(void *ctx, const char *text, const char *duration) {
+    WaylandApp *wl = ctx;
+    if (!wl->quit) mpv_command(wl->mpv, (const char *[]){"show-text", text, duration, NULL});
+}
+
+static void host_feedback(void *ctx, PlayerFeedback *f) {
+    WaylandApp *wl = ctx;
+    wl->feedback = f;
+    bool listen = player_feedback_listening(f);
+    if (wl->quit || listen == wl->listening) return;
+    wl->listening = listen;
+#if defined(MPV_CPLUGIN_DYNAMIC_SYM) || defined(__GNUC__) || defined(__clang__)
+    if (!mpv_request_log_messages) return;
+#endif
+    mpv_request_log_messages(wl->mpv, listen ? "error" : "no");
+}
+
 /* Playback hook */
 static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
                                 const MediaItem *video,
@@ -608,15 +632,29 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
         .u.list = &cmd_list
     };
 
-    int rc = mpv_command_node(wl->mpv, &cmd_node, NULL);
+    mpv_node result = {0};
+    bool feedback = !append && video->kind == ITEM_VIDEO && (cfg->mpv_playback_osd || cfg->mpv_auto_retry);
+    int rc = mpv_command_node(wl->mpv, &cmd_node, feedback ? &result : NULL);
     if (rc < 0) {
         TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=command error=%d", mode, rc);
+        if (feedback && cfg->mpv_playback_osd)
+            host_show(wl, player_feedback_text(&(PlayerFeedback){.phase=FEEDBACK_FINAL}), "5000");
         if (err_buf && err_cap) {
             snprintf(err_buf, err_cap, "mpv loadfile failed: %s", mpv_error_string(rc));
         }
         return false;
     }
 
+    if (feedback) {
+        wl->load_entry = 0;
+        mpv_node_list *map = result.format == MPV_FORMAT_NODE_MAP ? result.u.list : NULL;
+        for (int i = 0; map && map->keys && map->values && i < map->num; ++i) {
+            if (map->keys[i] && !strcmp(map->keys[i], "playlist_entry_id") &&
+                map->values[i].format == MPV_FORMAT_INT64 && map->values[i].u.int64 > 0)
+                wl->load_entry = map->values[i].u.int64;
+        }
+        mpv_free_node_contents(&result);
+    }
     TT_DIAG("INFO", "mpv", "load.accepted", "mode=%s", mode);
     int pause_flag = 0;
     if (!append) mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
@@ -712,6 +750,20 @@ static bool host_playback_sample(void *ctx, PlayerPlayback *out, bool sponsor_fi
                   strcmp(loop_file, "no") == 0 && strcmp(loop_playlist, "no") == 0;
     out->single = count == 1 && out->loops_off;
     return true;
+}
+
+static bool host_replay(void *ctx, size_t index, long long entry, const char *url) {
+    WaylandApp *wl = ctx;
+    PlayerPlayback fresh = {0};
+    int64_t selected = -1;
+    if (wl->quit || !host_playback_sample(ctx, &fresh, false) || !fresh.queue_valid ||
+        index >= fresh.queue_count || entry <= 0 || (fresh.entry && fresh.entry != entry) ||
+        fresh.queue[index].id != entry || strcmp(fresh.queue[index].url, url) || fresh.loaded ||
+        (mpv_get_property(wl->mpv, "playlist-pos", MPV_FORMAT_INT64, &selected) >= 0 &&
+         selected >= 0 && (size_t)selected != index)) return false;
+    char number[32];
+    snprintf(number, sizeof(number), "%zu", index);
+    return mpv_command(wl->mpv, (const char *[]){"playlist-play-index", number, NULL}) >= 0;
 }
 
 static int host_queue(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueCommand *cmd) {
@@ -1311,6 +1363,25 @@ static void drain_mpv_events(WaylandApp *wl) {
         mpv_event *ev = mpv_wait_event(wl->mpv, 0);
         if (!ev || ev->event_id == MPV_EVENT_NONE) break;
 
+        PlayerFeedback *f = wl->feedback;
+        if (f) {
+            if (ev->event_id == MPV_EVENT_START_FILE && ev->data) {
+                mpv_event_start_file *start = ev->data;
+                player_feedback_start(f, start->playlist_entry_id, player_clock_ms());
+                host_feedback(wl, f);
+            } else if (ev->event_id == MPV_EVENT_END_FILE && ev->data) {
+                mpv_event_end_file *end = ev->data;
+                player_feedback_end(f, end->playlist_entry_id, end->reason == MPV_END_FILE_REASON_ERROR,
+                                    player_clock_ms());
+            } else if (ev->event_id == MPV_EVENT_LOG_MESSAGE && ev->data) {
+                mpv_event_log_message *log = ev->data;
+                player_feedback_log(f, log->prefix, log->level, log->text);
+            } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
+                player_feedback_loaded(f);
+            } else if (ev->event_id == MPV_EVENT_QUEUE_OVERFLOW || ev->event_id == MPV_EVENT_SHUTDOWN) {
+                player_feedback_cancel(f);
+            }
+        }
         if (ev->event_id == MPV_EVENT_SHUTDOWN) {
             TT_DIAG("INFO", "mpv", "shutdown.requested", "source=host");
             wl->quit = true;
@@ -1426,6 +1497,10 @@ TT_MPV_EXPORT int mpv_open_cplugin(mpv_handle *mpv) {
         .sample = host_playback_sample,
         .keep_open = host_keep_open,
         .advance = mpv_host_advance,
+        .load_entry = host_load_entry,
+        .feedback = host_feedback,
+        .show = host_show,
+        .replay = host_replay,
         .queue = host_queue,
         .sponsor_prompt = host_sponsor_prompt,
         .sponsor_clear = host_sponsor_clear,

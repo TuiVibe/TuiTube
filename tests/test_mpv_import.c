@@ -58,6 +58,9 @@ static char published_titles[8][80];
 static int property_fail, identity_change, position_reads;
 static PlayerPlayback queue_sample;
 static bool host_queue_properties;
+static int osd_count, replay_count, log_changes;
+static char osd[128], lifetime[16];
+static bool replay_reject;
 static int poll_wait, poll_result=1, poll_calls;
 static int scripted_poll(PlayerObserver *o, PlayerPlayback *out) {
     (void)o; ++poll_calls;
@@ -74,6 +77,7 @@ int mpv_get_property(mpv_handle *m, const char *name, mpv_format format, void *o
         size_t index;char field[32];
         if (sscanf(name,"playlist/%zu/%31s",&index,field)==2 && index<queue_sample.queue_count) {
             if (!strcmp(field,"id")) {*(int64_t *)out=queue_sample.queue[index].id;return 0;}
+            if (!strcmp(field,"filename")) {*(char **)out=tt_strdup(queue_sample.queue[index].url);return 0;}
             if (!strcmp(field,"title")) {*(char **)out=tt_strdup(queue_sample.queue[index].title);return 0;}
         }
         return -1;
@@ -379,6 +383,8 @@ static void queue_select(size_t index) {
 }
 static void test_queue_loading_transition(void) {
     UiState ui={0};AppState a;AppPlayback *p=queue_setup(&a,&ui);bool restore;
+    a.cfg.mpv_playback_osd=true;
+    p->feedback=(PlayerFeedback){.phase=FEEDBACK_LOADED,.entry=1};
     assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
     queue_successor(&a,p,"second00001");assert(playback_tick(&a,p,&restore));
     /* The append is pending while mpv unloads the old file. */
@@ -388,8 +394,12 @@ static void test_queue_loading_transition(void) {
     ++queue_sample.queue_count;
     assert(playback_tick(&a,p,&restore));assert(p->retained_count==2);
     assert(playback_tick(&a,p,&restore));assert(!p->extension_stopped);
+    assert(p->feedback.phase==FEEDBACK_LOADED);
+    queue_select(1);player_feedback_start(&p->feedback,queue_sample.entry,player_clock_ms());
+    assert(playback_tick(&a,p,&restore) && p->feedback.validated && p->feedback.phase==FEEDBACK_PENDING);
     queue_select(1);queue_sample.loaded=true;
     assert(playback_tick(&a,p,&restore));
+    assert(p->feedback.phase==FEEDBACK_LOADED);
     assert(!strcmp(ui.playing,"second00001") && p->pending);
     queue_successor(&a,p,"third000001");
     assert(playback_tick(&a,p,&restore));assert(playback_tick(&a,p,&restore));
@@ -1191,6 +1201,7 @@ static void test_host_config_inheritance(void) {
         const char *accepted[] = {"[INFO] mpv.load.accepted mode=replace\n"};
         check_mpv_records(log, accepted, 1);
         assert(loaded && host_replaces == 1 && !host_appends);
+        assert(host_load_entry(&wl)==73);
         assert(host_format_seen==(i==2) && host_slang_seen==(i==2));
         host_replaces = 0;
         if (i == 2) {
@@ -1226,10 +1237,99 @@ static void test_host_config_inheritance(void) {
     assert(unlink(file)==0);free(file);regression_remove_dir(directory);
 }
 
+static void test_feedback_events(void) {
+    UiState ui={0}; AppState a;
+    AppPlayback *p=queue_setup(&a,&ui);
+    WaylandApp wl={.app=&a,.mpv=(mpv_handle *)1,.load_entry=1};
+    a.play_ctx=&wl; a.host.feedback=host_feedback; a.host.show=host_show;
+    a.host.replay=host_replay; a.host.load_entry=host_load_entry;
+    p->entry=0; queue_sample.loaded=false; host_queue_properties=true;
+    PlayerFeedback *f=&p->feedback;
+    feedback_begin(&a,p,100);assert(!wl.feedback && !log_changes);
+    a.cfg.mpv_playback_osd=a.cfg.mpv_auto_retry=true;
+    feedback_begin(&a,p,100);assert(wl.feedback==f && log_changes==1);
+    osd_count=0;
+    assert(!feedback_tick(&a,p,&queue_sample,1,599) && !osd_count);
+    for (unsigned i=0;i<5;i++) {
+        assert(!feedback_tick(&a,p,&queue_sample,1,600+i*1000));
+        assert(osd_count==(int)i+1 && !strcmp(osd,"Loading video…") && !strcmp(lifetime,"1250"));
+    }
+    event(&wl,MPV_EVENT_FILE_LOADED);
+    assert(!feedback_tick(&a,p,&queue_sample,1,6000) && osd_count==5);
+    feedback_bind(&a,p);assert(!wl.listening && log_changes==2);
+    feedback_begin(&a,p,7000);osd_count=0;
+    player_feedback_end(f,99,true,7010);
+    player_feedback_start(f,1,7020);
+    player_feedback_log(f,"ytdl_hook","error","HTTP 503");
+    queue_sample.loaded=true;
+    assert(!feedback_tick(&a,p,&queue_sample,1,7100) && !osd_count && f->phase==FEEDBACK_LOADED);
+    queue_sample.loaded=false;
+    feedback_begin(&a,p,8000);
+    assert(!feedback_tick(&a,p,&queue_sample,1,23000) && !osd_count && f->phase==FEEDBACK_CANCELLED);
+    mpv_event_start_file start={.playlist_entry_id=1};
+    mpv_event_end_file end={.playlist_entry_id=1,.reason=MPV_END_FILE_REASON_ERROR};
+    mpv_event_log_message log={.prefix="ytdl_hook",.level="error"};
+    for (int i=0;i<9;i++) {
+        a.cfg.mpv_auto_retry=i!=5; a.cfg.mpv_playback_osd=i!=6;
+        feedback_begin(&a,p,100);osd_count=replay_count=0;
+        log.text=i==0 ? "confirm you're not a bot" : i==1 ? "HTTP 429" : "HTTP Error 503";
+        memset(events,0,sizeof(events)); event_index=0;
+        events[0]=(mpv_event){.event_id=MPV_EVENT_START_FILE,.data=&start};
+        events[1]=(mpv_event){.event_id=MPV_EVENT_LOG_MESSAGE,.data=&log};
+        events[2]=(mpv_event){.event_id=MPV_EVENT_END_FILE,.data=&end};
+        drain_mpv_events(&wl);
+        assert(f->phase==FEEDBACK_ERROR);
+        uint64_t now=f->failed, due=now+(i==0?5000:3000);
+        bool waiting=feedback_tick(&a,p,&queue_sample,1,now);
+        if (i==1 || i==5) {
+            assert(!waiting && !f->retry_at && osd_count==1 && !strcmp(lifetime,"5000"));
+            assert(!strcmp(osd,i==1 ? "Too many requests. Try again later." : "Couldn’t load video. Try again."));
+            feedback_tick(&a,p,&queue_sample,1,due+5000);assert(!replay_count && osd_count==1);
+            continue;
+        }
+        assert(waiting && f->retry_at==due && !replay_count);
+        if (i==0) assert(!strcmp(osd,"YouTube verification failed. Retrying…"));
+        assert(feedback_tick(&a,p,&queue_sample,1,due-1) && !replay_count);
+        if (i==2) player_feedback_log(f,"ytdl_hook","error","HTTP Error 429");
+        if (i==3) player_feedback_end(f,1,false,due);
+        if (i==4) queue_sample.queue[0].id=2;
+        replay_reject=i==7;
+        waiting=feedback_tick(&a,p,&queue_sample,1,due);
+        queue_sample.queue[0].id=1;
+        if (i>=2 && i<=4) {
+            assert(!waiting && !replay_count);
+            if(i==2) assert(!strcmp(osd,"Too many requests. Try again later.") && !f->retry_at);
+            continue;
+        }
+        assert(replay_count==1 && f->spent);
+        if (i==7) {assert(!waiting && f->phase==FEEDBACK_FINAL);continue;}
+        assert(waiting && f->phase==FEEDBACK_REPLAY);
+        player_feedback_end(f,1,true,due+1);assert(f->phase==FEEDBACK_REPLAY);
+        player_feedback_start(f,1,due+2);
+        if (i==6) {
+            player_feedback_loaded(f);assert(!osd_count && f->phase==FEEDBACK_LOADED);
+        } else {
+            player_feedback_log(f,"ytdl_hook","error",i==8?"HTTP 429":"connection timed out");
+            player_feedback_end(f,1,true,due+3);
+            assert(!feedback_tick(&a,p,&queue_sample,1,due+3));
+            assert(!strcmp(osd,i==8?"Too many requests. Try again later.":"Couldn’t load video. Try again."));
+            assert(!feedback_tick(&a,p,&queue_sample,1,due+10000) && replay_count==1);
+        }
+    }
+    feedback_begin(&a,p,100);player_feedback_start(f,1,120);
+    player_feedback_log(f,"ytdl_hook","error","connection timeout");
+    player_feedback_end(f,1,true,125);
+    assert(feedback_tick(&a,p,&queue_sample,1,125));
+    event(&wl,MPV_EVENT_QUEUE_OVERFLOW);
+    assert(f->phase==FEEDBACK_CANCELLED && !f->retry_at && !f->cause);
+    host_queue_properties=false; playback_remove(&a,&a.playback,false);assert(!wl.feedback);
+}
+
 int main(int argc, char **argv) {
     if(argc==2 && !strcmp(argv[1],"--assert-failure")) {assert(false);}
     assert(argc==1);
     test_host_config_inheritance();
+    test_feedback_events();
     test_pending_follow();
     test_pending_shutdown_and_disconnect();
     test_pending_routes();
@@ -1408,11 +1508,27 @@ int mpv_set_property(mpv_handle *m,const char *n,mpv_format f,void *v) {
     }
     return 0;
 }
-int mpv_command(mpv_handle *m,const char **a) {(void)m;(void)a;assert(false);return -1;}
+int mpv_request_log_messages(mpv_handle *m,const char *level) {
+    (void)m;assert(!strcmp(level,"error") || !strcmp(level,"no"));++log_changes;return 0;
+}
+int mpv_command(mpv_handle *m,const char **a) {
+    (void)m;
+    if (!strcmp(a[0],"playlist-play-index")) {
+        assert(!strcmp(a[1],"0") && !a[2]);++replay_count;return replay_reject?-1:0;
+    }
+    assert(!strcmp(a[0],"show-text") && a[1][0] && !a[3]);++osd_count;
+    snprintf(osd,sizeof(osd),"%s",a[1]);snprintf(lifetime,sizeof(lifetime),"%s",a[2]);return 0;
+}
 unsigned long mpv_client_api_version(void) {assert(capture_host_load);return MPV_MAKE_VERSION(2,3);}
 const char *mpv_error_string(int error) {assert(error == -17);return "PrivateError";}
 int mpv_command_node(mpv_handle *m,mpv_node *args,mpv_node *result) {
-    (void)m;(void)result;assert(capture_host_load);
+    (void)m;assert(capture_host_load);
+    if (result && host_load_result>=0) {
+        static char *keys[]={"playlist_entry_id"};
+        static mpv_node value={.format=MPV_FORMAT_INT64,.u.int64=73};
+        static mpv_node_list map={.num=1,.keys=keys,.values=&value};
+        *result=(mpv_node){.format=MPV_FORMAT_NODE_MAP,.u.list=&map};
+    }
     assert(args->format==MPV_FORMAT_NODE_ARRAY && args->u.list->num==5);
     assert(!strcmp(args->u.list->values[0].u.string, "loadfile"));
     const char *mode = args->u.list->values[2].u.string;

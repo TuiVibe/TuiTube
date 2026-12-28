@@ -2834,10 +2834,125 @@ enum {
     OBS_OWNER = 1, OBS_PATH, OBS_KEEP, OBS_ENTRY, OBS_EOF, OBS_COUNT,
     OBS_LOOP_FILE, OBS_LOOP_PLAYLIST, OBS_LOADED, OBS_KEEP_SET, OBS_LOAD, OBS_RESUME,
     OBS_DURATION, OBS_PAUSE, OBS_SEEKING, OBS_SEEKABLE, OBS_CLIENT, OBS_VERSION,
+    OBS_LOGS, OBS_SHOW, OBS_REPLAY, OBS_RECHECK,
     OBS_SPONSOR_FIRST_REQUEST = 100,
 };
 
+static bool http_status(const char *text, int code) {
+    for (const char *p = text; (p = tt_strcasestr(p, "http ")); ) {
+        p += 5;
+        if (!g_ascii_strncasecmp(p, "error ", 6)) p += 6;
+        if (!g_ascii_isdigit(p[0]) || !g_ascii_isdigit(p[1]) || !g_ascii_isdigit(p[2]) ||
+            g_ascii_isdigit(p[3])) continue;
+        int status = (p[0]-'0')*100 + (p[1]-'0')*10 + p[2]-'0';
+        if (code == status || (code == 500 && status >= 500 && status < 600)) return true;
+    }
+    return false;
+}
+
+PlayerFailure player_classify(PlayerFailure prior, const char *prefix, const char *level,
+                              const char *text) {
+    if (!prefix || strcmp(prefix, "ytdl_hook") || !level || strcmp(level, "error") || !text ||
+        prior == PLAYER_LIMIT) return prior;
+    size_t n = 0;
+    while (n < 8192 && text[n]) ++n;
+    if (n == 8192) return prior;
+    PlayerFailure reason = PLAYER_UNKNOWN;
+    if (http_status(text, 429) || tt_strcasestr(text, "too many requests") ||
+        tt_strcasestr(text, "rate limit") || tt_strcasestr(text, "rate-limit")) return PLAYER_LIMIT;
+    if (tt_strcasestr(text, "youtube-dl failed: not found or not enough permissions")) reason = PLAYER_EXTRACTOR;
+    else if (tt_strcasestr(text, "private video") || tt_strcasestr(text, "video is private")) reason = PLAYER_PRIVATE;
+    else if (tt_strcasestr(text, "confirm you're not a bot") || tt_strcasestr(text, "confirm you’re not a bot")) reason = PLAYER_VERIFY;
+    else if (tt_strcasestr(text, "sign in to") || tt_strcasestr(text, "sign in required") ||
+             tt_strcasestr(text, "login required") || tt_strcasestr(text, "sign-in required") ||
+             tt_strcasestr(text, "must sign in")) reason = PLAYER_LOGIN;
+    else if (tt_strcasestr(text, "video unavailable") || tt_strcasestr(text, "video has been removed") ||
+             tt_strcasestr(text, "video was removed")) reason = PLAYER_UNAVAILABLE;
+    else if (http_status(text, 500) || tt_strcasestr(text, "connection timed out") ||
+             tt_strcasestr(text, "connection timeout") || tt_strcasestr(text, "connection reset by peer"))
+        reason = PLAYER_TRANSIENT;
+    /* Enum order preserves stronger evidence across split diagnostics. */
+    return reason > prior ? reason : prior;
+}
+
+const char *player_feedback_text(const PlayerFeedback *f) {
+    if (f->phase == FEEDBACK_WAIT && f->cause == PLAYER_VERIFY)
+        return "YouTube verification failed. Retrying…";
+    if (f->phase == FEEDBACK_WAIT || f->phase == FEEDBACK_REPLAY ||
+        (f->phase == FEEDBACK_PENDING && f->spent)) return "Retrying…";
+    if (f->phase == FEEDBACK_PENDING) return "Loading video…";
+    switch (f->cause) {
+        case PLAYER_LIMIT: return "Too many requests. Try again later.";
+        case PLAYER_VERIFY: return "YouTube requires verification.";
+        case PLAYER_LOGIN: return "Sign in required.";
+        case PLAYER_PRIVATE: return "This video is private.";
+        case PLAYER_UNAVAILABLE: return "Video unavailable.";
+        case PLAYER_EXTRACTOR: return "Check your yt-dlp installation.";
+        default: return "Couldn’t load video. Try again.";
+    }
+}
+
+bool player_feedback_listening(const PlayerFeedback *f) {
+    return f && (f->phase == FEEDBACK_PENDING || f->phase == FEEDBACK_REPLAY ||
+                 f->phase == FEEDBACK_WAIT || f->phase == FEEDBACK_ERROR);
+}
+
+void player_feedback_cancel(PlayerFeedback *f) {
+    f->phase = FEEDBACK_CANCELLED;
+    f->cause = PLAYER_UNKNOWN;
+    f->retry_at = f->refresh = 0;
+    f->started = f->validated = false;
+}
+
+void player_feedback_start(PlayerFeedback *f, long long entry, uint64_t now) {
+    if (!f || f->phase == FEEDBACK_OFF || entry <= 0) return;
+    if (f->phase == FEEDBACK_REPLAY && entry == f->entry) {
+        f->phase = FEEDBACK_PENDING;
+    } else if (f->retained_ids && entry != f->entry) {
+        size_t i = 0;
+        while (i < *f->retained_count && f->retained_ids[i] != entry) ++i;
+        if (i == *f->retained_count) {
+            player_feedback_cancel(f);
+            return;
+        }
+        *f = (PlayerFeedback){.phase=FEEDBACK_PENDING, .entry=entry, .began=now,
+                              .retained_ids=f->retained_ids, .retained_count=f->retained_count};
+    } else if (f->phase != FEEDBACK_PENDING || (f->entry && f->entry != entry) || entry == f->previous) {
+        if (entry != f->previous && (f->started || f->phase != FEEDBACK_PENDING))
+            player_feedback_cancel(f);
+        return;
+    }
+    f->entry = entry;
+    f->started = true;
+}
+
+void player_feedback_end(PlayerFeedback *f, long long entry, bool error, uint64_t now) {
+    if (!f || entry <= 0 || f->entry != entry || (error && f->phase == FEEDBACK_REPLAY)) return;
+    if (!error) player_feedback_cancel(f);
+    else if (f->phase == FEEDBACK_PENDING) {
+        f->phase = FEEDBACK_ERROR;
+        f->failed = now;
+    }
+}
+
+void player_feedback_loaded(PlayerFeedback *f) {
+    if (f && f->started && player_feedback_listening(f)) {
+        f->phase = FEEDBACK_LOADED;
+        f->cause = PLAYER_UNKNOWN;
+        f->retry_at = f->refresh = 0;
+    }
+}
+
+void player_feedback_log(PlayerFeedback *f, const char *prefix, const char *level, const char *text) {
+    if (!player_feedback_listening(f) || !f->started) return;
+    PlayerFailure cause = player_classify(f->cause, prefix, level, text);
+    if (f->phase == FEEDBACK_PENDING || cause == PLAYER_LIMIT) f->cause = cause;
+}
+
 struct PlayerObserver {
+    PlayerFeedback *feedback;
+    bool listening;
+    bool replay_verified;
     PlayerTarget target;
     ReuseIpc ipc;
     uint64_t deadline;
@@ -3074,6 +3189,42 @@ static bool observer_command(PlayerObserver *obs, int id, const char *const args
     return ok;
 }
 
+void player_observer_feedback(PlayerObserver *obs, PlayerFeedback *f) {
+    obs->feedback = f;
+    bool listen = player_feedback_listening(f);
+    if (!obs->owned || listen == obs->listening) return;
+    if (observer_command(obs, OBS_LOGS, (const char *[]){"request_log_messages", listen ? "error" : "no", NULL})) {
+        obs->listening = listen;
+        observer_flush(obs);
+    }
+}
+
+bool player_observer_show(PlayerObserver *obs, const char *text, const char *duration) {
+    return obs->owned && obs->connected &&
+        observer_command(obs, OBS_SHOW, (const char *[]){"show-text", text, duration, NULL}) &&
+        observer_flush(obs) >= 0;
+}
+
+bool player_observer_flushed(PlayerObserver *obs) {
+    return obs->output_len == 0;
+}
+
+bool player_observer_replay(PlayerObserver *obs, size_t index, long long entry, const char *url) {
+    /* Called only on completion of this tick's playlist sample. Never queue
+       a replay behind an outstanding mutation or partially sent command. */
+    const PlayerPlayback *s = &obs->sample;
+    if (!obs->owned || !obs->connected || !obs->replay_verified || obs->sampling || obs->invalid_sample || obs->queue_pending ||
+        obs->output_len || !s->queue_valid || index >= s->queue_count || entry <= 0 ||
+        s->loaded || (s->selected && s->selected != entry) ||
+        (s->entry && s->entry != entry) || s->queue[index].id != entry || strcmp(s->queue[index].url, url))
+        return false;
+    obs->replay_verified = false;
+    char number[32];
+    snprintf(number, sizeof(number), "%zu", index);
+    return observer_command(obs, OBS_REPLAY, (const char *[]){"playlist-play-index", number, NULL}) &&
+           observer_flush(obs) >= 0;
+}
+
 static void observer_prompt(PlayerObserver *obs, yyjson_val *data) {
     if (!obs->prompt_pending) return;
     obs->prompt_pending = false;
@@ -3216,9 +3367,27 @@ bool player_observer_sponsor_seek(PlayerObserver *obs, double end) {
 
 static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *line) {
     const char *event = yyjson_get_str(yyjson_obj_get(root, "event"));
-    if (event && (strcmp(event, "shutdown") == 0 || strcmp(event, "queue-overflow") == 0))
+    PlayerFeedback *f = obs->feedback;
+    if (event && !strcmp(event, "queue-overflow")) {
+        if (f) player_feedback_cancel(f);
         return -1;
+    }
+    if (event && !strcmp(event, "shutdown")) return -1;
     if (event) {
+        if (f && obs->owned) {
+            long long entry = yyjson_get_sint(yyjson_obj_get(root, "playlist_entry_id"));
+            if (!strcmp(event, "start-file")) {
+                player_feedback_start(f, entry, player_clock_ms());
+                player_observer_feedback(obs, f);
+            } else if (!strcmp(event, "end-file")) {
+                yyjson_val *reason = yyjson_obj_get(root, "reason");
+                player_feedback_end(f, entry, yyjson_equals_str(reason, "error"), player_clock_ms());
+            } else if (!strcmp(event, "file-loaded")) player_feedback_loaded(f);
+            else if (!strcmp(event, "log-message")) {
+                player_feedback_log(f, yyjson_get_str(yyjson_obj_get(root, "prefix")),
+                    yyjson_get_str(yyjson_obj_get(root, "level")), yyjson_get_str(yyjson_obj_get(root, "text")));
+            }
+        }
         if (strcmp(event, "start-file") == 0 || strcmp(event, "end-file") == 0) {
             obs->invalid_sample = true;
             obs->chapter_segments = NULL;
@@ -3292,8 +3461,17 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
             obs->version_known = true;
             obs->version_supported = player_queue_version_supported(value);
             break;
+        case OBS_RECHECK:
+            obs->replay_verified = obs->owned && reuse_reply_script_opt_matches(line, obs->target.marker);
+            if (!obs->replay_verified) {
+                obs->owned = false;
+                if (f) player_feedback_cancel(f);
+                return -1;
+            }
+            break;
         case OBS_OWNER:
             obs->owned = reuse_reply_script_opt_matches(line, obs->target.marker);
+            if (obs->owned && f) player_observer_feedback(obs, f);
             return obs->owned ? 0 : -1;
         case OBS_PATH:
             if (value) snprintf(obs->sample.path, sizeof(obs->sample.path), "%s", value);
@@ -3306,6 +3484,8 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
             yyjson_val *item;
             obs->sample.queue_valid = yyjson_is_arr(data) && yyjson_arr_size(data) <= TT_PLAYER_QUEUE_CAP;
             yyjson_arr_foreach(data, idx, count, item) {
+                if (yyjson_get_bool(yyjson_obj_get(item, "current")))
+                    obs->sample.selected = yyjson_get_sint(yyjson_obj_get(item, "id"));
                 if (yyjson_get_bool(yyjson_obj_get(item, "playing")))
                     obs->sample.entry = yyjson_get_sint(yyjson_obj_get(item, "id"));
                 if (!obs->sample.queue_valid) continue;
@@ -3358,8 +3538,26 @@ static int observer_reply(PlayerObserver *obs, yyjson_val *root, const char *lin
             obs->sample.sponsor_seek_succeeded = obs->seek_succeeded;
             obs->seek_succeeded = false;
             return 1;
-        case OBS_KEEP_SET:
         case OBS_LOAD:
+        case OBS_REPLAY:
+            if (f && obs->owned && (id == OBS_LOAD ? !f->spent : f->phase == FEEDBACK_REPLAY)) {
+                if (!yyjson_equals_str(yyjson_obj_get(root, "error"), "success")) {
+                    f->phase = FEEDBACK_ERROR;
+                    f->cause = PLAYER_UNKNOWN;
+                    f->validated = f->spent = f->rejected = true;
+                } else if (id == OBS_LOAD) {
+                    long long entry = yyjson_get_sint(yyjson_obj_get(data, "playlist_entry_id"));
+                    if (entry > 0) {
+                        if (entry != f->entry) f->started = false;
+                        f->entry = entry;
+                        f->validated = true;
+                    }
+                }
+                break;
+            }
+            if (!yyjson_equals_str(yyjson_obj_get(root, "error"), "success")) return -1;
+            break;
+        case OBS_KEEP_SET:
         case OBS_RESUME: {
             const char *error = yyjson_get_str(yyjson_obj_get(root, "error"));
             if (!error || strcmp(error, "success") != 0) return -1;
@@ -3391,6 +3589,10 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
             "options/loop-file", "options/loop-playlist", "time-pos",
         };
         memset(&obs->sample, 0, sizeof(obs->sample));
+        obs->replay_verified = false;
+        if (obs->feedback && obs->feedback->phase == FEEDBACK_WAIT &&
+            !observer_command(obs, OBS_RECHECK, (const char *[]){"get_property", "options/script-opts", NULL}))
+            player_feedback_cancel(obs->feedback);
         obs->invalid_sample = false;
         obs->sample.loops_off = true;
         if (obs->sponsor) {
@@ -3411,16 +3613,17 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
         obs->deadline = now + 2500;
     }
     if (observer_flush(obs) < 0) return -1;
+    int completed = 0;
     for (int i = 0; i < 64; i++) {
         char *nl = memchr(obs->ipc.buf, '\n', obs->ipc.len);
         if (!nl) {
-            if (obs->ipc.len == sizeof(obs->ipc.buf) && obs->sponsor) {
+            if (obs->ipc.len == sizeof(obs->ipc.buf)) {
                 obs->ipc.len = 0;
                 obs->discard_line = true;
                 observer_prompt(obs, NULL);
             }
             int received = observer_read(obs);
-            if (received <= 0) return received;
+            if (received <= 0) return received < 0 || obs->invalid_sample ? received : completed;
             continue;
         }
         *nl = '\0';
@@ -3432,8 +3635,13 @@ int player_observer_poll(PlayerObserver *obs, PlayerPlayback *playback) {
         yyjson_doc_free(doc);
         obs->ipc.len -= len + 1;
         memmove(obs->ipc.buf, nl + 1, obs->ipc.len);
-        if (result > 0) *playback = obs->sample;
-        if (result != 0) return result;
+        if (result < 0) return result;
+        if (result > 0) {
+            *playback = obs->sample;
+            if (!obs->feedback || !player_feedback_listening(obs->feedback)) return result;
+            /* Process queued replacement and rate-limit evidence before replay. */
+            completed = result;
+        }
     }
     return 0;
 }

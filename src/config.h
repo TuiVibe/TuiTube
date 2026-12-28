@@ -163,6 +163,8 @@ typedef struct {
     bool reuse_player;
     bool autoplay;
     bool mpv_auto_import;
+    bool mpv_playback_osd;
+    bool mpv_auto_retry;
     SponsorBlockMode sponsorblock;
     char sponsorblock_key[48];
     char *ytdlp_path;

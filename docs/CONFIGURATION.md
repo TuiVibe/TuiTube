@@ -176,11 +176,13 @@ downloads use 1080p60. Raw selectors remain Custom; `all_codecs` disables codec 
 
 ### Edit tuitube.json directly
 
-TuiTube reads hand-edited settings at startup.
+TuiTube reads hand-edited settings at startup. Restart TuiTube or the plugin's mpv host after editing them.
 
 | Key | Default | Values / limits | Purpose |
 | --- | --- | --- | --- |
 | `mpv_auto_import` | `false` | Boolean | Plugin only; restart mpv. Show external YouTube video metadata; respect Save History and leave playback/queues unchanged. |
+| `mpv_playback_osd` | `true` | Boolean | Show loading, retry and failure messages in mpv for videos started by TuiTube, including autoplay. Loading appears after 500 ms. Turning messages off leaves retry enabled if configured. |
+| `mpv_auto_retry` | `true` | Boolean | Retry a failed start once in the same open player: after 5 seconds for a YouTube verification challenge or 3 seconds for a connection timeout, reset or HTTP 5xx error. TuiTube never retries rate limits (HTTP 429), sign-in requirements or unknown failures. External files and whole-playlist launches are excluded. |
 | `sub_language` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** omitted or empty inherits host settings; only explicit non-empty values override them. |
 | `download_dir` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `language` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | YouTube metadata locale. Auto uses OS locale, falling back to English/US. |
