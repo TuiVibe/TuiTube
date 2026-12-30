@@ -116,6 +116,7 @@ typedef enum {
 
 typedef enum {
     CTX_ACT_PLAY = 0,
+    CTX_ACT_PLAY_NEXT,
     CTX_ACT_PLAYLIST,
     CTX_ACT_NEW_WINDOW,
     CTX_ACT_DOWNLOAD,
@@ -144,6 +145,8 @@ typedef struct {
     bool open;
     bool detail;
     size_t row;
+    uint64_t session;
+    long long entry;
     char video_id[sizeof(((MediaItem *)0)->id)];
     double x;
     double y;
@@ -192,11 +195,12 @@ static void update_detail_selection(UiState *ui, const Layout *L, double x, doub
 typedef enum { SETTINGS_CLOSED, SETTINGS_PREVIEW, SETTINGS_CONFIRM, SETTINGS_SAVED } SettingsMode;
 
 typedef enum {
-    ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_METADATA, ROW_DIM,
-    ROW_QUALITY, ROW_CODEC, ROW_ALLOW_HDR, ROW_REUSE_PLAYER, ROW_SPONSOR,
-    ROW_ORIGINAL_TITLES, ROW_HIDE_SHORTS, ROW_FEED_HIDE_SHORTS, ROW_HIDE_MEMBERS_ONLY,
-    ROW_FEED_RSS, ROW_FEED_AGE, ROW_FEED_LIMIT, ROW_INFINITE, ROW_SINGLE_CLICK,
-    ROW_HISTORY, ROW_COUNT
+    ROW_QUALITY, ROW_CODEC, ROW_SPONSOR, ROW_REUSE_PLAYER,
+    ROW_HIDE_SHORTS, ROW_HIDE_MEMBERS_ONLY, ROW_ORIGINAL_TITLES, ROW_SINGLE_CLICK, ROW_INFINITE,
+    ROW_HISTORY, ROW_DIM,
+    ROW_THEME, ROW_SCALE, ROW_FONT, ROW_THUMB, ROW_METADATA,
+    ROW_FEED_HIDE_SHORTS, ROW_FEED_AGE, ROW_FEED_LIMIT,
+    ROW_PLAYBACK_OSD, ROW_AUTO_RETRY, ROW_COUNT
 } SettingsRow;
 _Static_assert(ROW_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings row mask overflow");
 
@@ -3297,6 +3301,11 @@ static void build_ctx_menu(UiState *ui, const MediaItem *item, double x, double 
     bool has_playback = false;
     if (item->kind == ITEM_VIDEO && item->id[0] && ui->cbs.on_activate_item) {
         CTX_ADD(CTX_ACT_PLAY, "Play Video", ICON_PLAY, false);
+        if (ui->playing && strcmp(ui->playing->id, item->id) && ui->cbs.queue_entry && ui->cbs.on_play_next) {
+            m->session = ui->playing->session;
+            m->entry = ui->cbs.queue_entry(ui->user_ctx, m->session);
+            if (m->entry > 0) CTX_ADD(CTX_ACT_PLAY_NEXT, "Play Next", ICON_PLAYLIST, false);
+        }
         has_playback = true;
         if (ui->cbs.on_play_separate)
             CTX_ADD(CTX_ACT_NEW_WINDOW, "Open mpv in new window", ICON_PLAY, false);
@@ -3556,27 +3565,27 @@ static const struct {
     SettingField field;
     const char *section;
 } settings_rows[ROW_COUNT] = {
+    [ROW_QUALITY] = {"Playback Quality", "Applies to the next video", SETTING_FORMAT, "Playback"},
+    [ROW_CODEC] = {"Video Codec", "Preferred codec for future playback", SETTING_FORMAT, NULL},
+    [ROW_SPONSOR] = {"SponsorBlock", "Auto and Manual look up skips with a third party", SETTING_SPONSOR, NULL},
+    [ROW_REUSE_PLAYER] = {"Reuse Player Window", "Reuses standalone mpv for the next video", SETTING_REUSE_PLAYER, NULL},
+    [ROW_HIDE_SHORTS] = {"Hide Shorts", "Filters Shorts from discovery results", SETTING_HIDE_SHORTS, "Browsing"},
+    [ROW_HIDE_MEMBERS_ONLY] = {"Hide Members-Only Videos", "Filters marked members-only items", SETTING_HIDE_MEMBERS_ONLY, NULL},
+    [ROW_ORIGINAL_TITLES] = {"Original Titles and Descriptions", "Prefers original text when available", SETTING_ORIGINAL_TITLES, NULL},
+    [ROW_SINGLE_CLICK] = {"Single-Click to Open", "Single click plays or opens an item", SETTING_SINGLE_CLICK, NULL},
+    [ROW_INFINITE] = {"Infinite Scroll", "Loads more results near the end", SETTING_INFINITE, NULL},
+    [ROW_HISTORY] = {"Save History", "Turning off keeps existing history", SETTING_HISTORY, "Watch History"},
+    [ROW_DIM] = {"Dim Watched Videos", "Makes watched items less prominent", SETTING_DIM, NULL},
     [ROW_THEME] = {"Theme", "Custom themes are read-only here", SETTING_THEME, "Appearance"},
     [ROW_SCALE] = {"UI Scale", "Auto follows display scaling", SETTING_SCALE, NULL},
     [ROW_FONT] = {"Font Size", "Text size in logical pixels", SETTING_FONT, NULL},
     [ROW_THUMB] = {"Thumbnail Size", "Adjusts result row density", SETTING_THUMB, NULL},
     [ROW_METADATA] = {"Show Extra Metadata", "Adds details to result rows", SETTING_METADATA, NULL},
-    [ROW_DIM] = {"Dim Watched Videos", "Makes watched items less prominent", SETTING_DIM, NULL},
-    [ROW_QUALITY] = {"Playback Quality", "Applies to the next video", SETTING_FORMAT, "Playback"},
-    [ROW_CODEC] = {"Video Codec", "Preferred codec for future playback", SETTING_FORMAT, NULL},
-    [ROW_ALLOW_HDR] = {"Allow HDR", "Allows HDR on future playback/downloads", SETTING_ALLOW_HDR, NULL},
-    [ROW_REUSE_PLAYER] = {"Reuse Player Window", "Reuses standalone mpv for the next video", SETTING_REUSE_PLAYER, NULL},
-    [ROW_SPONSOR] = {"SponsorBlock", "Auto/Manual requests third-party skip data", SETTING_SPONSOR, NULL},
-    [ROW_ORIGINAL_TITLES] = {"Original Titles and Descriptions", "Prefers original text when available", SETTING_ORIGINAL_TITLES, "Browsing & Feed"},
-    [ROW_HIDE_SHORTS] = {"Hide Shorts", "Filters Shorts from discovery results", SETTING_HIDE_SHORTS, NULL},
-    [ROW_FEED_HIDE_SHORTS] = {"Hide Shorts in Feed", "Uses InnerTube regardless of Feed Source", SETTING_FEED_HIDE_SHORTS, NULL},
-    [ROW_HIDE_MEMBERS_ONLY] = {"Hide Members-Only Videos", "Filters marked members-only items", SETTING_HIDE_MEMBERS_ONLY, NULL},
-    [ROW_FEED_RSS] = {"Feed Source", "RSS: up to 15/channel on the first page", SETTING_FEED_RSS, NULL},
+    [ROW_FEED_HIDE_SHORTS] = {"Hide Shorts in Feed", "Filters Shorts from new Feed results", SETTING_FEED_HIDE_SHORTS, "Feed"},
     [ROW_FEED_AGE] = {"Feed Age Limit", "Filters older videos on future requests", SETTING_FEED_AGE, NULL},
-    [ROW_FEED_LIMIT] = {"Videos per Channel", "Caps available first-page channel videos", SETTING_FEED_LIMIT, NULL},
-    [ROW_INFINITE] = {"Infinite Scroll", "Loads more results near the end", SETTING_INFINITE, NULL},
-    [ROW_SINGLE_CLICK] = {"Single-Click to Open", "Single click plays or opens an item", SETTING_SINGLE_CLICK, NULL},
-    [ROW_HISTORY] = {"Save History", "Records future plays; keeps existing history", SETTING_HISTORY, "Privacy"},
+    [ROW_FEED_LIMIT] = {"Videos per Channel", "Limits videos from each channel", SETTING_FEED_LIMIT, NULL},
+    [ROW_PLAYBACK_OSD] = {"Show Playback Messages", "Show loading, retry and error messages in mpv.", SETTING_PLAYBACK_OSD, "Playback Help"},
+    [ROW_AUTO_RETRY] = {"Retry Failed Playback Once", "Try once more after certain startup errors.", SETTING_AUTO_RETRY, NULL},
 };
 
 /* Shared content coordinates: headings add space without becoming row identities. */
@@ -3643,8 +3652,8 @@ static int settings_option_count(const SettingsPanel *s, int row) {
         case ROW_SPONSOR: return 3;
         case ROW_HISTORY: case ROW_INFINITE: case ROW_DIM: case ROW_METADATA:
         case ROW_HIDE_SHORTS: case ROW_FEED_HIDE_SHORTS: case ROW_HIDE_MEMBERS_ONLY:
-        case ROW_ORIGINAL_TITLES: case ROW_ALLOW_HDR: case ROW_REUSE_PLAYER:
-        case ROW_SINGLE_CLICK: case ROW_FEED_RSS: return 2;
+        case ROW_ORIGINAL_TITLES: case ROW_PLAYBACK_OSD: case ROW_REUSE_PLAYER:
+        case ROW_SINGLE_CLICK: case ROW_AUTO_RETRY: return 2;
         default: return 0;
     }
 }
@@ -3688,10 +3697,10 @@ static SettingsValues settings_values(const UiState *ui) {
         .options = {
             [ROW_HIDE_SHORTS] = s->pending[ROW_HIDE_SHORTS],
             [ROW_FEED_HIDE_SHORTS] = s->pending[ROW_FEED_HIDE_SHORTS],
-            [ROW_FEED_RSS] = s->pending[ROW_FEED_RSS],
+            [ROW_AUTO_RETRY] = s->pending[ROW_AUTO_RETRY],
             [ROW_HIDE_MEMBERS_ONLY] = s->pending[ROW_HIDE_MEMBERS_ONLY],
             [ROW_ORIGINAL_TITLES] = s->pending[ROW_ORIGINAL_TITLES],
-            [ROW_ALLOW_HDR] = s->pending[ROW_ALLOW_HDR],
+            [ROW_PLAYBACK_OSD] = s->pending[ROW_PLAYBACK_OSD],
             [ROW_REUSE_PLAYER] = s->pending[ROW_REUSE_PLAYER],
             [ROW_FEED_AGE] = s->pending[ROW_FEED_AGE],
             [ROW_FEED_LIMIT] = s->pending[ROW_FEED_LIMIT],
@@ -3710,10 +3719,10 @@ static const SettingsValues settings_defaults = {
     .options = {
         [ROW_HIDE_SHORTS] = CONFIG_DEFAULT_HIDE_SHORTS,
         [ROW_FEED_HIDE_SHORTS] = CONFIG_DEFAULT_FEED_HIDE_SHORTS,
-        [ROW_FEED_RSS] = true,
+        [ROW_AUTO_RETRY] = true,
         [ROW_HIDE_MEMBERS_ONLY] = CONFIG_DEFAULT_HIDE_MEMBERS_ONLY,
         [ROW_ORIGINAL_TITLES] = CONFIG_DEFAULT_ORIGINAL_TITLES,
-        [ROW_ALLOW_HDR] = CONFIG_DEFAULT_ALLOW_HDR,
+        [ROW_PLAYBACK_OSD] = true,
         [ROW_REUSE_PLAYER] = CONFIG_DEFAULT_REUSE_PLAYER,
         [ROW_FEED_AGE] = SETTINGS_AGE_DEFAULT,
         [ROW_FEED_LIMIT] = CONFIG_DEFAULT_FEED_LIMIT,
@@ -3769,7 +3778,6 @@ static void settings_value_text(SettingsValues v, int row, char *out, size_t cap
             break;
         case ROW_FEED_AGE: snprintf(out, cap, "%s", option < 0 ? "Custom" : settings_ages[option]); break;
         case ROW_FEED_LIMIT: snprintf(out, cap, "%d", option); break;
-        case ROW_FEED_RSS: snprintf(out, cap, "%s", option ? "RSS (fast)" : "YouTube (InnerTube)"); break;
         case ROW_SPONSOR: snprintf(out, cap, "%s", settings_sponsor[option]); break;
         default: snprintf(out, cap, "%s", option ? "On" : "Off"); break;
     }
@@ -5354,6 +5362,16 @@ static void execute_ctx_action(UiState *ui, CtxAction act) {
     }
 
     switch (act) {
+        case CTX_ACT_PLAY_NEXT: {
+            const CtxMenu *m = &ui->ctx_menu;
+            if (item->kind != ITEM_VIDEO || !item->id[0] || !ui->playing ||
+                ui->playing->session != m->session || !strcmp(ui->playing->id, item->id) ||
+                !ui->cbs.queue_entry || !ui->cbs.on_play_next || m->entry <= 0 ||
+                ui->cbs.queue_entry(ui->user_ctx, m->session) != m->entry)
+                ui_set_status(ui, "Playback changed");
+            else ui->cbs.on_play_next(ui->user_ctx, m->session, m->entry, item);
+            break;
+        }
         case CTX_ACT_PLAY:
             if (index < ui->list.count && ui->cbs.on_activate_item)
                 ui->cbs.on_activate_item(ui->user_ctx, index);
@@ -5518,16 +5536,16 @@ static void settings_open(UiState *ui) {
     ui->settings = (SettingsPanel){
         .mode = SETTINGS_PREVIEW, .palette = cfg->theme,
         .list_scroll = ui->list_scroll_y, .desc_scroll = ui->desc_scroll_y,
-        .theme_locked = theme_locked, .focus = theme_locked ? ROW_SCALE : ROW_THEME,
+        .theme_locked = theme_locked, .focus = ROW_QUALITY,
         .pressed = -1, .pending_sponsor = cfg->sponsorblock, .pending_history = cfg->save_history,
         .codec_locked = cfg->all_codecs, .original_format = format, .original_age = age,
         .pending = {
             [ROW_HIDE_SHORTS] = cfg->hide_shorts,
             [ROW_FEED_HIDE_SHORTS] = cfg->feed_hide_shorts,
-            [ROW_FEED_RSS] = cfg->feed_use_rss,
+            [ROW_AUTO_RETRY] = cfg->mpv_auto_retry,
             [ROW_HIDE_MEMBERS_ONLY] = cfg->hide_members_only,
             [ROW_ORIGINAL_TITLES] = cfg->original_titles,
-            [ROW_ALLOW_HDR] = cfg->allow_hdr,
+            [ROW_PLAYBACK_OSD] = cfg->mpv_playback_osd,
             [ROW_REUSE_PLAYER] = cfg->reuse_player,
             [ROW_FEED_AGE] = settings_age_index(age),
             [ROW_FEED_LIMIT] = cfg->max_feed_videos_per_channel,
@@ -5611,11 +5629,11 @@ static void settings_show_summary(UiState *ui, const char *notice) {
         sb_appendf(&s->message, "\n\nPrevious max_feed_age\n%s", s->original_age);
     }
     if (changed & ((1u << ROW_HIDE_SHORTS) | (1u << ROW_FEED_HIDE_SHORTS) |
-                   (1u << ROW_HIDE_MEMBERS_ONLY) | (1u << ROW_FEED_RSS) | (1u << ROW_FEED_AGE) | (1u << ROW_FEED_LIMIT))) {
+                   (1u << ROW_HIDE_MEMBERS_ONLY) | (1u << ROW_FEED_AGE) | (1u << ROW_FEED_LIMIT))) {
         sb_append(&s->message, "\n\nFiltering and feed limits apply to subsequent requests.");
     }
-    if (changed & ((1u << ROW_ALLOW_HDR) | (1u << ROW_REUSE_PLAYER))) {
-        sb_append(&s->message, "\n\nPlayback preferences apply to future launches/downloads; reuse is standalone mpv only.");
+    if (changed & ((1u << ROW_PLAYBACK_OSD) | (1u << ROW_AUTO_RETRY) | (1u << ROW_REUSE_PLAYER))) {
+        sb_append(&s->message, "\n\nPlayback changes apply on the next Play. Window reuse applies to standalone mpv only.");
     }
     s->scroll = 0;
     s->focus = -1;
@@ -5636,10 +5654,10 @@ static void settings_apply(UiState *ui, int field, SettingsValues value) {
             case ROW_SINGLE_CLICK: cfg->single_click_select = value.options[field]; break;
             case ROW_HIDE_SHORTS:
             case ROW_FEED_HIDE_SHORTS:
-            case ROW_FEED_RSS:
+            case ROW_AUTO_RETRY:
             case ROW_HIDE_MEMBERS_ONLY:
             case ROW_ORIGINAL_TITLES:
-            case ROW_ALLOW_HDR:
+            case ROW_PLAYBACK_OSD:
             case ROW_REUSE_PLAYER:
             case ROW_FEED_AGE:
             case ROW_FEED_LIMIT:
@@ -5786,10 +5804,10 @@ static void settings_activate(UiState *ui, int control) {
         ConfigPendingSettings pending = {
             .hide_shorts = s->pending[ROW_HIDE_SHORTS],
             .feed_hide_shorts = s->pending[ROW_FEED_HIDE_SHORTS],
-            .feed_use_rss = s->pending[ROW_FEED_RSS],
+            .mpv_auto_retry = s->pending[ROW_AUTO_RETRY],
             .hide_members_only = s->pending[ROW_HIDE_MEMBERS_ONLY],
             .original_titles = s->pending[ROW_ORIGINAL_TITLES],
-            .allow_hdr = s->pending[ROW_ALLOW_HDR],
+            .mpv_playback_osd = s->pending[ROW_PLAYBACK_OSD],
             .reuse_player = s->pending[ROW_REUSE_PLAYER],
             .max_feed_age = (s->pending[ROW_FEED_AGE] < 0 ? s->original_age : settings_ages[s->pending[ROW_FEED_AGE]]),
             .max_feed_videos_per_channel = s->pending[ROW_FEED_LIMIT],

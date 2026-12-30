@@ -1049,17 +1049,23 @@ static void cb_select_item(void *ctx, size_t index) {
 
 struct AppPlayback {
     PlayerFeedback feedback;
-    bool failure_status;
+    bool failure_status, playback_osd, auto_retry;
     AppPlayback *next;
     PlayerObserver *observer;
     PlayerTarget target;
     MediaItem current;
     MediaItem successor;
+    MediaItem manual;
+    long long manual_entry, automatic_tail, obsolete_tail, title_entry;
+    size_t insert_at;
+    uint64_t manual_deadline;
+    bool mutation_failed, unsupported_version;
     PlayerMode mode;
     MediaItem retained[TT_PLAYER_QUEUE_CAP];
     long long retained_ids[TT_PLAYER_QUEUE_CAP];
     size_t retained_count;
     unsigned forward_count;
+    /* 0 idle, 1 probe, 2 append, 3 title, 4 removal, 5 advance, 6 insertion. */
     int queue_stage, queue_ack;
     long long queue_entry, mutation_current;
     uint64_t capability_deadline, mutation_deadline, session;
@@ -1068,7 +1074,6 @@ struct AppPlayback {
     uint64_t route_round;
     bool route_done, route_valid;
     long long cleanup_entry;
-    bool cleanup_off;
     bool retained_played[TT_PLAYER_QUEUE_CAP];
     long long late_advance_entry, late_successor;
 
@@ -1130,12 +1135,49 @@ static AppPlayback *follow_find(AppState *app, uint64_t session) {
     return NULL;
 }
 
+static long long cb_queue_entry(void *ctx, uint64_t session) {
+    AppPlayback *p = follow_find(ctx, session);
+    return p && !p->unsupported_version && p->mode != PLAYER_MODE_FALLBACK && p->entry > 0 ? p->entry : 0;
+}
+
+static void manual_finish(AppState *app, AppPlayback *p, const char *error) {
+    if (!p->manual_entry) return;
+    if (error) ui_set_status(app->ui, "%s", error);
+    media_item_free_fields(&p->manual);
+    p->manual_entry = 0;
+}
+
+static void cb_play_next(void *ctx, uint64_t session, long long entry, const MediaItem *item) {
+    AppState *app = ctx;
+    AppPlayback *p = follow_find(app, session);
+    if (!p || entry <= 0 || entry != cb_queue_entry(ctx, session) || !item ||
+        item->kind != ITEM_VIDEO || !item->id[0] || !strcmp(item->id, p->current.id)) {
+        ui_set_status(app->ui, "Playback changed");
+    } else if (p->manual_entry) {
+        ui_set_status(app->ui, "Play Next is busy");
+    } else if (p->mutation_failed || player_feedback_listening(&p->feedback)) {
+        ui_set_status(app->ui, "Play Next unavailable");
+    } else if (!media_item_copy(&p->manual, item)) {
+        media_item_free_fields(&p->manual);
+        ui_set_status(app->ui, "Play Next failed");
+    } else {
+        p->manual_entry = entry;
+        p->manual_deadline = player_clock_ms() + 7500;
+        p->generation = 0;
+        p->pending = false;
+        if (p->queue_stage != 2) media_item_free_fields(&p->successor);
+        if (p->mode == PLAYER_MODE_PENDING && !p->queue_stage && !app->cfg.autoplay)
+            p->capability_deadline = 0;
+        ui_set_status(app->ui, "Queuing next…");
+    }
+}
+
 static bool follow_live(const AppPlayback *play, const PlayerPlayback *state) {
     char url[128];
     return play && play->entry > 0 && state->loaded && state->entry == play->entry &&
         player_build_playback_url(&play->current, url, sizeof(url)) && !strcmp(url, state->path) &&
         (play->mode != PLAYER_MODE_QUEUE || queue_shape(play, state, false) ||
-         (play->queue_stage == 2 && queue_shape(play, state, true)));
+         ((play->queue_stage == 2 || play->queue_stage == 6) && queue_shape(play, state, true)));
 }
 
 static bool queue_confirm_current(AppState *app, AppPlayback *play, const PlayerPlayback *state, size_t current);
@@ -1308,7 +1350,8 @@ static void follow_host_sample(AppState *app, AppPlayback *play) {
     PlayerPlayback state = {0};
     if (!app->host.sample(app->play_ctx, &state, false)) return;
     if (play->mode == PLAYER_MODE_QUEUE && state.loaded &&
-        (queue_shape(play, &state, false) || (play->queue_stage == 2 && queue_shape(play, &state, true)))) {
+        (queue_shape(play, &state, false) || ((play->queue_stage == 2 || play->queue_stage == 6) &&
+                                             queue_shape(play, &state, true)))) {
         for (size_t i = 0; i < play->retained_count; ++i) {
             if (play->retained_ids[i] != state.entry || state.entry == play->entry) continue;
             if (queue_confirm_current(app, play, &state, i)) return;
@@ -1402,6 +1445,7 @@ void app_host_file_loaded(AppState *app, long long entry, const char *original_p
         for (size_t i = 0; i < play->retained_count; ++i)
             retained |= valid && play->retained_ids[i] == entry && !strcmp(play->retained[i].id, parsed.id);
         bool appending = valid && play->queue_stage == 2 && !strcmp(play->successor.id, parsed.id);
+        appending |= valid && play->queue_stage == 6 && !strcmp(play->manual.id, parsed.id);
         owned |= play->entry == entry || play->host_load_entry == entry || pending || retained || appending;
         if (!play->entry && !play->host_load_entry && entry != play->previous_entry)
             play->host_load_entry = pending ? entry : -1;
@@ -1601,6 +1645,7 @@ static void playback_suspend(AppState *app, AppPlayback *play, bool restore) {
 
 static void playback_remove(AppState *app, AppPlayback **link, bool restore) {
     AppPlayback *play = *link;
+    manual_finish(app, play, "Playback changed or closed");
     if (!play->target.endpoint[0] && !play->observer && app->host.feedback)
         app->host.feedback(app->play_ctx, NULL);
     if (app->follow_intent_session == play->session) {
@@ -1799,19 +1844,62 @@ static void handle_autoplay_result(AppState *app, const HttpResult *res) {
     TT_DIAG_JOB("INFO", "result.discarded", res->job_type, res->request_gen, "stale_playback_generation");
 }
 
-static bool queue_command(AppState *app, AppPlayback *play, PlayerQueueAction action,
-                           long long entry, const MediaItem *item, const char *title, int stage) {
-    PlayerQueueCommand cmd = {action, play->mutation_current ? play->mutation_current : play->entry, entry, item, title};
+static bool queue_send(AppState *app, AppPlayback *play, PlayerQueueAction action,
+                       long long entry, const MediaItem *item, const char *title, int stage,
+                       const PlayerPlayback *snapshot) {
+    PlayerQueueCommand cmd = {action, play->mutation_current ? play->mutation_current : play->entry,
+                              entry, item, title, snapshot ? snapshot->queue : NULL,
+                              snapshot ? snapshot->queue_count : 0};
     int result = play->observer ?
         (player_observer_queue(play->observer, &app->cfg, &cmd) ? 0 : -1) :
         (app->host.queue ? app->host.queue(app->play_ctx, &app->cfg, &cmd) : -1);
-    /* A rejected Next can race an automatic advance. Reconcile on a fresh sample. */
-    if (result < 0 && stage != 5) return false;
+    /* Next and insertion may have taken effect despite an unsuccessful reply. */
+    if (result < 0 && stage != 5 && stage != 6) return false;
     play->queue_stage = stage;
     play->queue_ack = result;
     play->queue_entry = entry;
     play->mutation_deadline = player_clock_ms() + 2500;
     return true;
+}
+
+static bool queue_command(AppState *app, AppPlayback *play, PlayerQueueAction action,
+                          long long entry, const MediaItem *item, const char *title, int stage) {
+    return queue_send(app, play, action, entry, item, title, stage, NULL);
+}
+
+static void manual_confirm(AppState *app, AppPlayback *p, const MediaItem *item) {
+    const char *title = player_video_title_for(item, app->cfg.original_titles);
+    ui_set_status(app->ui, "Playing next: %s", title && *title ? title : item->id);
+    manual_finish(app, p, NULL);
+    p->extension_stopped = false;
+}
+
+static void manual_dispatch(AppState *app, AppPlayback *p, const PlayerPlayback *s, size_t current) {
+    if (!s->loops_off || p->mutation_failed || player_feedback_listening(&p->feedback)) {
+        manual_finish(app, p, "Play Next unavailable");
+        return;
+    }
+    for (size_t i = current + 1; i < p->retained_count; ++i) {
+        if (strcmp(p->manual.id, p->retained[i].id)) continue;
+        if (i != current + 1) manual_finish(app, p, "Already in queue");
+        else {
+            if (p->automatic_tail == p->retained_ids[i]) p->automatic_tail = p->obsolete_tail = 0;
+            manual_confirm(app, p, &p->manual);
+        }
+        return;
+    }
+    if (p->retained_count >= TT_PLAYER_QUEUE_CAP || p->visited_count >= TT_PLAYER_QUEUE_CAP ||
+        p->forward_count >= TT_PLAYER_REPLACEMENT_LIMIT ||
+        (p->target.reusable && p->target.load_count >= TT_PLAYER_REPLACEMENT_LIMIT)) {
+        manual_finish(app, p, "Play Next queue is full");
+        return;
+    }
+    if (p->target.reusable && !player_target_count_load(&p->target, &app->cfg)) {
+        manual_finish(app, p, "Play Next failed");
+        return;
+    }
+    p->insert_at = current + 1;
+    queue_send(app, p, PLAYER_QUEUE_INSERT, p->entry, &p->manual, NULL, 6, s);
 }
 
 static void queue_notice(AppState *app, AppPlayback *play, bool titles) {
@@ -1822,12 +1910,22 @@ static void queue_notice(AppState *app, AppPlayback *play, bool titles) {
 }
 
 static bool queue_shape(const AppPlayback *play, const PlayerPlayback *state, bool appended) {
-    if (!state->queue_valid || state->queue_count != play->retained_count + (appended ? 1 : 0))
+    if (!state->queue_valid || state->queue_count > TT_PLAYER_QUEUE_CAP ||
+        state->queue_count != play->retained_count + (appended ? 1 : 0))
         return false;
+    size_t at = play->queue_stage == 6 ? play->insert_at : play->retained_count;
+    if (appended) {
+        char url[128];
+        const MediaItem *item = play->queue_stage == 6 ? &play->manual : &play->successor;
+        if (at >= state->queue_count || state->queue[at].id <= 0 ||
+            !player_build_playback_url(item, url, sizeof(url)) || strcmp(state->queue[at].url, url)) return false;
+    }
     for (size_t i = 0; i < play->retained_count; ++i) {
         char url[128];
+        size_t j = i + (appended && i >= at);
+        if (appended && state->queue[at].id == play->retained_ids[i]) return false;
         if (!player_build_playback_url(&play->retained[i], url, sizeof(url)) ||
-            state->queue[i].id != play->retained_ids[i] || strcmp(state->queue[i].url, url)) return false;
+            state->queue[j].id != play->retained_ids[i] || strcmp(state->queue[j].url, url)) return false;
     }
     return true;
 }
@@ -1848,6 +1946,7 @@ static bool queue_confirm_current(AppState *app, AppPlayback *play,
         play->pending = false;
         if (play->queue_stage != 2) media_item_free_fields(&play->successor);
         play->retained_played[current] = true;
+        if (play->automatic_tail == state->entry) play->automatic_tail = play->obsolete_tail = 0;
         record_play(app, &play->current);
         if (!play->observer) app->owned_entry = state->entry;
     }
@@ -1865,18 +1964,51 @@ static void queue_restore(AppState *app, AppPlayback *play, const PlayerPlayback
         playback_keep_open(app, play, play->keep_open, state->eof)) play->keep_open[0] = 0;
 }
 
+static void retain_insertion(AppState *app, AppPlayback *p, const PlayerPlayback *s) {
+    size_t i = p->insert_at;
+    if (i < p->retained_count && p->retained_ids[i] == p->automatic_tail)
+        p->obsolete_tail = p->automatic_tail;
+    for (size_t j = p->retained_count; j > i; --j) {
+        p->retained[j] = p->retained[j - 1];
+        p->retained_ids[j] = p->retained_ids[j - 1];
+        p->retained_played[j] = p->retained_played[j - 1];
+        memcpy(p->visited[j], p->visited[j - 1], sizeof(p->visited[j]));
+    }
+    p->retained[i] = p->manual;
+    memset(&p->manual, 0, sizeof(p->manual));
+    p->retained_ids[i] = p->title_entry = s->queue[i].id;
+    p->retained_played[i] = false;
+    memcpy(p->visited[i], p->retained[i].id, sizeof(p->visited[i]));
+    ++p->visited_count;
+    ++p->retained_count;
+    ++p->forward_count;
+    manual_confirm(app, p, &p->retained[i]);
+}
+
 static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *state, uint64_t now) {
     int stage = play->queue_stage;
-    if (app->cfg.autoplay) { play->cleanup_off = false; play->cleanup_entry = 0; }
-    else if (!play->cleanup_off) { play->cleanup_off = true; play->cleanup_entry = 0; }
     play->eof = state->eof;
     play->mutation_current = state->entry;
+    if (stage == 6) {
+        int ack = play->queue_ack ? play->queue_ack : state->queue_result;
+        if (ack) play->queue_ack = ack;
+        if (!state->loaded) ui_set_now_playing(app->ui, play->session, NULL, NULL);
+        if (queue_shape(play, state, true)) {
+            if (!ack && now < play->mutation_deadline) return true;
+            retain_insertion(app, play, state);
+        } else if (queue_shape(play, state, false)) {
+            if (ack >= 0 && now < play->mutation_deadline) return true;
+            manual_finish(app, play, "Play Next failed");
+            play->mutation_failed = play->extension_stopped = true;
+        } else return false;
+        play->queue_stage = stage = 0;
+    }
     if (!queue_shape(play, state, stage == 2)) {
         /* An append can still be pending. Never issue a second mutation. */
         if (stage == 2 && queue_shape(play, state, false)) {
             if (now >= play->mutation_deadline) {
                 play->queue_stage = 0;
-                play->extension_stopped = true;
+                play->mutation_failed = play->extension_stopped = true;
             }
             if (!state->loaded) {
                 ui_set_now_playing(app->ui, play->session, NULL, NULL);
@@ -1892,7 +2024,10 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
             return false;
         }
         if (stage == 4 && state->queue_count + 1 == play->retained_count &&
+            play->automatic_tail == play->queue_entry &&
             state->entry != play->queue_entry) {
+            if (!play->queue_ack && !state->queue_result && now < play->mutation_deadline) return true;
+            play->automatic_tail = play->obsolete_tail = 0;
             --play->retained_count;
             if (play->visited_count) --play->visited_count;
             media_item_free_fields(&play->retained[play->retained_count]);
@@ -1918,10 +2053,12 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         play->queue_stage = 0;
         play->late_successor = 0;
         if (!advanced) {
-            play->extension_stopped = true;
+            play->mutation_failed = play->extension_stopped = true;
         } else {
             /* queue_shape verified every retained ID and URL. Check the loaded path too. */
-            if (strcmp(state->path, state->queue[play->retained_count - 1].url)) return false;
+            size_t i = 0;
+            while (i < state->queue_count && state->queue[i].id != state->entry) ++i;
+            if (i == state->queue_count || strcmp(state->path, state->queue[i].url)) return false;
             TT_DIAG("INFO", "autoplay", "advance.confirmed", "ack=%d", ack);
         }
     }
@@ -1939,10 +2076,18 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
     if (play->queue_stage) {
         int ack = play->queue_ack ? play->queue_ack : state->queue_result;
         if (!ack && now < play->mutation_deadline) return true;
-        if (stage == 3) {
-            size_t tail = play->retained_count - 1;
-            const char *title = player_video_title_for(&play->retained[tail], app->cfg.original_titles);
-            if (ack < 1 || strcmp(state->queue[tail].title, title)) {
+        if (stage == 4) {
+            if (state->entry != play->queue_entry) {
+                if (ack > 0 && now < play->mutation_deadline) return true;
+                ui_set_status(app->ui, "Could not remove the remaining suggestion");
+                play->mutation_failed = play->extension_stopped = true;
+            }
+        } else if (stage == 3) {
+            size_t index = 0;
+            while (index < play->retained_count && play->retained_ids[index] != play->queue_entry) ++index;
+            if (index == play->retained_count) return false;
+            const char *title = player_video_title_for(&play->retained[index], app->cfg.original_titles);
+            if (ack < 1 || strcmp(state->queue[index].title, title)) {
                 TT_DIAG("WARN", "autoplay", "title.degraded", "reason=unconfirmed");
                 queue_notice(app, play, true);
             }
@@ -1957,16 +2102,13 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         }
         if (stage == 2) {
             size_t i = play->retained_count;
-            char url[128];
             long long appended = state->queue[i].id;
-            if (appended <= 0 || !player_build_playback_url(&play->successor, url, sizeof(url)) ||
-                strcmp(state->queue[i].url, url)) return false;
-            for (size_t j = 0; j < i; ++j)
-                if (play->retained_ids[j] == appended) return false;
             if (state->loaded && !published &&
-                (state->entry != appended || strcmp(state->path, url))) return false;
+                (state->entry != appended || strcmp(state->path, state->queue[i].url))) return false;
             if (!media_item_copy(&play->retained[i], &play->successor)) return false;
             play->retained_ids[i] = appended;
+            play->automatic_tail = appended;
+            play->retained_played[i] = false;
             ++play->retained_count;
             ++play->forward_count;
             memcpy(play->visited[play->visited_count++], play->retained[i].id, sizeof(play->visited[0]));
@@ -1994,15 +2136,29 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
     if (!player_build_playback_url(&play->retained[current], url, sizeof(url)) || strcmp(state->path, url))
         return false;
     if (!published && !queue_confirm_current(app, play, state, current)) return false;
+    if (play->title_entry) {
+        long long id = play->title_entry;
+        play->title_entry = 0;
+        const MediaItem *item = &play->retained[play->insert_at];
+        const char *title = player_video_title_for(item, app->cfg.original_titles);
+        if (!queue_command(app, play, PLAYER_QUEUE_TITLE, id, NULL, title && *title ? title : item->id, 3))
+            queue_notice(app, play, true);
+        return true;
+    }
+    if (play->manual_entry) {
+        manual_dispatch(app, play, state, current);
+        return true;
+    }
     if (!state->loops_off) play->extension_stopped = true;
-    if (!app->cfg.autoplay) {
+    if (!app->cfg.autoplay || play->obsolete_tail) {
         play->generation = 0; play->pending = false;
         media_item_free_fields(&play->successor);
         long long tail = play->retained_ids[play->retained_count - 1];
-        if (!play->retained_played[play->retained_count - 1] && current + 1 < play->retained_count &&
+        if (tail == play->automatic_tail && !play->retained_played[play->retained_count - 1] && current + 1 < play->retained_count &&
             play->cleanup_entry != tail) {
             play->cleanup_entry = tail; /* A failed attempt must not storm each poll. */
-            queue_command(app, play, PLAYER_QUEUE_REMOVE, tail, NULL, NULL, 4);
+            if (!queue_command(app, play, PLAYER_QUEUE_REMOVE, tail, NULL, NULL, 4))
+                ui_set_status(app->ui, "Could not remove the remaining suggestion");
         }
         queue_restore(app, play, state);
         return true;
@@ -2011,7 +2167,7 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
         play->extension_stopped = true;
     if (play->extension_stopped) { queue_restore(app, play, state); return true; }
     if (current + 1 < play->retained_count) {
-        if (state->eof && current + 2 == play->retained_count && play->late_advance_entry != play->entry) {
+        if (state->eof && play->automatic_tail == play->retained_ids[current + 1] && play->late_advance_entry != play->entry) {
             play->late_advance_entry = play->entry;
             play->late_successor = play->retained_ids[current + 1];
             queue_command(app, play, PLAYER_QUEUE_NEXT, play->entry, NULL, NULL, 5);
@@ -2044,7 +2200,7 @@ static bool queue_tick(AppState *app, AppPlayback *play, const PlayerPlayback *s
             return true;
         }
         if (!queue_command(app, play, PLAYER_QUEUE_APPEND, play->entry, &play->successor, NULL, 2))
-            play->extension_stopped = true;
+            play->mutation_failed = play->extension_stopped = true;
     }
     if (play->extension_stopped) queue_restore(app, play, state);
     return true;
@@ -2056,7 +2212,7 @@ static void feedback_bind(AppState *app, AppPlayback *play) {
 }
 
 static void feedback_begin(AppState *app, AppPlayback *play, uint64_t now) {
-    if (!app->cfg.mpv_playback_osd && !app->cfg.mpv_auto_retry) return;
+    if (!play->playback_osd && !play->auto_retry) return;
     long long id = play->target.entry_id;
     if (!play->observer && app->host.load_entry) {
         id = app->host.load_entry(app->play_ctx);
@@ -2069,7 +2225,7 @@ static void feedback_begin(AppState *app, AppPlayback *play, uint64_t now) {
 
 static void feedback_show(AppState *app, AppPlayback *play, bool final, uint64_t now) {
     PlayerFeedback *f = &play->feedback;
-    if (!app->cfg.mpv_playback_osd) return;
+    if (!play->playback_osd) return;
     const char *text = player_feedback_text(f), *duration = final ? "5000" : "1250";
     if (play->observer) {
         if (!player_observer_show(play->observer, text, duration) && final) {
@@ -2099,7 +2255,7 @@ static bool feedback_tick(AppState *app, AppPlayback *play, const PlayerPlayback
     if (queue) {
         while (index < play->retained_count && play->retained_ids[index] != f->entry) ++index;
         if (index == play->retained_count) {
-            if (play->queue_stage != 2) player_feedback_cancel(f);
+            if (play->queue_stage != 2 && play->queue_stage != 6) player_feedback_cancel(f);
             return false;
         }
     }
@@ -2109,7 +2265,7 @@ static bool feedback_tick(AppState *app, AppPlayback *play, const PlayerPlayback
         return false;
     }
     if (ready < 0) {
-        if (app->cfg.mpv_playback_osd && f->validated && f->phase == FEEDBACK_ERROR) {
+        if (play->playback_osd && f->validated && f->phase == FEEDBACK_ERROR) {
             f->phase = FEEDBACK_FINAL;
             ui_set_status(app->ui, "%s", player_feedback_text(f));
             play->failure_status = true;
@@ -2149,7 +2305,7 @@ static bool feedback_tick(AppState *app, AppPlayback *play, const PlayerPlayback
     if (!f->validated) return false;
     if (f->phase == FEEDBACK_ERROR) {
         unsigned delay = f->cause == PLAYER_VERIFY ? 5000 : f->cause == PLAYER_TRANSIENT ? 3000 : 0;
-        if (delay && app->cfg.mpv_auto_retry && !f->spent) {
+        if (delay && play->auto_retry && !f->spent) {
             f->phase = FEEDBACK_WAIT;
             f->retry_at = f->failed + delay;
             f->refresh = 0;
@@ -2174,7 +2330,7 @@ static bool feedback_tick(AppState *app, AppPlayback *play, const PlayerPlayback
         feedback_show(app, play, true, now);
         return false;
     }
-    if (app->cfg.mpv_playback_osd && now >= f->refresh &&
+    if (play->playback_osd && now >= f->refresh &&
         (f->phase != FEEDBACK_PENDING || f->spent || now >= f->began + 500))
         feedback_show(app, play, false, now);
     return f->phase == FEEDBACK_WAIT || f->phase == FEEDBACK_REPLAY;
@@ -2186,6 +2342,19 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
                 (int)app->host.sample(app->play_ctx, &state, sponsor_tracking(play));
     uint64_t now = player_clock_ms();
     *restore = play->entry != 0 && ready >= 0;
+    /* IPC enforces its own sample timeout and may still return the changed
+       playlist after a lost reply. A host with no sample has no such timer. */
+    if (!ready && !play->observer && play->queue_stage == 6 && now >= play->mutation_deadline) {
+        manual_finish(app, play, "Play Next timed out");
+        *restore = false;
+        return false;
+    }
+    if (play->manual_entry && play->queue_stage != 6) {
+        if (now >= play->manual_deadline) manual_finish(app, play, "Play Next timed out");
+        else if (ready > 0 && (!state.loaded || state.entry != play->manual_entry || state.eof))
+            manual_finish(app, play, "Playback changed");
+        else if (ready > 0 && !state.loops_off) manual_finish(app, play, "Play Next unavailable with loops");
+    }
     if (play->feedback.phase != FEEDBACK_OFF) {
         bool hold = feedback_tick(app, play, &state, ready, now);
         feedback_bind(app, play);
@@ -2195,6 +2364,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     }
     if (ready < 0) return false;
     if (ready == 0) return play->entry != 0 || now < play->deadline;
+    if (state.version_known) play->unsupported_version = !state.version_supported;
 
     char expected[128];
     if (!player_build_playback_url(&play->current, expected, sizeof(expected))) return false;
@@ -2222,9 +2392,8 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     ui_set_now_playing(app->ui, play->session, play->current.id,
                        player_video_title_for(&play->current, app->cfg.original_titles));
     follow_sample(app, play, &state);
-    if (play->mode == PLAYER_MODE_PENDING && !play->capability_deadline)
-        play->capability_deadline = now + 2500;
-    if (play->mode == PLAYER_MODE_PENDING && app->cfg.autoplay) {
+    if (play->mode == PLAYER_MODE_PENDING && (app->cfg.autoplay || play->manual_entry || play->queue_stage == 1)) {
+        if (!play->capability_deadline) play->capability_deadline = now + 2500;
         if (!state.single) return false;
         if (play->queue_stage == 1) {
             int ack = play->queue_ack ? play->queue_ack : state.queue_result;
@@ -2248,7 +2417,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
             play->mode = PLAYER_MODE_FALLBACK;
             queue_notice(app, play, false);
         } else if (state.version_supported && state.queue_valid && state.queue_count == 1 &&
-                   state.queue[0].id == play->entry) {
+                   state.queue[0].id == play->entry && !strcmp(state.queue[0].url, expected)) {
             const char *title = state.queue[0].title[0] ? state.queue[0].title :
                 player_video_title_for(&play->current, app->cfg.original_titles);
             if (!title || !*title) title = play->current.id;
@@ -2260,6 +2429,7 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
             play->mode = PLAYER_MODE_FALLBACK;
             queue_notice(app, play, false);
         } else return true;
+        manual_finish(app, play, "Play Next unavailable on this player");
     }
     play->eof = state.eof;
     *restore = true;
@@ -2297,8 +2467,11 @@ static bool playback_tick(AppState *app, AppPlayback *play, bool *restore) {
     if (!state.eof) return true;
 
     if (play->target.reusable && !player_target_count_load(&play->target, &app->cfg)) return false;
-    bool loaded = play->observer ? player_observer_load(play->observer, &app->cfg, &play->successor) :
-                  app->host.advance(app->play_ctx, &app->cfg, &play->successor, NULL, 0);
+    TuiTubeConfig options = app->cfg;
+    options.mpv_playback_osd = play->playback_osd;
+    options.mpv_auto_retry = play->auto_retry;
+    bool loaded = play->observer ? player_observer_load(play->observer, &options, &play->successor) :
+                  app->host.advance(app->play_ctx, &options, &play->successor, NULL, 0);
     if (!loaded) {
         if (!play->observer) app->owned_video_id[0] = 0;
         return false;
@@ -2370,6 +2543,8 @@ static void track_playback(AppState *app, const MediaItem *item, const PlayerTar
     if (target && sponsor_tracking(play)) player_observer_sponsor_enable(play->observer);
     play->deadline = accepted + 15000;
     play->previous_entry = previous_entry;
+    play->playback_osd = app->cfg.mpv_playback_osd;
+    play->auto_retry = app->cfg.mpv_auto_retry;
     feedback_begin(app, play, accepted);
     play->next = app->playback;
     app->playback = play;
@@ -2899,6 +3074,8 @@ bool app_init_ex(AppState *app, const char *cli_config_dir, const char *override
         .on_play_playlist = cb_play_playlist,
         .on_play_separate = app->player_label[0] || !player_is_vlc(app->cfg.player_path)
                                 ? cb_play_separate : NULL,
+        .queue_entry = cb_queue_entry,
+        .on_play_next = cb_play_next,
         .on_toggle_autoplay = app->player_label[0] || !player_is_vlc(app->cfg.player_path)
                                 ? cb_toggle_autoplay : NULL,
         .on_download_video = cb_download_video,

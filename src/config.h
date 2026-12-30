@@ -124,7 +124,7 @@ typedef enum {
     SETTING_HIDE_SHORTS, SETTING_FEED_HIDE_SHORTS, SETTING_HIDE_MEMBERS_ONLY,
     SETTING_ORIGINAL_TITLES, SETTING_ALLOW_HDR, SETTING_REUSE_PLAYER,
     SETTING_FEED_AGE, SETTING_FEED_LIMIT,
-    SETTING_FEED_RSS,
+    SETTING_FEED_RSS, SETTING_PLAYBACK_OSD, SETTING_AUTO_RETRY,
     SETTING_COUNT
 } SettingField;
 _Static_assert(SETTING_COUNT <= sizeof(unsigned) * CHAR_BIT, "Settings field mask overflow");
@@ -145,6 +145,7 @@ typedef struct {
     SponsorBlockMode sponsorblock;
     bool save_history;
     bool feed_use_rss;
+    bool mpv_playback_osd, mpv_auto_retry;
 } ConfigPendingSettings;
 
 typedef enum { CONFIG_SAVE_ERROR, CONFIG_SAVE_CONFIRM, CONFIG_SAVE_OK } ConfigSaveResult;

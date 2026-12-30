@@ -5316,7 +5316,28 @@ static void test_settings_browsing_fields(void) {
     test_make_temp_dir("tuitube_browsing_settings", dir, sizeof(dir));
     char *path = tt_path_join(dir, "tuitube.json");
     char *lock = tt_asprintf("%s.lock", path);
-    const unsigned fields = ((1u << SETTING_COUNT) - 1) & ~((1u << SETTING_HIDE_SHORTS) - 1);
+    const unsigned fields = (1u<<SETTING_HIDE_SHORTS) | (1u<<SETTING_FEED_HIDE_SHORTS) |
+        (1u<<SETTING_HIDE_MEMBERS_ONLY) | (1u<<SETTING_ORIGINAL_TITLES) | (1u<<SETTING_ALLOW_HDR) |
+        (1u<<SETTING_REUSE_PLAYER) | (1u<<SETTING_FEED_AGE) | (1u<<SETTING_FEED_LIMIT) | (1u<<SETTING_FEED_RSS);
+    const char *preserved="/*keep*/\"allow_hdr\": true, \"feed_use_rss\" :false, \"video_format\":\"bv/b\"";
+    char document[256];snprintf(document,sizeof(document),"{%s}",preserved);
+    assert(tt_write_file_atomic(path,document,strlen(document)));
+    TuiTubeConfig feedback;assert(config_load(&feedback,dir));
+    assert(feedback.mpv_playback_osd && feedback.mpv_auto_retry);
+    for(int i=0;i<4;i++) {
+        ConfigPendingSettings prefs={.mpv_playback_osd=i>=2,.mpv_auto_retry=i==0 || i==3};
+        unsigned mask=1u<<(i%2 ? SETTING_AUTO_RETRY : SETTING_PLAYBACK_OSD);
+        ConfigSavePlan save;
+        TuiTubeConfig previous;assert(config_load(&previous,dir));
+        assert(config_settings_plan(&feedback,&save,error,sizeof(error)));
+        assert(config_save_settings(&feedback,mask,&prefs,&save,error,sizeof(error))==CONFIG_SAVE_OK);
+        assert(config_settings_plan(&previous,&save,error,sizeof(error)));
+        assert(config_save_settings(&previous,mask,&prefs,&save,error,sizeof(error))==CONFIG_SAVE_ERROR);
+        config_free(&previous);config_free(&feedback);assert(config_load(&feedback,dir));
+        assert(feedback.mpv_playback_osd==prefs.mpv_playback_osd && feedback.mpv_auto_retry==prefs.mpv_auto_retry);
+        size_t bytes;char *text=tt_read_file(path,&bytes);assert(text && strstr(text,preserved));free(text);
+    }
+    config_free(&feedback);
     const char *raw = "{/*keep*/\"nested\":{\"a\":[1,]},\"video_format\":\"bv/b\",\"max_feed_age\":\"36 hours\"}";
     assert(tt_write_file_atomic(path, raw, strlen(raw)));
     TuiTubeConfig cfg;

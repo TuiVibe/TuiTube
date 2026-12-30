@@ -512,7 +512,7 @@ static void test_settings_pending_preferences(void) {
     u.measure_pl=pango_layout_new(ctx);g_object_unref(ctx);
     AppState app={.ui=&u};WaylandApp w={.app=&app,.visible=true,.hidpi_scale=1};u.wl=&w;
     const int rows[]={ROW_HIDE_SHORTS,ROW_FEED_HIDE_SHORTS,ROW_HIDE_MEMBERS_ONLY,
-        ROW_ORIGINAL_TITLES,ROW_ALLOW_HDR,ROW_REUSE_PLAYER,ROW_FEED_AGE,ROW_FEED_LIMIT,ROW_FEED_RSS};
+        ROW_ORIGINAL_TITLES,ROW_PLAYBACK_OSD,ROW_REUSE_PLAYER,ROW_FEED_AGE,ROW_FEED_LIMIT,ROW_AUTO_RETRY};
     settings_open(&u);assert(ROW_COUNT==21 && u.settings.pending[ROW_FEED_AGE]==-1);
     SettingsValues original=settings_values(&u);
     for(size_t i=0;i<sizeof(rows)/sizeof(*rows);i++) {
@@ -526,7 +526,7 @@ static void test_settings_pending_preferences(void) {
     assert(!cfg.hide_shorts && !cfg.feed_hide_shorts && cfg.hide_members_only && cfg.original_titles);
     assert(cfg.feed_use_rss);
     assert(!cfg.allow_hdr && cfg.reuse_player && cfg.max_feed_videos_per_channel==42 && !strcmp(cfg.max_feed_age,"36 hours"));
-    settings_apply(&u,ROW_FEED_RSS,(SettingsValues){.options={[ROW_FEED_RSS]=0}});
+    settings_apply(&u,ROW_AUTO_RETRY,(SettingsValues){.options={[ROW_AUTO_RETRY]=0}});
     settings_apply(&u,ROW_FEED_HIDE_SHORTS,(SettingsValues){.options={[ROW_FEED_HIDE_SHORTS]=1}});
     assert(cfg.feed_use_rss && !cfg.feed_hide_shorts);
     settings_apply(&u,ROW_HIDE_SHORTS,(SettingsValues){.options={[ROW_HIDE_SHORTS]=1}});
@@ -534,7 +534,9 @@ static void test_settings_pending_preferences(void) {
     assert(cfg.feed_use_rss && !cfg.feed_hide_shorts);
     settings_open(&u);
     settings_apply(&u,ROW_FEED_HIDE_SHORTS,(SettingsValues){.options={[ROW_FEED_HIDE_SHORTS]=1}});
-    assert(u.settings.pending[ROW_FEED_RSS] && cfg.feed_use_rss);
+    assert(u.settings.pending[ROW_AUTO_RETRY] && cfg.mpv_auto_retry && cfg.feed_use_rss);
+    assert(u.settings.focus==ROW_QUALITY && settings_row_locked(&u.settings,ROW_CODEC));
+    settings_key(&u,0,XKB_KEY_Tab,"",true);assert(u.settings.focus==ROW_SPONSOR);
     settings_reset(&u,ROW_FEED_HIDE_SHORTS);
     int limits[]={1,100,0,101,-1};
     const char *numbers[]={"1","100","0","101",""};
@@ -558,13 +560,13 @@ static void test_settings_pending_preferences(void) {
         assert(!settings_finish_number(&u));settings_key(&u,0,XKB_KEY_Escape,"",true);
     }
     /* Unrelated save preserves custom age, raw selector and codec lock. */
-    settings_apply(&u,ROW_ALLOW_HDR,(SettingsValues){.options={[ROW_ALLOW_HDR]=1}});
-    settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && !cfg.allow_hdr);
-    settings_back(&u);assert(u.settings.pending[ROW_ALLOW_HDR] && !cfg.allow_hdr);
+    settings_apply(&u,ROW_PLAYBACK_OSD,(SettingsValues){.options={[ROW_PLAYBACK_OSD]=0}});
+    settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && cfg.mpv_playback_osd);
+    settings_back(&u);assert(!u.settings.pending[ROW_PLAYBACK_OSD] && cfg.mpv_playback_osd);
     settings_activate(&u,ROW_COUNT+1);settings_activate(&u,ROW_COUNT+1);
-    assert(u.settings.mode==SETTINGS_SAVED && cfg.allow_hdr && cfg.all_codecs);
+    assert(u.settings.mode==SETTINGS_SAVED && !cfg.mpv_playback_osd && cfg.all_codecs);
     assert(!strcmp(cfg.max_feed_age,"36 hours") && !strcmp(cfg.video_format,"bv/b"));
-    settings_back(&u);settings_open(&u);assert(u.settings.pending[ROW_ALLOW_HDR]);
+    settings_back(&u);settings_open(&u);assert(!u.settings.pending[ROW_PLAYBACK_OSD]);
     /* Reach every row and footer with keyboard and render focus reveal. */
     cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,640,400);
     cairo_t *cr=cairo_create(surface);
@@ -608,19 +610,21 @@ static void test_settings_pending_preferences(void) {
     cairo_destroy(cr);cairo_surface_destroy(surface);
     settings_activate(&u,ROW_COUNT+1);
     assert(strstr(u.settings.message.data,"Previous max_feed_age\n36 hours"));
+    assert(strstr(u.settings.message.data,"next Play"));
     assert(cfg.original_titles && cfg.reuse_player && !cfg.hide_shorts);
     /* A conflicting external edit leaves pending and live values intact. */
     const char *external="{\"hide_shorts\":true}";assert(tt_write_file_atomic(path,external,strlen(external)));
     settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && cfg.original_titles);
     settings_activate(&u,ROW_COUNT+1);assert(u.settings.mode==SETTINGS_CONFIRM && cfg.original_titles);
+    assert(!cfg.mpv_playback_osd && cfg.mpv_auto_retry);
     assert(u.settings.pending[ROW_HIDE_SHORTS] && u.settings.pending[ROW_FEED_LIMIT]==100);
     /* Restore the original field baseline; unrelated external additions survive. */
-    const char *retry="{\"max_feed_age\":\"36 hours\",\"max_feed_videos_per_channel\":42,\"video_format\":\"bv/b\",\"all_codecs\":true,\"allow_hdr\":true,\"external\":1}";
+    const char *retry="{\"max_feed_age\":\"36 hours\",\"max_feed_videos_per_channel\":42,\"video_format\":\"bv/b\",\"all_codecs\":true,\"mpv_playback_osd\":false,\"allow_hdr\":true,\"external\":1}";
     assert(tt_write_file_atomic(path,retry,strlen(retry)));
     settings_activate(&u,ROW_COUNT+1);settings_activate(&u,ROW_COUNT+1);
     assert(u.settings.mode==SETTINGS_SAVED);
     assert(cfg.hide_shorts && cfg.feed_hide_shorts && !cfg.hide_members_only && !cfg.original_titles);
-    assert(!cfg.feed_use_rss && !u.settings.pending[ROW_FEED_RSS]);
+    assert(cfg.feed_use_rss && !cfg.mpv_auto_retry && cfg.mpv_playback_osd);
     assert(!cfg.allow_hdr && !cfg.reuse_player && cfg.max_feed_videos_per_channel==100);
     assert(!strcmp(cfg.max_feed_age,"1 day") && cfg.max_feed_age_sec==86400);
     assert(u.text_selection_field==TEXT_SELECTION_NONE && !u.desc_link_rect_count && !u.has_last_layout);
@@ -645,7 +649,7 @@ static void test_settings_pending_preferences(void) {
     cfg.hide_shorts=cfg.feed_hide_shorts=cfg.allow_hdr=true;
     cfg.hide_members_only=cfg.original_titles=cfg.reuse_player=false;
     settings_open(&u);SettingsValues loaded=settings_values(&u);
-    assert(loaded.options[ROW_HIDE_SHORTS] && loaded.options[ROW_FEED_HIDE_SHORTS] && loaded.options[ROW_ALLOW_HDR]);
+    assert(loaded.options[ROW_HIDE_SHORTS] && loaded.options[ROW_FEED_HIDE_SHORTS] && loaded.options[ROW_PLAYBACK_OSD]);
     assert(!loaded.options[ROW_HIDE_MEMBERS_ONLY] && !loaded.options[ROW_ORIGINAL_TITLES] && !loaded.options[ROW_REUSE_PLAYER]);
     for(size_t i=0;i<sizeof(rows)/sizeof(*rows);i++)settings_reset(&u,rows[i]);
     settings_close(&u,true);
@@ -697,7 +701,7 @@ static void test_settings_mocha(void) {
         u.font_family=fonts[font];
         for(size_t i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
             cfg.font_size=sizes[i][2];u.win_w=sizes[i][0];u.win_h=sizes[i][1];
-            settings_open(&u);u.settings.focus=ROW_THEME;
+            settings_open(&u);u.settings.focus=ROW_THEME;u.settings.reveal=true;
             cairo_surface_t *surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,u.win_w,u.win_h);
             cairo_t *cr=cairo_create(surface);render_settings(&u,cr);
             SettingsLayout l;settings_layout(&u,&l);
@@ -745,7 +749,7 @@ static void test_settings_mocha(void) {
     config_free(&cfg);
     const char *custom="{\"theme\":\"CuStOm\",\"theme_path\":\"missing.json\"}";
     assert(tt_write_file_atomic(path,custom,strlen(custom)) && config_load(&cfg,dir));
-    settings_open(&u);assert(u.settings.theme_locked && !settings_option_count(&u.settings,ROW_THEME));
+    settings_open(&u);assert(u.settings.focus==ROW_QUALITY && u.settings.theme_locked && !settings_option_count(&u.settings,ROW_THEME));
     u.settings.focus=ROW_THEME;settings_choose(&u,3);
     assert(!strcmp(cfg.theme_name,"CuStOm"));settings_close(&u,true);
     detail_layout_cache_clear(&u);desc_links_reset(&u);g_clear_object(&u.measure_pl);
@@ -854,6 +858,15 @@ static void callback_video(void *ctx, const MediaItem *item) {(void)ctx; (void)i
 static void callback_void(void *ctx) {(void)ctx; callbacks++;}
 static void callback_remove(void *ctx, const char *id) {(void)ctx; (void)id; callbacks++;}
 
+static long long menu_entry=7;
+static int queued;
+static long long available_entry(void *ctx,uint64_t session) {
+    (void)ctx;return session==42 ? menu_entry : 0;
+}
+static void choose_next(void *ctx,uint64_t session,long long entry,const MediaItem *item) {
+    (void)ctx;assert(session==42 && entry==7 && item->kind==ITEM_VIDEO);
+    assert(!strcmp(item->id,"maximum") || !strcmp(item->id,"review"));++queued;
+}
 static void assert_label_order(const CtxMenu *m, const char *const *labels, size_t count) {
     assert(m->count == count);
     for (size_t i = 0; i < count; i++) assert(strcmp(m->labels[i], labels[i]) == 0);
@@ -946,16 +959,20 @@ static void test_history_menus(void) {
     snprintf(ui.text_selection_item_id,sizeof(ui.text_selection_item_id),"maximum");
     ui.text_selection_source_len=strlen(ui.detail_item.title);
     ui.text_selection_source_hash=detail_text_hash(ui.detail_item.title,strlen(ui.detail_item.title));
+    ui.cbs.queue_entry=available_entry;ui.cbs.on_play_next=choose_next;
+    UiPlaying playing={.id="other",.session=42};ui.playing=&playing;
     build_ctx_menu(&ui,&ui.detail_item,2,2,true);
-    assert(ui.ctx_menu.count==11 && ui.ctx_menu.actions[7]==CTX_ACT_COPY_SELECTION);
-    assert(!strcmp(ui.ctx_menu.labels[10],"Copy Description"));
+    assert(ui.ctx_menu.count==12 && ui.ctx_menu.actions[8]==CTX_ACT_COPY_SELECTION);
+    assert(!strcmp(ui.ctx_menu.labels[11],"Copy Description"));
+    assert(ui.ctx_menu.actions[1]==CTX_ACT_PLAY_NEXT && ui.ctx_menu.actions[2]==CTX_ACT_NEW_WINDOW);
+    int prior=queued;execute_ctx_action(&ui,CTX_ACT_PLAY_NEXT);assert(queued==prior+1);
     for(size_t i=1;i<ui.ctx_menu.count;i++)if(ui.ctx_menu.separator_before[i]){
         Rect a=ui.ctx_menu.item_rects[i-1],b=ui.ctx_menu.item_rects[i];
         assert(b.y>a.y+a.h);
     }
     ui.win_w=320;ui.win_h=220;cfg.font_size=28;
     build_ctx_menu(&ui,&ui.detail_item,310,210,true);
-    assert(ui.ctx_menu.box.y+ui.ctx_menu.box.h<=220 && ui.ctx_menu.count==11);
+    assert(ui.ctx_menu.box.y+ui.ctx_menu.box.h<=220 && ui.ctx_menu.count==12);
     ui_mark_video_watched(&ui,"maximum");assert(ui.detail_item.watched);
     media_item_free_fields(&ui.detail_item);favlist_free(&favs);
 
@@ -1849,8 +1866,53 @@ static void test_regions(void) {
     ux_key(u,0,XKB_KEY_l);assert(u->focus_id==HIT_LIST_AREA);
     ui_destroy(u);config_free(&cfg);
 }
+static void test_play_next_menu(void) {
+    TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    u->cbs.queue_entry=available_entry;u->cbs.on_play_next=choose_next;
+    ui_set_now_playing(u,42,"another","Another");ux_render(u);set_focus_zone(u,FOCUS_LIST);
+    int before=queued;
+    ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);assert(u->ctx_menu.actions[1]==CTX_ACT_PLAY_NEXT);
+    ux_key(u,0,XKB_KEY_Down);ux_key(u,0,XKB_KEY_Return);assert(queued==before+1 && !u->ctx_menu.open);
+    Rect area=u->last_layout.list_area;
+    pointer(u,TT_BTN_RIGHT,true,false,area.x+15,area.y+15);assert(u->ctx_menu.open);
+    Rect target=u->ctx_menu.item_rects[1];
+    pointer(u,TT_BTN_LEFT,true,false,target.x+5,target.y+5);assert(queued==before+2 && !u->ctx_menu.open);
+    for(int stale=0;stale<3;stale++) {
+        set_focus_zone(u,FOCUS_LIST);ux_key(u,TT_MOD_SHIFT,XKB_KEY_F10);ux_key(u,0,XKB_KEY_Down);
+        if(stale==0) menu_entry=8;
+        if(stale==1) strcpy(u->list.items[0].id,"changed");
+        if(stale==2) ui_set_now_playing(u,43,"third","Third");
+        ux_key(u,0,XKB_KEY_Return);assert(queued==before+2 && !u->ctx_menu.open);
+        menu_entry=7;strcpy(u->list.items[0].id,"review");
+    }
+    ui_destroy(u);config_free(&cfg);
+}
+
 static void test_grouped_settings_geometry(void) {
     TuiTubeConfig cfg;UiState *u=review_ui(&cfg);
+    const char *labels[]={"Playback Quality","Video Codec","SponsorBlock","Reuse Player Window",
+        "Hide Shorts","Hide Members-Only Videos","Original Titles and Descriptions","Single-Click to Open",
+        "Infinite Scroll","Save History","Dim Watched Videos","Theme","UI Scale","Font Size","Thumbnail Size",
+        "Show Extra Metadata","Hide Shorts in Feed","Feed Age Limit","Videos per Channel",
+        "Show Playback Messages","Retry Failed Playback Once"};
+    assert(ROW_COUNT==21 && ROW_CODEC==1);
+    for(int i=0;i<ROW_COUNT;i++) assert(!strcmp(settings_rows[i].label,labels[i]));
+    free(cfg.video_format);cfg.video_format=tt_strdup("720p_vp9");cfg.has_video_format=true;settings_open(u);
+    settings_choose(u,3);assert(u->settings.pending_quality==3 && u->settings.pending_codec==2);
+    u->settings.focus=ROW_CODEC;
+    const char *formats[]={"1080p","1080p_av1","1080p_vp9","1080p_avc"};
+    for(int i=0;i<4;i++) {
+        settings_choose(u,i);char text[32];
+        settings_format_text(u->settings.pending_quality,u->settings.pending_codec,text,sizeof(text));
+        assert(!strcmp(text,formats[i]));
+    }
+    settings_reset(u,ROW_CODEC);assert(!u->settings.pending_codec);
+    u->settings.focus=ROW_QUALITY;settings_choose(u,0);assert(!u->settings.pending_quality);
+    u->settings.focus=ROW_CODEC;settings_choose(u,2);assert(u->settings.pending_quality==SETTINGS_QUALITY_1080P60);
+    settings_close(u,true);
+    free(cfg.video_format);cfg.video_format=tt_strdup("bv[height<=1080]/b");settings_open(u);
+    assert(u->settings.pending_quality<0);u->settings.focus=ROW_CODEC;settings_choose(u,1);
+    assert(u->settings.pending_quality==SETTINGS_QUALITY_1080P60);settings_close(u,true);
     const int sizes[][2]={{640,480},{800,600},{1366,768}};
     const int fonts[]={8,13,24,48};const double scales[]={1,1.5,2};
     for(size_t v=0;v<3;v++) for(size_t f=0;f<4;f++) for(size_t z=0;z<3;z++) {
@@ -2628,7 +2690,7 @@ int main(int argc,char **argv) {
     test_menu_identity();test_go_composition();
     test_channel_hide(); test_channel_controls(); test_channel_drafts(); test_channel_scroll();
     test_suspended_links();test_link_visibility();test_menu_consumption();test_modal_geometry();
-    test_sponsorblock_help();test_regions();test_grouped_settings_geometry();test_toolbar_navigation();
+    test_sponsorblock_help();test_regions();test_play_next_menu();test_grouped_settings_geometry();test_toolbar_navigation();
     test_handle_draft(); test_channel_actions(); test_channel_traversal();
     reset_hooks();test_empty_channel_escape();
     reset_hooks();test_keyboard_controls();

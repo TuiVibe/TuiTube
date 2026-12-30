@@ -779,7 +779,9 @@ static const char *const setting_keys[SETTING_COUNT] = {
     [SETTING_REUSE_PLAYER] = "reuse_player",
     [SETTING_FEED_AGE] = "max_feed_age",
     [SETTING_FEED_LIMIT] = "max_feed_videos_per_channel",
-    [SETTING_FEED_RSS] = "feed_use_rss"
+    [SETTING_FEED_RSS] = "feed_use_rss",
+    [SETTING_PLAYBACK_OSD] = "mpv_playback_osd",
+    [SETTING_AUTO_RETRY] = "mpv_auto_retry"
 };
 
 static yyjson_doc *copy_settings_baseline(yyjson_val *root) {
@@ -1058,6 +1060,8 @@ static yyjson_mut_val *setting_value(yyjson_mut_doc *doc, const TuiTubeConfig *c
         case SETTING_THUMB: return yyjson_mut_int(doc, cfg->thumb_size);
         case SETTING_DIM: return yyjson_mut_bool(doc, cfg->dim_watched_videos);
         case SETTING_FEED_RSS: return yyjson_mut_bool(doc, cfg->feed_use_rss);
+        case SETTING_PLAYBACK_OSD: return yyjson_mut_bool(doc, cfg->mpv_playback_osd);
+        case SETTING_AUTO_RETRY: return yyjson_mut_bool(doc, cfg->mpv_auto_retry);
         case SETTING_FORMAT: return yyjson_mut_str(doc, cfg->has_video_format ? cfg->video_format : "");
         case SETTING_SPONSOR:
             return yyjson_mut_str(doc, cfg->sponsorblock == SPONSORBLOCK_AUTO ? "auto" :
@@ -1291,6 +1295,8 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
             values.has_video_format = format[0] != '\0';
         }
         if (changed & (1u << SETTING_HISTORY)) values.save_history = pending->save_history;
+        if (changed & (1u << SETTING_PLAYBACK_OSD)) values.mpv_playback_osd = pending->mpv_playback_osd;
+        if (changed & (1u << SETTING_AUTO_RETRY)) values.mpv_auto_retry = pending->mpv_auto_retry;
         if (changed & (1u << SETTING_SPONSOR)) values.sponsorblock = pending->sponsorblock;
     }
     if (pending && (changed & (1u << SETTING_HIDE_SHORTS))) values.hide_shorts = pending->hide_shorts;
@@ -1370,6 +1376,8 @@ ConfigSaveResult config_save_settings(TuiTubeConfig *cfg, unsigned changed,
     cfg->reuse_player = values.reuse_player;
     cfg->max_feed_videos_per_channel = values.max_feed_videos_per_channel;
     cfg->save_history = values.save_history;
+    cfg->mpv_playback_osd = values.mpv_playback_osd;
+    cfg->mpv_auto_retry = values.mpv_auto_retry;
     cfg->sponsorblock = values.sponsorblock;
     free(cfg->source_path);
     yyjson_doc_free(cfg->settings_baseline);

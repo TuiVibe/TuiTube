@@ -80,7 +80,11 @@ typedef struct {
     char title[512];
 } PlayerQueueEntry;
 typedef enum { PLAYER_QUEUE_TITLE, PLAYER_QUEUE_APPEND, PLAYER_QUEUE_REMOVE,
-               PLAYER_QUEUE_NEXT } PlayerQueueAction;
+               PLAYER_QUEUE_NEXT, PLAYER_QUEUE_INSERT } PlayerQueueAction;
+typedef enum { PLAYER_LOAD_REPLACE, PLAYER_LOAD_APPEND, PLAYER_LOAD_INSERT } PlayerLoadMode;
+static inline const char *player_load_flag(PlayerLoadMode mode) {
+    return mode == PLAYER_LOAD_INSERT ? "insert-next" : mode == PLAYER_LOAD_APPEND ? "append" : "replace";
+}
 /* 0 = accepted/pending, 1 = acknowledged, -1 = rejected/unknown. A fresh
    snapshot is required after any completed operation, including failures. */
 typedef struct {
@@ -88,6 +92,8 @@ typedef struct {
     long long current, entry;
     const MediaItem *item;
     const char *title;
+    const PlayerQueueEntry *expected; /* borrowed during synchronous host insertion */
+    size_t expected_count;
 } PlayerQueueCommand;
 bool player_queue_version_supported(const char *version);
 typedef struct PlayerObserver PlayerObserver;

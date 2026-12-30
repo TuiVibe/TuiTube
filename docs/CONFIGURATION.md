@@ -33,8 +33,10 @@ Open **Settings** from the toolbar or **Ctrl+,** (remappable). Changes preview
 before saving; **Cancel** discards them. Save confirms the destination and keeps
 unrelated JSON keys/comments. Invalid values or conflicting disk edits block save.
 Filters affect future requests; other running instances keep their loaded settings.
-The single scrolling panel groups Appearance, Playback, Browsing & Feed, and Privacy.
-Feed Source is staged until a successful save; existing lists stay in place.
+The panel opens on Playback Quality and Video Codec. Scroll through Playback,
+Browsing, Watch History, Appearance, Feed and Playback Help. Saving message
+or retry preferences affects the next Play, including a new window. Existing
+queues and scheduled retries keep their original settings.
 
 Settings saves to the loaded file, except the standalone executable fallback,
 which creates a user-directory file. Configure custom themes in JSON.
@@ -145,7 +147,6 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `font_size` (**Font Size**) | `13` | Clamped `[8, 48]` | Base UI font size in logical pixels. |
 | `thumb_size` (**Thumbnail Size**) | `72` | Clamped `[36, 240]` | Row height; thumbnail width follows 16:9. |
 | `video_format` (**Playback Quality and Video Codec**) | `""` *(starter)* / `"1080p60"` *(internal)* | Shorthand like `"1080p60"`, `"1080p60_avc"`, `"720p_vp9"`, `"2160p60_av1"`, or raw `yt-dlp` format string containing `[` or `/` | Quality/codec preference for playback and downloads. Empty inherits plugin host format; standalone uses 1080p60. |
-| `allow_hdr` (**Allow HDR**) | `false` | Boolean | When `false`, preferred shorthand video streams exclude HDR. Raw selectors, muxed/final fallbacks and downloads without FFmpeg can still select HDR. |
 | `reuse_player` (**Reuse Player Window**) | `true` | Boolean | Reuse TuiTube-owned standalone mpv; false starts a player per video. Current playback is unaffected. |
 | `sponsorblock` (**SponsorBlock**) | `"auto"` | `"manual"`, `"auto"`, `"off"` | mpv single videos launched by TuiTube: auto skips once per segment, manual uses F9, off disables lookup. Applies next video; keep the app/host running. Lookups expose your IP and a four-character video-ID hash prefix to SponsorBlock. |
 | `save_history` (**Save History**) | `true` | Boolean | Record future plays; existing history remains available. Legacy JSON is imported automatically and kept as backup. |
@@ -153,13 +154,14 @@ values survive unrelated saves. Hand-edited JSON is loaded at startup.
 | `dim_watched_videos` (**Dim Watched Videos**) | `true` | Boolean | Dim list rows for videos present in watch history. |
 | `hide_shorts` (**Hide Shorts**) | `false` | Boolean | Hide classified Shorts in discovery. Direct video URLs and History remain accessible. |
 | `feed_hide_shorts` (**Hide Shorts in Feed**) | `false` | Boolean | Hide Shorts in Feed; selects InnerTube even with RSS enabled. |
-| `feed_use_rss` (**Feed Source**) | `true` | Boolean: `true` = RSS (fast), `false` = YouTube (InnerTube) | RSS uses the original publication date when present. Hide Shorts in Feed selects InnerTube without changing the saved preference. InnerTube estimates dates from recognized labels in the configured metadata language, with English as a fallback. Browsing remains anonymous. |
 | `max_feed_age` (**Feed Age Limit**) | `"1 month"` | `"<N> hour(s)\|day(s)\|week(s)\|month(s)\|year(s)"` | Drops known ages older than the limit (30-day months, 365-day years). Unknown dates remain visible. Invalid strings keep the one-month default. Settings offers 1 day, 1/2 weeks, 1/3/6 months and 1 year; preserves Custom values. |
 | `max_feed_videos_per_channel` (**Videos per Channel**) | `15` | Clamped `[1, 100]` | Feed cap per channel/playlist within available first-page data; RSS supplies at most 15/channel. The cap is applied before the combined Feed's age filter, without backfill. |
 | `hide_members_only` (**Hide Members-Only Videos**) | `true` | Boolean | Hide marked members-only entries. Alias: `hide_member_videos`; canonical key presence takes precedence. |
 | `original_titles` (**Original Titles and Descriptions**) | `true` | Boolean | Best-effort original titles/selected descriptions; false uses localized metadata. App UI remains English. |
 | `show_extra_metadata` (**Show Extra Metadata**) | `false` | Boolean | Show view counts/dates in rows. Available relative publish age always appears. |
 | `single_click_select` (**Single-Click to Open**) | `false` | Boolean | Activate (play video / open channel or playlist) on single click instead of double click. |
+| `mpv_playback_osd` (**Show Playback Messages**) | `true` | Boolean | Show loading, retry and failure messages in mpv for videos started by TuiTube, including autoplay. Loading appears after 500 ms. Turning messages off leaves retry enabled if configured. |
+| `mpv_auto_retry` (**Retry Failed Playback Once**) | `true` | Boolean | Retry a failed start once in the same open player: after 5 seconds for a YouTube verification challenge or 3 seconds for a connection timeout, reset or HTTP 5xx error. TuiTube never retries rate limits (HTTP 429), sign-in requirements or unknown failures. External files and whole-playlist launches are excluded. |
 | `autoplay` | `false` | Boolean | Follow YouTube’s Up next in mpv while the app or host runs. For repeated, omitted, or members-only-filtered choices, TuiTube tries the first eligible unplayed recommendation from the same response. Titles are best-effort; autoplay stops when the ranking is exhausted or no eligible choice remains. Compatible mpv keeps Previous/Next history. Older mpv replaces the video at EOF. Turning autoplay off keeps played history. The detail button saves `playback-state.json`, which overrides this startup default. |
 
 Feed shows surviving live items first, then dated uploads newest first, then
@@ -170,6 +172,14 @@ Quality presets: Default, 480p, 720p, 1080p, 1080p60, 1440p60, 2160p60.
 Presets without `60` prefer up to 30 fps, others 60 fps. Codec preferences fall
 back when unavailable. Default inherits the plugin host format; standalone and
 downloads use 1080p60. Raw selectors remain Custom; `all_codecs` disables codec selection.
+Choosing a codec from Default or Custom selects 1080p60. Choosing Default clears
+the override. Other quality presets preserve the selected codec.
+
+**Play Next** targets the **Now playing** window with Autoplay on or off.
+It requires a TuiTube-started single video, a compatible mpv 0.42+ release,
+working playlist titles and looping off. The latest choice goes first.
+Choosing the next suggestion keeps it even if you turn Autoplay off. A video
+farther ahead stays in place; a past video can be queued again.
 
 <a id="autoplay-preference"></a>
 <a id="autoplay"></a>
@@ -181,8 +191,8 @@ TuiTube reads hand-edited settings at startup. Restart TuiTube or the plugin's m
 | Key | Default | Values / limits | Purpose |
 | --- | --- | --- | --- |
 | `mpv_auto_import` | `false` | Boolean | Plugin only; restart mpv. Show external YouTube video metadata; respect Save History and leave playback/queues unchanged. |
-| `mpv_playback_osd` | `true` | Boolean | Show loading, retry and failure messages in mpv for videos started by TuiTube, including autoplay. Loading appears after 500 ms. Turning messages off leaves retry enabled if configured. |
-| `mpv_auto_retry` | `true` | Boolean | Retry a failed start once in the same open player: after 5 seconds for a YouTube verification challenge or 3 seconds for a connection timeout, reset or HTTP 5xx error. TuiTube never retries rate limits (HTTP 429), sign-in requirements or unknown failures. External files and whole-playlist launches are excluded. |
+| `allow_hdr` (**Allow HDR**) | `false` | Boolean | When `false`, preferred shorthand video streams exclude HDR. Raw selectors, muxed/final fallbacks and downloads without FFmpeg can still select HDR. |
+| `feed_use_rss` (**Feed Source**) | `true` | Boolean: `true` = RSS (fast), `false` = YouTube (InnerTube) | RSS uses the original publication date when present. Hide Shorts in Feed selects InnerTube without changing the saved preference. InnerTube estimates dates from recognized labels in the configured metadata language, with English as a fallback. Browsing remains anonymous. |
 | `sub_language` | `""` *(starter)* / `"en"` *(internal)* | Language list like `"en"`, `"vi,en"`, `"ja,en"`, or `""` | **Standalone:** non-empty passes `--slang=...`; empty disables `--slang` (omitting key defaults to `"en"`). **`mpv` plugin:** omitted or empty inherits host settings; only explicit non-empty values override them. |
 | `download_dir` | `""` | Directory path (`~`, `~/...`, absolute, or relative to `config_dir`) | Target folder for `yt-dlp` downloads (`Ctrl+S`). |
 | `language` | `"auto"` | `"auto"` or BCP-47 / POSIX locale tag (e.g. `"vi"`, `"en"`, `"en-GB"`, `"ja"`, `"ko"`, `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"pt-BR"`, `"pt-PT"`, `"es-419"`) | YouTube metadata locale. Auto uses OS locale, falling back to English/US. |

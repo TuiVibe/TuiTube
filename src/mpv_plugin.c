@@ -517,9 +517,9 @@ static void host_feedback(void *ctx, PlayerFeedback *f) {
 /* Playback hook */
 static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
                                 const MediaItem *video,
-                                char *err_buf, size_t err_cap, bool append) {
+                                char *err_buf, size_t err_cap, PlayerLoadMode load) {
     WaylandApp *wl = play_ctx;
-    const char *mode = append ? "append" : "replace";
+    const char *mode = player_load_flag(load);
     if (!wl || !wl->mpv || !cfg || !video || !video->id[0]) {
         TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=invalid_input", mode);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "No video selected");
@@ -633,7 +633,7 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
     };
 
     mpv_node result = {0};
-    bool feedback = !append && video->kind == ITEM_VIDEO && (cfg->mpv_playback_osd || cfg->mpv_auto_retry);
+    bool feedback = load == PLAYER_LOAD_REPLACE && video->kind == ITEM_VIDEO && (cfg->mpv_playback_osd || cfg->mpv_auto_retry);
     int rc = mpv_command_node(wl->mpv, &cmd_node, feedback ? &result : NULL);
     if (rc < 0) {
         TT_DIAG("WARN", "mpv", "load.failed", "mode=%s reason=command error=%d", mode, rc);
@@ -657,13 +657,13 @@ static bool mpv_host_load(void *play_ctx, const TuiTubeConfig *cfg,
     }
     TT_DIAG("INFO", "mpv", "load.accepted", "mode=%s", mode);
     int pause_flag = 0;
-    if (!append) mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
+    if (load == PLAYER_LOAD_REPLACE) mpv_set_property(wl->mpv, "pause", MPV_FORMAT_FLAG, &pause_flag);
     return true;
 }
 
 static bool mpv_host_advance(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
                              char *error, size_t cap) {
-    return mpv_host_load(ctx, cfg, item, error, cap, false);
+    return mpv_host_load(ctx, cfg, item, error, cap, PLAYER_LOAD_REPLACE);
 }
 
 static bool mpv_host_play_video(void *ctx, const TuiTubeConfig *cfg, const MediaItem *item,
@@ -793,7 +793,16 @@ static int host_queue(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueComm
     while (i < state.queue_count && state.queue[i].id != cmd->entry) ++i;
     if (i == state.queue_count) return -1;
     if (cmd->action == PLAYER_QUEUE_APPEND)
-        return mpv_host_load(ctx, cfg, cmd->item, NULL, 0, true) ? 1 : -1;
+        return mpv_host_load(ctx, cfg, cmd->item, NULL, 0, PLAYER_LOAD_APPEND) ? 1 : -1;
+    if (cmd->action == PLAYER_QUEUE_INSERT) {
+        if (!cmd->expected || cmd->expected_count != state.queue_count || !state.loaded ||
+            state.eof || !state.loops_off || cmd->current != cmd->entry ||
+            strcmp(state.path, state.queue[i].url)) return -1;
+        for (size_t j = 0; j < state.queue_count; ++j)
+            if (state.queue[j].id != cmd->expected[j].id ||
+                strcmp(state.queue[j].url, cmd->expected[j].url)) return -1;
+        return mpv_host_load(ctx, cfg, cmd->item, NULL, 0, PLAYER_LOAD_INSERT) ? 1 : -1;
+    }
     char property[64];
     int64_t verified_id = 0, verified_position = -1;
     snprintf(property, sizeof(property), "playlist/%zu/id", i);
@@ -816,6 +825,7 @@ static int host_queue(void *ctx, const TuiTubeConfig *cfg, const PlayerQueueComm
         return cmd->entry != cmd->current &&
             mpv_command(wl->mpv, (const char *[]){"playlist-remove", number, NULL}) >= 0 ? 1 : -1;
     }
+    if (cmd->action != PLAYER_QUEUE_NEXT) return -1;
     return mpv_command(wl->mpv, (const char *[]){"playlist-next", "weak", NULL}) >= 0 ? 1 : -1;
 }
 

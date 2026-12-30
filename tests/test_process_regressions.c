@@ -175,7 +175,7 @@ static void test_feedback_ipc(void) {
     for(int i=0;i<2;i++) {close(peer[i]);player_observer_destroy(obs[i]);}
 }
 
-static void test_queue_ipc(void) {
+static void check_queue_ipc(PlayerQueueAction action, const char *flag) {
     int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
     PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
     o->owned=true;o->connected=true;o->ipc.fd=sockets[0];
@@ -183,7 +183,7 @@ static void test_queue_ipc(void) {
     o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"original");
     TuiTubeConfig cfg;config_init_defaults(&cfg);
     MediaItem item={.kind=ITEM_VIDEO,.title="Quoted \"title\""};strcpy(item.id,"second00001");
-    PlayerQueueCommand cmd={PLAYER_QUEUE_APPEND,7,7,&item,NULL};
+    PlayerQueueCommand cmd={action,7,7,&item,NULL,NULL,0};
     assert(player_observer_queue(o,&cfg,&cmd));
     char line[8192];ssize_t n=read(sockets[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
     yyjson_doc *doc=yyjson_read(line,(size_t)n,0);assert(doc);
@@ -198,7 +198,8 @@ static void test_queue_ipc(void) {
     n=read(sockets[1],line,sizeof(line)-1);assert(n>0);line[n]=0;
     doc=yyjson_read(line,(size_t)n,0);assert(doc);
     root=yyjson_doc_get_root(doc);args=yyjson_obj_get(root,"command");
-    assert(yyjson_equals_str(yyjson_arr_get(args,2),"append"));
+    assert(yyjson_equals_str(yyjson_arr_get(args,2),flag));
+    assert(yyjson_get_sint(yyjson_arr_get(args,3))==-1 && yyjson_is_obj(yyjson_arr_get(args,4)));
     assert(!strcmp(yyjson_get_str(yyjson_arr_get(args,1)),"https://www.youtube.com/watch?v=second00001"));
     assert(o->queue_pending && !player_observer_queue(o,&cfg,&cmd));
     yyjson_doc_free(doc);
@@ -222,18 +223,23 @@ static void test_queue_ipc(void) {
     close(sockets[1]);player_observer_destroy(o);config_free(&cfg);
 }
 
+static void test_queue_ipc(void) {
+    check_queue_ipc(PLAYER_QUEUE_APPEND,"append");
+    check_queue_ipc(PLAYER_QUEUE_INSERT,"insert-next");
+}
+
 static void test_queue_transition_guard(void) {
     TuiTubeConfig cfg;config_init_defaults(&cfg);
     MediaItem item={.kind=ITEM_VIDEO,.id="third000001"};
-    for(int action=0;action<5;++action) {
+    for(int action=0;action<6;++action) {
         int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0);
         PlayerObserver *o=calloc(1,sizeof(*o));assert(o);
         o->owned=true;o->connected=true;o->ipc.fd=sockets[0];
         o->sample.entry=7;o->sample.queue_valid=true;o->sample.queue_count=2;
         o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"first");
         o->sample.queue[1].id=8;strcpy(o->sample.queue[1].url,"second");
-        PlayerQueueAction kind=action==4 ? PLAYER_QUEUE_TITLE : (PlayerQueueAction)action;
-        PlayerQueueCommand cmd={kind,7,kind==PLAYER_QUEUE_TITLE || kind==PLAYER_QUEUE_REMOVE ? 8 : 7,&item,"Second"};
+        PlayerQueueAction kind=action==5 ? PLAYER_QUEUE_TITLE : (PlayerQueueAction)action;
+        PlayerQueueCommand cmd={kind,7,kind==PLAYER_QUEUE_TITLE || kind==PLAYER_QUEUE_REMOVE ? 8 : 7,&item,"Second",NULL,0};
         assert(player_observer_queue(o,&cfg,&cmd));
         char line[1024];assert(read(sockets[1],line,sizeof(line))>0);
         const char *event="{\"event\":\"start-file\"}";
@@ -241,7 +247,7 @@ static void test_queue_transition_guard(void) {
         assert(observer_reply(o,yyjson_doc_get_root(doc),event)==0);yyjson_doc_free(doc);
         char reply[512];snprintf(reply,sizeof(reply),
             "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":7,\"filename\":\"first\"},"
-            "{\"id\":%d,\"filename\":\"second\",\"playing\":true}]}",o->queue_request,action==4 ? 9 : 8);
+            "{\"id\":%d,\"filename\":\"second\",\"playing\":true}]}",o->queue_request,action==5 ? 9 : 8);
         doc=yyjson_read(reply,strlen(reply),0);assert(doc);
         assert(observer_reply(o,yyjson_doc_get_root(doc),reply)==0);yyjson_doc_free(doc);
         if(action==0) {
@@ -284,7 +290,7 @@ static void test_queue_endpoint_isolation(void) {
         o->owned=true;o->connected=true;o->ipc.fd=sockets[i][0];
         o->sample.entry=7;o->sample.queue_valid=true;o->sample.queue_count=1;
         o->sample.queue[0].id=7;strcpy(o->sample.queue[0].url,"original");
-        PlayerQueueCommand cmd={PLAYER_QUEUE_TITLE,7,7,NULL,i ? "Window B" : "Window A"};
+        PlayerQueueCommand cmd={PLAYER_QUEUE_TITLE,7,7,NULL,i ? "Window B" : "Window A",NULL,0};
         assert(player_observer_queue(o,&cfg,&cmd));
         char line[512];assert(read(sockets[i][1],line,sizeof(line))>0);
     }
@@ -343,6 +349,28 @@ static void test_queue_partial_writes(void) {
     }
     ssize_t last=read(sockets[1],buffer+received,sizeof(buffer)-received-1);assert(last>0);
     buffer[received+(size_t)last]=0;assert(strstr(buffer+7000,"Retrying…") && strstr(buffer+7000,"1250"));
+    TuiTubeConfig cfg;config_init_defaults(&cfg);
+    MediaItem item={.kind=ITEM_VIDEO,.id="second00001",.title="Second"};
+    PlayerQueueCommand cmd={.action=PLAYER_QUEUE_INSERT,.entry=7,.current=7,.item=&item};
+    o->sample.queue_valid=true;o->sample.queue_count=1;o->sample.entry=o->sample.queue[0].id=7;
+    strcpy(o->sample.queue[0].url,"original");
+    assert(player_observer_queue(o,&cfg,&cmd));assert(read(sockets[1],buffer,sizeof(buffer))>0);
+    char guard[256];snprintf(guard,sizeof(guard),
+        "{\"request_id\":%d,\"error\":\"success\",\"data\":[{\"id\":7,\"filename\":\"original\",\"playing\":true}]}",o->queue_request);
+    yyjson_doc *doc=yyjson_read(guard,strlen(guard),0);assert(doc);
+    memset(o->output,'x',7000);o->output_len=7000;
+    assert(!observer_reply(o,yyjson_doc_get_root(doc),guard));yyjson_doc_free(doc);
+    assert(observer_flush(o)==0 && o->sent && o->sent<o->output_len);
+    received=0;
+    for(int i=0;i<20;i++) {
+        ssize_t n=read(sockets[1],buffer+received,sizeof(buffer)-received-1);
+        if(n>0) received+=(size_t)n;
+        if(n<0 && player_observer_flushed(o)) break;
+        assert(observer_flush(o)>=0);
+    }
+    buffer[received]=0;
+    assert(received==7001+strlen(o->queue_command) && !memcmp(buffer+7000,o->queue_command,received-7001));
+    assert(strstr(buffer+7000,"insert-next"));config_free(&cfg);
     close(sockets[1]);assert(observer_read(o)==-1);player_observer_destroy(o);
 }
 static void test_ipc_chapter_serialization(void) {

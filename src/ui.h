@@ -35,6 +35,8 @@ typedef struct {
     void (*on_activate_item)(void *ctx, size_t index);
     void (*on_play_separate)(void *ctx, const MediaItem *item);
     void (*on_toggle_autoplay)(void *ctx);
+    long long (*queue_entry)(void *ctx, uint64_t session);
+    void (*on_play_next)(void *ctx, uint64_t session, long long entry, const MediaItem *item);
     void (*on_play_playlist)(void *ctx);
     void (*on_download_video)(void *ctx);
     void (*on_view_channel)(void *ctx);

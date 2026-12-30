@@ -84,6 +84,12 @@ Open TuiTube from your app menu or run `tuitube` in a terminal. Type a search
 or paste a YouTube URL and press `Enter`. Use the arrow keys to select a result,
 then press `Enter` to play a video or open a channel or playlist.
 
+While a video plays, right-click another video or press `Shift+F10` and choose
+**Play Next**. This targets the window shown in **Now playing**, even while
+you browse elsewhere. Choosing B then C during A gives A → C → B. You can
+use mpv’s Previous and Next with Autoplay off. This works in the app and F12
+overlay for single videos started by TuiTube on compatible mpv 0.42+ releases.
+
 On a channel page, choose **Search this channel** to search its videos.
 Press `Ctrl+Enter` in that field to search all of YouTube with the same query.
 On the **Videos** tab, you can sort by **Newest**, **Popular**, or **Oldest**.

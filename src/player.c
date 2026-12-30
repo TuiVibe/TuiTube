@@ -422,7 +422,7 @@ bool player_reuse_state_read_for_test(const TuiTubeConfig *cfg, char *endpoint, 
 }
 
 static bool build_ipc_load_command(const MediaItem *video, const TuiTubeConfig *cfg,
-                                   int request_id, char *out, size_t out_cap) {
+                                   PlayerLoadMode mode, int request_id, char *out, size_t out_cap) {
     if (out && out_cap > 0) out[0] = '\0';
     if (!video || !video->id[0] || !cfg || !out || out_cap == 0) return false;
 
@@ -449,7 +449,7 @@ static bool build_ipc_load_command(const MediaItem *video, const TuiTubeConfig *
     bool ok = player_build_playback_url(video, url, sizeof(url)) &&
               yyjson_mut_arr_add_str(doc, cmd, "loadfile") &&
               yyjson_mut_arr_add_strcpy(doc, cmd, url) &&
-              yyjson_mut_arr_add_str(doc, cmd, "replace") &&
+              yyjson_mut_arr_add_str(doc, cmd, player_load_flag(mode)) &&
               yyjson_mut_arr_add_int(doc, cmd, -1);
     if (ok) {
         yyjson_mut_arr_append(cmd, opts);
@@ -500,7 +500,7 @@ static bool build_ipc_load_command(const MediaItem *video, const TuiTubeConfig *
 
 bool player_build_reuse_load_command(const MediaItem *video, const TuiTubeConfig *cfg,
                                      char *out, size_t out_cap) {
-    return build_ipc_load_command(video, cfg, 4, out, out_cap);
+    return build_ipc_load_command(video, cfg, PLAYER_LOAD_REPLACE, 4, out, out_cap);
 }
 
 bool player_build_launch_argv_for_test(const TuiTubeConfig *cfg, const MediaItem *video,
@@ -3661,7 +3661,7 @@ bool player_observer_keep_open(PlayerObserver *obs, const char *value, bool resu
 
 bool player_observer_load(PlayerObserver *obs, const TuiTubeConfig *cfg, const MediaItem *video) {
     char command[4096];
-    if (!obs->owned || !build_ipc_load_command(video, cfg, OBS_LOAD, command, sizeof(command)))
+    if (!obs->owned || !build_ipc_load_command(video, cfg, PLAYER_LOAD_REPLACE, OBS_LOAD, command, sizeof(command)))
         return false;
     return observer_queue(obs, command) &&
            observer_queue(obs, "{\"command\":[\"set_property\",\"pause\",false],\"request_id\":12}") &&
@@ -3684,16 +3684,10 @@ bool player_observer_queue(PlayerObserver *obs, const TuiTubeConfig *cfg,
     if (cmd->action == PLAYER_QUEUE_TITLE) {
         ok = cmd->title && observer_command(obs, obs->queue_request,
             (const char *[]){"set_property", property, cmd->title, NULL});
-    } else if (cmd->action == PLAYER_QUEUE_APPEND) {
-        ok = build_ipc_load_command(cmd->item, cfg, obs->queue_request, command, sizeof(command));
-        if (ok) {
-            char *flag = strstr(command, "\"replace\"");
-            if (!flag) return false;
-            /* Shorten the flag by one byte, retaining the options position. */
-            memmove(flag + 8, flag + 9, strlen(flag + 9) + 1);
-            memcpy(flag, "\"append\"", 8);
-            ok = observer_queue(obs, command);
-        }
+    } else if (cmd->action == PLAYER_QUEUE_APPEND || cmd->action == PLAYER_QUEUE_INSERT) {
+        PlayerLoadMode mode = cmd->action == PLAYER_QUEUE_INSERT ? PLAYER_LOAD_INSERT : PLAYER_LOAD_APPEND;
+        ok = build_ipc_load_command(cmd->item, cfg, mode, obs->queue_request, command, sizeof(command)) &&
+             observer_queue(obs, command);
     } else if (cmd->action == PLAYER_QUEUE_REMOVE) {
         char number[32];
         snprintf(number, sizeof(number), "%zu", index);

@@ -44,8 +44,14 @@ requires it and recompute activity after dispatching events.
 Only owned playback sessions may receive transport mutations. Validate fresh
 entry IDs/URLs before commands or history publication; foreign queue changes
 relinquish control. Native queues require a compatible mpv title probe, otherwise
-use replacement autoplay. Keep one unplayed successor and preserve played history
-when disabling extension. Session-bound views detach on browsing; stale results
+use replacement autoplay. Play Next can request the probe with autoplay off.
+Bind each choice to the displayed session and playing entry. Confirm insertion
+by matching the new ID and URL immediately after the original position and
+checking both sides against the retained queue. The 41-entry limit includes
+played history, explicit choices and at most one unplayed automatic tail.
+Only that automatic entry may be removed when superseded or autoplay turns off.
+Playback messages and retry policy belong to the session, including its queue.
+Session-bound views detach on browsing; stale results
 cannot replace newer navigation. Disconnect/shutdown releases observers and media.
 External imports publish metadata/history without taking playback ownership.
 
